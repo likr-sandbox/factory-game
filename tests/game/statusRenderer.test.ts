@@ -5,10 +5,15 @@ import type { GameObjects } from "phaser";
 type Graphics = GameObjects.Graphics;
 
 // Test Helpers
+let graphicsCallCount = 0;
 function createMockGraphics(): Graphics {
-  const mockMethods = { x: 0, y: 0, clear: vi.fn().mockReturnThis(), fillRect: vi.fn().mockReturnThis(), fillCircle: vi.fn().mockReturnThis(), strokeRect: vi.fn().mockReturnThis(), strokeCircle: vi.fn().mockReturnThis(), fillEllipse: vi.fn().mockReturnThis(), lineStyle: vi.fn().mockReturnThis(), fillStyle: vi.fn().mockReturnThis(), beginPath: vi.fn().mockReturnThis(), moveTo: vi.fn().mockReturnThis(), lineTo: vi.fn().mockReturnThis(), closePath: vi.fn().mockReturnThis(), fillPath: vi.fn().mockReturnThis(), strokePath: vi.fn().mockReturnThis(), destroy: vi.fn(), setVisible: vi.fn().mockReturnThis(), scene: { add: { graphics: () => createMockGraphics() } } } as unknown as Graphics;
+  graphicsCallCount++;
+  const mockMethods = { x: 0, y: 0, setDepth: vi.fn().mockReturnThis(), clear: vi.fn().mockReturnThis(), fillRect: vi.fn().mockReturnThis(), fillCircle: vi.fn().mockReturnThis(), strokeRect: vi.fn().mockReturnThis(), strokeCircle: vi.fn().mockReturnThis(), fillEllipse: vi.fn().mockReturnThis(), lineStyle: vi.fn().mockReturnThis(), fillStyle: vi.fn().mockReturnThis(), beginPath: vi.fn().mockReturnThis(), moveTo: vi.fn().mockReturnThis(), lineTo: vi.fn().mockReturnThis(), closePath: vi.fn().mockReturnThis(), fillPath: vi.fn().mockReturnThis(), strokePath: vi.fn().mockReturnThis(), destroy: vi.fn(), setVisible: vi.fn().mockReturnThis() } as unknown as Graphics;
   return mockMethods;
 }
+
+function resetGraphicsCounter() { graphicsCallCount = 0; }
+function getGraphicsCallCount() { return graphicsCallCount; }
 
 function createBuilding(overrides: Partial<BuildingState> = {}): BuildingState {
   return { id: "test_1", type: "belt", x: 10, y: 10, direction: "E", recipeId: undefined, filterMaterial: undefined, inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: false, load: 0, idleTicks: 0, blockedTicks: 0, ...overrides };
@@ -39,9 +44,7 @@ describe("computeBuildingAnimFrame", () => {
   });
 
   it("should animate miner on active deposit with correct tile indexing (y then x) for non-squared coords", () => {
-    // x=3, y=7 tests tiles[7][3] not tiles[3][7]
     expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 3, y: 7 }), createTestWorld(100, 3, 7, { material: "copper_ore", remaining: 100, initialAmount: 500 }))).toBe(0);
-    // x=15, y=2 tests tiles[2][15]
     expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 15, y: 2 }), createTestWorld(100, 15, 2, { material: "coal", remaining: 200, initialAmount: 800 }))).toBe(0);
   });
 
@@ -74,9 +77,24 @@ describe("computeBeltItemPosition", () => {
     const p2 = computeBeltItemPosition({ ...base, direction: "E" }, { material: "iron_plate", movedAtTick: 110 }, 2, 3, 110);
     expect(p0.y).toBe(p1.y); expect(p1.y).toBe(p2.y);
     expect(p0.x).toBeLessThan(p1.x); expect(p1.x).toBeLessThan(p2.x);
-    // Older item has more interpolation offset
     const older = computeBeltItemPosition({ ...base, direction: "E" }, { material: "iron_plate", movedAtTick: 100 }, 0, 1, 110);
     expect(older.x).toBeGreaterThan(p1.x);
+  });
+
+  it("should handle N/S direction with correct interpolation signs (N=-Y, S=+Y)", () => {
+    const baseN = createBuilding({ type: "belt", x: 10, y: 10, direction: "N" });
+    const baseS = createBuilding({ type: "belt", x: 10, y: 10, direction: "S" });
+    const itemOld: BeltItem = { material: "iron_plate" as MaterialId, movedAtTick: 100 };
+    
+    // N direction: interpolation should subtract from Y (move up)
+    const posN = computeBeltItemPosition(baseN, itemOld, 0, 1, 110);
+    const centerYN = 10 * TILE_SIZE + TILE_SIZE / 2;
+    expect(posN.y).toBeLessThan(centerYN); // N moves upward
+    
+    // S direction: interpolation should add to Y (move down)
+    const posS = computeBeltItemPosition(baseS, itemOld, 0, 1, 110);
+    const centerYS = 10 * TILE_SIZE + TILE_SIZE / 2;
+    expect(posS.y).toBeGreaterThan(centerYS); // S moves downward
   });
 });
 
@@ -95,81 +113,111 @@ describe("shouldShowStatusOverlay", () => {
 });
 
 describe("syncFaultOverlay", () => {
-  it("should set overlay.x/y and draw at local (0, -TILE_SIZE/2) for non-hub", () => {
-    const g = createMockGraphics(); const map: FaultOverlayMap = new Map();
-    syncFaultOverlay(g, map, createBuilding({ id: "f1" }), 100, 200, false, 25);
+  it("should not create overlay and should destroy existing when building.faulted=false", () => {
+    resetGraphicsCounter();
+    const createG = () => createMockGraphics();
+    const map: FaultOverlayMap = new Map();
+    
+    // First create a faulted building overlay
+    syncFaultOverlay(createG, map, createBuilding({ id: "f1", faulted: true }), 100, 200, false, 25);
+    expect(map.size).toBe(1);
+    const initialCount = getGraphicsCallCount();
+    
+    // Now call with faulted=false - should destroy and remove
+    syncFaultOverlay(createG, map, createBuilding({ id: "f1", faulted: false }), 100, 200, false, 25);
+    expect(map.size).toBe(0);
+    expect(getGraphicsCallCount()).toBe(initialCount); // No new graphics created
+  });
+
+  it("should set overlay.x/y and draw at local (0, -TILE_SIZE/2) for non-hub when faulted=true", () => {
+    const createG = () => createMockGraphics();
+    const map: FaultOverlayMap = new Map();
+    syncFaultOverlay(createG, map, createBuilding({ id: "f1", faulted: true }), 100, 200, false, 25);
     const o = map.get("f1"); expect(o).toBeDefined();
     expect(o?.clear).toHaveBeenCalled(); expect(o?.fillStyle).toHaveBeenCalled(); expect(o?.beginPath).toHaveBeenCalled();
   });
 
   it("should draw at local (0, -TILE_SIZE) for hub and clear during blink off", () => {
-    const g = createMockGraphics(); const map: FaultOverlayMap = new Map();
-    syncFaultOverlay(g, map, createBuilding({ id: "fh", type: "hub" }), 160, 160, true, 25);
+    const createG = () => createMockGraphics();
+    const map: FaultOverlayMap = new Map();
+    syncFaultOverlay(createG, map, createBuilding({ id: "fh", type: "hub", faulted: true }), 160, 160, true, 25);
     expect(map.get("fh")?.clear).toHaveBeenCalled();
-    syncFaultOverlay(g, map, createBuilding({ id: "fb" }), 160, 160, false, 90); // blink off
+    syncFaultOverlay(createG, map, createBuilding({ id: "fb", faulted: true }), 160, 160, false, 90);
     expect(map.get("fb")?.clear).toHaveBeenCalled();
   });
 
   it("should reuse existing overlay", () => {
-    const g = createMockGraphics(); const map: FaultOverlayMap = new Map();
-    syncFaultOverlay(g, map, createBuilding({ id: "r" }), 160, 160, false, 25);
+    resetGraphicsCounter();
+    const createG = () => createMockGraphics();
+    const map: FaultOverlayMap = new Map();
+    syncFaultOverlay(createG, map, createBuilding({ id: "r", faulted: true }), 160, 160, false, 25);
+    const count1 = getGraphicsCallCount();
+    syncFaultOverlay(createG, map, createBuilding({ id: "r", faulted: true }), 180, 180, false, 25);
     expect(map.size).toBe(1);
-    syncFaultOverlay(g, map, createBuilding({ id: "r" }), 180, 180, false, 25);
-    expect(map.size).toBe(1);
+    expect(getGraphicsCallCount()).toBe(count1); // No new graphics
   });
 });
 
 describe("syncDepletedOverlay", () => {
   it("should set overlay.x/y to tile center and draw red X at local (0, 0)", () => {
-    const g = createMockGraphics(); const map: DepletedOverlayMap = new Map();
-    syncDepletedOverlay(g, map, "d1", 5, 7, true);
+    const createG = () => createMockGraphics();
+    const map: DepletedOverlayMap = new Map();
+    syncDepletedOverlay(createG, map, "d1", 5, 7, true);
     const o = map.get("d1"); expect(o).toBeDefined();
     expect(o?.lineStyle).toHaveBeenCalled(); expect(o?.moveTo).toHaveBeenCalled();
   });
 
   it("should remove overlay and call destroy when isDepleted=false", () => {
-    const g = createMockGraphics(); const map: DepletedOverlayMap = new Map();
-    syncDepletedOverlay(g, map, "d2", 5, 7, true);
+    const createG = () => createMockGraphics();
+    const map: DepletedOverlayMap = new Map();
+    syncDepletedOverlay(createG, map, "d2", 5, 7, true);
     const o = map.get("d2"); expect(o).toBeDefined();
-    syncDepletedOverlay(g, map, "d2", 5, 7, false);
+    syncDepletedOverlay(createG, map, "d2", 5, 7, false);
     expect(map.has("d2")).toBe(false); expect(o?.destroy).toHaveBeenCalled();
   });
 });
 
 describe("syncBuildingStatusOverlay", () => {
   it("should create/remove overlay based on shouldShowStatusOverlay", () => {
-    const g = createMockGraphics(); const map: StatusOverlayMap = new Map();
+    const createG = () => createMockGraphics();
+    const map: StatusOverlayMap = new Map();
     const b = createBuilding({ id: "s1", recipeId: "iron_plate" });
-    syncBuildingStatusOverlay(g, map, b, 160, 160);
+    syncBuildingStatusOverlay(createG, map, b, 160, 160);
     expect(map.has("s1")).toBe(true);
     b.recipeId = undefined; b.craftProgress = 0; b.blockedTicks = 0;
-    syncBuildingStatusOverlay(g, map, b, 160, 160);
+    syncBuildingStatusOverlay(createG, map, b, 160, 160);
     expect(map.has("s1")).toBe(false);
   });
 
   it("should draw progress bar, material indicator, and amber blocked indicator", () => {
-    const g = createMockGraphics(); const map: StatusOverlayMap = new Map();
-    syncBuildingStatusOverlay(g, map, createBuilding({ id: "sd", recipeId: "iron_plate", craftProgress: 30 }), 160, 160);
+    const createG = () => createMockGraphics();
+    const map: StatusOverlayMap = new Map();
+    syncBuildingStatusOverlay(createG, map, createBuilding({ id: "sd", recipeId: "iron_plate", craftProgress: 30 }), 160, 160);
     expect(map.get("sd")?.fillRect).toHaveBeenCalled(); expect(map.get("sd")?.fillCircle).toHaveBeenCalled();
-    syncBuildingStatusOverlay(g, map, createBuilding({ id: "sb", blockedTicks: BLOCKED_TICKS_THRESHOLD }), 160, 160);
+    syncBuildingStatusOverlay(createG, map, createBuilding({ id: "sb", blockedTicks: BLOCKED_TICKS_THRESHOLD }), 160, 160);
     expect(map.get("sb")?.fillCircle).toHaveBeenCalled();
   });
 });
 
 describe("syncItemShadow", () => {
-  it("should set shadow.x/y and draw elliptical shadow at local (0, 0)", () => {
-    const g = createMockGraphics(); const map: ItemShadowMap = new Map();
-    syncItemShadow(g, map, "b1_item_0", 150, 200, 0.58, 0);
+  it("should set shadow.x/y, depth, and draw elliptical shadow at local (0, 0)", () => {
+    const createG = () => createMockGraphics();
+    const map: ItemShadowMap = new Map();
+    syncItemShadow(createG, map, "b1_item_0", 150, 200, 0.58, 5);
     const s = map.get("b1_item_0"); expect(s).toBeDefined();
-    expect(s?.fillEllipse).toHaveBeenCalled();
+    expect(s?.fillEllipse).toHaveBeenCalled(); expect(s?.setDepth).toHaveBeenCalledWith(5);
   });
 
   it("should follow key convention ${building.id}_item_${index} and reuse", () => {
-    const g = createMockGraphics(); const map: ItemShadowMap = new Map();
-    syncItemShadow(g, map, "tb_123_item_5", 150, 200, 0.58, 0);
+    resetGraphicsCounter();
+    const createG = () => createMockGraphics();
+    const map: ItemShadowMap = new Map();
+    syncItemShadow(createG, map, "tb_123_item_5", 150, 200, 0.58, 0);
     expect(map.has("tb_123_item_5")).toBe(true);
-    syncItemShadow(g, map, "tb_123_item_5", 180, 220, 0.58, 0);
+    const count1 = getGraphicsCallCount();
+    syncItemShadow(createG, map, "tb_123_item_5", 180, 220, 0.58, 0);
     expect(map.size).toBe(1);
+    expect(getGraphicsCallCount()).toBe(count1);
   });
 });
 
