@@ -35,6 +35,7 @@ function drawPlate(ctx: CanvasRenderingContext2D, color: string) {
   fillRect(ctx, 6, 21, 3, 3, SHADING_PALETTE.metalMid.css); fillRect(ctx, 23, 21, 3, 3, SHADING_PALETTE.metalMid.css);
   ctx.strokeStyle = SHADING_PALETTE.metalMid.css; ctx.lineWidth = 1;
   ctx.beginPath(); ctx.moveTo(16,7); ctx.lineTo(16,25); ctx.moveTo(4,16); ctx.lineTo(28,16); ctx.stroke();
+  strokeRect(ctx, 3, 5, 26, 22, SHADING_PALETTE.outline.css);
 }
 
 /** Draw gear sprite */
@@ -47,6 +48,7 @@ function drawGear(ctx: CanvasRenderingContext2D, color: string) {
   ctx.beginPath(); ctx.arc(cx, cy, 10, 0, Math.PI*2); ctx.fillStyle = color; ctx.fill();
   ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI*2); ctx.fillStyle = SHADING_PALETTE.outline.css; ctx.fill();
   ctx.beginPath(); ctx.arc(cx-3, cy-3, 3, 0, Math.PI*2); ctx.fillStyle = SHADING_PALETTE.highlight.css; ctx.fill();
+  ctx.beginPath(); ctx.arc(cx, cy, 14, 0, Math.PI*2); ctx.strokeStyle = SHADING_PALETTE.outline.css; ctx.lineWidth = 2; ctx.stroke();
 }
 
 /** Draw wire sprite */
@@ -65,6 +67,7 @@ function drawWire(ctx: CanvasRenderingContext2D, color: string) {
     fillRect(ctx, 16 + Math.cos(a)*r - 2, 16 + Math.sin(a)*r - 2, 4, 4, SHADING_PALETTE.metalLight.css);
   }
   fillRect(ctx, 14, 4, 4, 4, SHADING_PALETTE.metalDark.css); fillRect(ctx, 14, 24, 4, 4, SHADING_PALETTE.metalDark.css);
+  ctx.beginPath(); ctx.arc(16, 16, 16, 0, Math.PI*2); ctx.strokeStyle = SHADING_PALETTE.outline.css; ctx.lineWidth = 2; ctx.stroke();
 }
 
 /** Draw wafer sprite */
@@ -76,8 +79,8 @@ function drawWafer(ctx: CanvasRenderingContext2D) {
   ctx.strokeStyle = SHADING_PALETTE.metalMid.css; ctx.lineWidth = 1;
   for (let i = 8; i <= 24; i += 4) { ctx.beginPath(); ctx.moveTo(i,8); ctx.lineTo(i,24); ctx.stroke();
     ctx.beginPath(); ctx.moveTo(8,i); ctx.lineTo(24,i); ctx.stroke(); }
-  ctx.strokeStyle = SHADING_PALETTE.shadow.css; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.arc(cx, cy, 11, 0, Math.PI*2); ctx.stroke();
+  ctx.strokeStyle = SHADING_PALETTE.outline.css; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(cx, cy, 13, 0, Math.PI*2); ctx.stroke();
 }
 
 /** Draw circuit board sprite */
@@ -104,6 +107,7 @@ function drawMicrochip(ctx: CanvasRenderingContext2D) {
   }
   ctx.fillStyle = SHADING_PALETTE.highlight.css; ctx.font = "4px monospace"; ctx.fillText("CHIP", 10, 14);
   fillRect(ctx, 8, 8, 2, 2, UI_PALETTE.fault.css);
+  strokeRect(ctx, 5, 5, 22, 22, SHADING_PALETTE.outline.css);
 }
 
 /** Draw automation module sprite */
@@ -116,6 +120,7 @@ function drawAutomationModule(ctx: CanvasRenderingContext2D) {
   for (let i = 0; i < 4; i++) {
     fillRect(ctx, 6, 20, 2, 2, SHADING_PALETTE.highlight.css); fillRect(ctx, 24, 20, 2, 2, SHADING_PALETTE.highlight.css);
   }
+  strokeRect(ctx, 3, 4, 26, 24, SHADING_PALETTE.outline.css);
 }
 
 /** Draw silica sand sprite */
@@ -128,7 +133,7 @@ function drawSilicaSand(ctx: CanvasRenderingContext2D) {
   for (let i = 0; i < 20; i++) fillRect(ctx, 8+(i*2)%16, 18+(i*3)%8, 2, 2, SHADING_PALETTE.highlight.css);
   ctx.fillStyle = SHADING_PALETTE.metalLight.css;
   for (let i = 0; i < 10; i++) fillRect(ctx, 10+(i*2)%12, 16+(i*2)%6, 2, 2, SHADING_PALETTE.metalLight.css);
-  ctx.strokeStyle = SHADING_PALETTE.metalMid.css; ctx.lineWidth = 2; ctx.stroke();
+  ctx.strokeStyle = SHADING_PALETTE.outline.css; ctx.lineWidth = 2; ctx.stroke();
 }
 
 /** Draw slag sprite */
