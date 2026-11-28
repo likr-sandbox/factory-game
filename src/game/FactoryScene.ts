@@ -6,6 +6,14 @@ import { registerAllTextures } from "./textures";
 import { getTerrainTextureKey, getDepositTextureKey, getTerrainVariant, getDepositStage, type DepositStage } from "./sprites/terrain";
 import { getBuildingTextureKey } from "./sprites/buildings";
 import { getItemTextureKey } from "./sprites/items";
+import {
+  computeBuildingAnimFrame,
+  computeBeltItemPosition,
+  syncFaultOverlay,
+  syncDepletedOverlay,
+  syncBuildingStatusOverlay,
+  syncItemShadow,
+} from "./statusRenderer";
 import { computeExposedEdgeMask, getWaterEdgeTextureKey, getRockEdgeTextureKey } from "./sprites/terrainEdges";
 import {
   handleTileClick,
@@ -43,6 +51,8 @@ export class FactoryScene extends Scene {
   // Status overlay tracking for faulted buildings and depleted deposits
   private faultOverlays: Map<string, GameObjects.Graphics> = new Map();
   private depletedOverlays: Map<string, GameObjects.Graphics> = new Map();
+  private itemShadows: Map<string, GameObjects.Graphics> = new Map();
+  private statusOverlays: Map<string, GameObjects.Graphics> = new Map();
   // Placement ghost preview
   private placementGhost: PlacementGhost | null = null;
   // Belt drag preview
@@ -239,158 +249,145 @@ export class FactoryScene extends Scene {
   }
 
   /**
-   * Sync world state to game objects (buildings, items)
-   * Uses explicit sprite tracking to prevent leaks
+   * Sync world state to game objects using ID-based differential updates
+   * Reuses existing sprites/overlays where possible, destroys only orphaned entries
    */
   syncWorld(world: WorldState): void {
     // Guard: if Phaser has not yet booted create(), this.add will be undefined
-    // Return early to prevent TypeError - pre-create() calls are safely skipped
     if (!this.add) {
       return;
     }
 
-    // Destroy all tracked building sprites
-    for (const sprite of this.buildingSprites.values()) {
-      sprite.destroy();
-    }
-    this.buildingSprites.clear();
+    const activeBuildingIds = new Set<string>();
+    const activeItemKeys = new Set<string>();
+    const activeShadowKeys = new Set<string>();
+    const activeDepletedKeys = new Set<string>();
 
-    // Destroy all tracked item sprites
-    for (const sprite of this.itemSprites.values()) {
-      sprite.destroy();
-    }
-    this.itemSprites.clear();
-
-    // Destroy all tracked fault overlays
-    for (const overlay of this.faultOverlays.values()) {
-      overlay.destroy();
-    }
-    this.faultOverlays.clear();
-
-    // Destroy all tracked depleted overlays
-    for (const overlay of this.depletedOverlays.values()) {
-      overlay.destroy();
-    }
-    this.depletedOverlays.clear();
-
-    // Sync building sprites with explicit tracking
+    // Sync buildings with differential updates
     for (const building of Object.values(world.buildings)) {
-      const frame = building.type === "belt" || building.type === "underground_belt" ? 0 : 0;
+      activeBuildingIds.add(building.id);
+
+      // Compute animation frame and texture key
+      const frame = computeBuildingAnimFrame(building, world);
       const baseKey = getBuildingTextureKey(building.type, building.direction, frame);
       const key = `${baseKey}_${building.faulted ? "faulted" : "ok"}`;
 
-      // Hub is 2x2 tiles, so position at center and set display size to 64x64
+      // Compute position
       const isHub = building.type === "hub";
-      let posX: number;
-      let posY: number;
-      if (isHub) {
-        // Center of 2x2 hub at (x+1, y+1)
-        posX = (building.x + 1) * TILE_SIZE;
-        posY = (building.y + 1) * TILE_SIZE;
+      const posX = isHub ? (building.x + 1) * TILE_SIZE : building.x * TILE_SIZE + TILE_SIZE / 2;
+      const posY = isHub ? (building.y + 1) * TILE_SIZE : building.y * TILE_SIZE + TILE_SIZE / 2;
+
+      // Reuse or create building sprite
+      const existingSprite = this.buildingSprites.get(building.id);
+      if (existingSprite) {
+        existingSprite.setTexture(key);
+        existingSprite.setPosition(posX, posY);
+        existingSprite.setDepth(building.y);
       } else {
-        // 1x1 building centered in tile
-        posX = building.x * TILE_SIZE + TILE_SIZE / 2;
-        posY = building.y * TILE_SIZE + TILE_SIZE / 2;
+        const sprite = this.add.sprite(posX, posY, key);
+        sprite.setDepth(building.y);
+        this.buildingSprites.set(building.id, sprite);
       }
 
-      const sprite = this.add.sprite(posX, posY, key);
-      sprite.setDepth(building.y);
-      this.buildingSprites.set(building.id, sprite);
+      // Sync fault overlay
+      const faultGraphics = this.add.graphics();
+      syncFaultOverlay(faultGraphics, this.faultOverlays, building, posX, posY, isHub, world.tick);
 
-      // Create fault overlay for faulted buildings
-      if (building.faulted) {
-        const faultOverlay = this.add.graphics();
-        faultOverlay.x = posX;
-        faultOverlay.y = posY;
-        faultOverlay.setDepth(building.y + 1); // Above building
-        
-        // Draw red warning indicator (exclamation mark shape)
-        const color = parseInt(UI_PALETTE.fault.hex.substring(1), 16);
-        faultOverlay.fillStyle(color, 1);
-        
-        // Draw a warning triangle/exclamation indicator
-        const size = 8;
-        const x = posX;
-        const y = isHub ? posY - TILE_SIZE : posY - TILE_SIZE / 2;
-        
-        // Draw exclamation mark - top bar
-        faultOverlay.fillRect(x - size / 2, y - 4, size, 2);
-        // Draw exclamation mark - bottom dot
-        faultOverlay.fillCircle(x, y + 2, 2);
-        
-        this.faultOverlays.set(building.id, faultOverlay);
-      }
+      // Sync status overlay
+      const statusGraphics = this.add.graphics();
+      syncBuildingStatusOverlay(statusGraphics, this.statusOverlays, building, posX, posY);
 
-      // Track expected item keys for this building
+      // Sync belt items
       for (let i = 0; i < building.beltItems.length; i++) {
         const item = building.beltItems[i]!;
-        const itemKey = getItemTextureKey(item.material);
         const spriteKey = `${building.id}_item_${i}`;
+        activeItemKeys.add(spriteKey);
 
-        const itemSprite = this.add.sprite(
-          building.x * TILE_SIZE + TILE_SIZE / 2,
-          building.y * TILE_SIZE + TILE_SIZE / 2,
-          itemKey
-        );
-        itemSprite.setDepth(building.y + 0.5);
-        itemSprite.setName(spriteKey);
-        this.itemSprites.set(spriteKey, itemSprite);
+        const itemPos = computeBeltItemPosition(building, item, i, building.beltItems.length, world.tick);
+        const itemKey = getItemTextureKey(item.material);
+
+        const existingItemSprite = this.itemSprites.get(spriteKey);
+        if (existingItemSprite) {
+          existingItemSprite.setPosition(itemPos.x, itemPos.y);
+          existingItemSprite.setTexture(itemKey);
+          existingItemSprite.setScale(itemPos.scale);
+          existingItemSprite.setDepth(building.y + 0.5);
+        } else {
+          const itemSprite = this.add.sprite(itemPos.x, itemPos.y, itemKey);
+          itemSprite.setScale(itemPos.scale);
+          itemSprite.setDepth(building.y + 0.5);
+          this.itemSprites.set(spriteKey, itemSprite);
+        }
+
+        // Sync item shadow
+        syncItemShadow(this.add.graphics(), this.itemShadows, spriteKey, itemPos.x, itemPos.y, itemPos.scale, building.y + 0.4);
+        activeShadowKeys.add(spriteKey);
       }
     }
 
-    // Create depleted overlays for exhausted ore deposits
+    // Sync depleted overlays for all tiles
     for (let y = 0; y < world.height; y++) {
       for (let x = 0; x < world.width; x++) {
         const tile = world.tiles[y]?.[x];
         if (!tile || !tile.deposit) continue;
 
+        const key = `depleted_${x}_${y}`;
+        const tileCenterX = x * TILE_SIZE + TILE_SIZE / 2;
+        const tileCenterY = y * TILE_SIZE + TILE_SIZE / 2;
+        
+        syncDepletedOverlay(this.add.graphics(), this.depletedOverlays, key, x, y, tile.deposit.remaining <= 0);
+        
         if (tile.deposit.remaining <= 0) {
-          const key = `depleted_${x}_${y}`;
-          const depletedOverlay = this.add.graphics();
-          depletedOverlay.x = x * TILE_SIZE + TILE_SIZE / 2;
-          depletedOverlay.y = y * TILE_SIZE + TILE_SIZE / 2;
-          depletedOverlay.setDepth(0.6); // Above deposit, below buildings
-
-          // Draw depleted indicator (red X mark)
-          const color = parseInt(UI_PALETTE.fault.hex.substring(1), 16);
-          depletedOverlay.lineStyle(2, color, 1);
-
-          // Draw X shape to indicate depleted
-          const size = 8;
-          const cx = x * TILE_SIZE + TILE_SIZE / 2;
-          const cy = y * TILE_SIZE + TILE_SIZE / 2;
-          
-          depletedOverlay.beginPath();
-          depletedOverlay.moveTo(cx - size / 2, cy - size / 2);
-          depletedOverlay.lineTo(cx + size / 2, cy + size / 2);
-          depletedOverlay.moveTo(cx + size / 2, cy - size / 2);
-          depletedOverlay.lineTo(cx - size / 2, cy + size / 2);
-          depletedOverlay.strokePath();
-
-          this.depletedOverlays.set(key, depletedOverlay);
+          activeDepletedKeys.add(key);
         }
       }
     }
 
-    // Update deposit sprite textures when stage changes (dynamic stage updates)
-    for (let y = 0; y < world.height; y++) {
-      for (let x = 0; x < world.width; x++) {
-        const tile = world.tiles[y]?.[x];
-        if (!tile || !tile.deposit) continue;
+    // Destroy orphaned building sprites
+    for (const [id, sprite] of this.buildingSprites.entries()) {
+      if (!activeBuildingIds.has(id)) {
+        sprite.destroy();
+        this.buildingSprites.delete(id);
+      }
+    }
 
-        const depositKeyWithPos = `${tile.deposit.material}_${x}_${y}`;
-        const newStage = getDepositStage(tile.deposit.remaining, tile.deposit.initialAmount);
-        const cachedStage = this.depositStageCache.get(depositKeyWithPos);
+    // Destroy orphaned item sprites
+    for (const [key, sprite] of this.itemSprites.entries()) {
+      if (!activeItemKeys.has(key)) {
+        sprite.destroy();
+        this.itemSprites.delete(key);
+      }
+    }
 
-        // If stage changed, update the sprite texture
-        if (cachedStage !== newStage) {
-          const sprite = this.depositSprites.get(depositKeyWithPos);
-          if (sprite) {
-            const newTextureKey = getDepositTextureKey(tile.deposit.material, 0, newStage);
-            sprite.setTexture(newTextureKey);
-            this.depositStageCache.set(depositKeyWithPos, newStage);
-          }
-        }
+    // Destroy orphaned item shadows
+    for (const [key, shadow] of this.itemShadows.entries()) {
+      if (!activeShadowKeys.has(key)) {
+        shadow.destroy();
+        this.itemShadows.delete(key);
+      }
+    }
+
+    // Destroy orphaned fault overlays
+    for (const [key, overlay] of this.faultOverlays.entries()) {
+      if (!activeBuildingIds.has(key)) {
+        overlay.destroy();
+        this.faultOverlays.delete(key);
+      }
+    }
+
+    // Destroy orphaned status overlays
+    for (const [key, overlay] of this.statusOverlays.entries()) {
+      if (!activeBuildingIds.has(key)) {
+        overlay.destroy();
+        this.statusOverlays.delete(key);
+      }
+    }
+
+    // Destroy orphaned depleted overlays
+    for (const [key, overlay] of this.depletedOverlays.entries()) {
+      if (!activeDepletedKeys.has(key)) {
+        overlay.destroy();
+        this.depletedOverlays.delete(key);
       }
     }
   }
