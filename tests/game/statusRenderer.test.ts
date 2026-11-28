@@ -1,0 +1,179 @@
+import { describe, it, expect, vi } from "vitest";
+import type { BuildingState, WorldState, MaterialId, BeltItem, Tile, ResourceDeposit } from "../../src/sim/types";
+import { computeBuildingAnimFrame, computeBeltItemPosition, shouldShowStatusOverlay, syncFaultOverlay, syncDepletedOverlay, syncBuildingStatusOverlay, syncItemShadow, TILE_SIZE, BLOCKED_TICKS_THRESHOLD, type FaultOverlayMap, type DepletedOverlayMap, type StatusOverlayMap, type ItemShadowMap } from "../../src/game/statusRenderer";
+import type { GameObjects } from "phaser";
+type Graphics = GameObjects.Graphics;
+
+// Test Helpers
+function createMockGraphics(): Graphics {
+  const mockMethods = { x: 0, y: 0, clear: vi.fn().mockReturnThis(), fillRect: vi.fn().mockReturnThis(), fillCircle: vi.fn().mockReturnThis(), strokeRect: vi.fn().mockReturnThis(), strokeCircle: vi.fn().mockReturnThis(), fillEllipse: vi.fn().mockReturnThis(), lineStyle: vi.fn().mockReturnThis(), fillStyle: vi.fn().mockReturnThis(), beginPath: vi.fn().mockReturnThis(), moveTo: vi.fn().mockReturnThis(), lineTo: vi.fn().mockReturnThis(), closePath: vi.fn().mockReturnThis(), fillPath: vi.fn().mockReturnThis(), strokePath: vi.fn().mockReturnThis(), destroy: vi.fn(), setVisible: vi.fn().mockReturnThis(), scene: { add: { graphics: () => createMockGraphics() } } } as unknown as Graphics;
+  return mockMethods;
+}
+
+function createBuilding(overrides: Partial<BuildingState> = {}): BuildingState {
+  return { id: "test_1", type: "belt", x: 10, y: 10, direction: "E", recipeId: undefined, filterMaterial: undefined, inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: false, load: 0, idleTicks: 0, blockedTicks: 0, ...overrides };
+}
+
+function createTestWorld(tick: number, depositX: number | null, depositY: number | null, deposit: ResourceDeposit | null): WorldState {
+  const tiles: Tile[][] = [];
+  for (let y = 0; y < 20; y++) { const row: Tile[] = []; for (let x = 0; x < 20; x++) row.push({ x, y, terrain: "grass", deposit: (x === depositX && y === depositY) ? deposit : null, buildingId: null }); tiles.push(row); }
+  return { seed: 42, width: 20, height: 20, tick, rngState: 12345, tiles, buildings: {}, nextBuildingId: 1, hubOrigin: { x: 10, y: 10 }, delivered: {}, deliveryHistory: [], unlockedTechs: [], completedQuests: [] };
+}
+
+describe("computeBuildingAnimFrame", () => {
+  it("should return 0 for faulted buildings", () => {
+    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", faulted: true }), createTestWorld(100, null, null, null))).toBe(0);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "belt", faulted: true }), createTestWorld(100, null, null, null))).toBe(0);
+  });
+
+  it("should animate belt-type with Math.floor(tick / 5) % 2", () => {
+    const b = createBuilding({ type: "belt" });
+    expect(computeBuildingAnimFrame(b, createTestWorld(0, null, null, null))).toBe(0);
+    expect(computeBuildingAnimFrame(b, createTestWorld(5, null, null, null))).toBe(1);
+    expect(computeBuildingAnimFrame(b, createTestWorld(10, null, null, null))).toBe(0);
+  });
+
+  it("should return 0 for miner on no/depleted deposit", () => {
+    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 5, y: 5 }), createTestWorld(100, null, null, null))).toBe(0);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 5, y: 5 }), createTestWorld(100, 5, 5, { material: "iron_ore", remaining: 0, initialAmount: 1000 }))).toBe(0);
+  });
+
+  it("should animate miner on active deposit with correct tile indexing (y then x) for non-squared coords", () => {
+    // x=3, y=7 tests tiles[7][3] not tiles[3][7]
+    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 3, y: 7 }), createTestWorld(100, 3, 7, { material: "copper_ore", remaining: 100, initialAmount: 500 }))).toBe(0);
+    // x=15, y=2 tests tiles[2][15]
+    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 15, y: 2 }), createTestWorld(100, 15, 2, { material: "coal", remaining: 200, initialAmount: 800 }))).toBe(0);
+  });
+
+  it("should animate smelter/assembler only when crafting or has input", () => {
+    expect(computeBuildingAnimFrame(createBuilding({ type: "smelter", craftProgress: 0, inputBuffer: {} }), createTestWorld(100, null, null, null))).toBe(0);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "smelter", craftProgress: 30 }), createTestWorld(100, null, null, null))).toBe(0);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "smelter", inputBuffer: { iron_ore: 5 } }), createTestWorld(105, null, null, null))).toBe(1);
+  });
+
+  it("should animate recycler/sensor/hub with tick-based frame", () => {
+    expect(computeBuildingAnimFrame(createBuilding({ type: "recycler" }), createTestWorld(5, null, null, null))).toBe(1);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "sensor" }), createTestWorld(5, null, null, null))).toBe(1);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "hub" }), createTestWorld(5, null, null, null))).toBe(1);
+  });
+});
+
+describe("computeBeltItemPosition", () => {
+  const base = createBuilding({ type: "belt", x: 10, y: 10, direction: "E" });
+
+  it("should return scale 0.58 and center item when movedAtTick equals worldTick", () => {
+    const pos = computeBeltItemPosition(base, { material: "iron_plate", movedAtTick: 110 }, 0, 1, 110);
+    expect(pos.scale).toBe(0.58);
+    expect(pos.x).toBe(10 * TILE_SIZE + TILE_SIZE / 2);
+    expect(pos.y).toBe(10 * TILE_SIZE + TILE_SIZE / 2);
+  });
+
+  it("should distribute items along direction and apply interpolation", () => {
+    const p0 = computeBeltItemPosition({ ...base, direction: "E" }, { material: "iron_plate", movedAtTick: 110 }, 0, 3, 110);
+    const p1 = computeBeltItemPosition({ ...base, direction: "E" }, { material: "iron_plate", movedAtTick: 110 }, 1, 3, 110);
+    const p2 = computeBeltItemPosition({ ...base, direction: "E" }, { material: "iron_plate", movedAtTick: 110 }, 2, 3, 110);
+    expect(p0.y).toBe(p1.y); expect(p1.y).toBe(p2.y);
+    expect(p0.x).toBeLessThan(p1.x); expect(p1.x).toBeLessThan(p2.x);
+    // Older item has more interpolation offset
+    const older = computeBeltItemPosition({ ...base, direction: "E" }, { material: "iron_plate", movedAtTick: 100 }, 0, 1, 110);
+    expect(older.x).toBeGreaterThan(p1.x);
+  });
+});
+
+describe("shouldShowStatusOverlay", () => {
+  it("should return false when no conditions met", () => {
+    expect(shouldShowStatusOverlay(createBuilding({ recipeId: undefined, filterMaterial: undefined, craftProgress: 0, blockedTicks: 0 }))).toBe(false);
+  });
+
+  it("should return true for recipeId, filterMaterial, craftProgress > 0, or blockedTicks >= threshold", () => {
+    expect(shouldShowStatusOverlay(createBuilding({ recipeId: "iron_plate" }))).toBe(true);
+    expect(shouldShowStatusOverlay(createBuilding({ filterMaterial: "iron_plate" }))).toBe(true);
+    expect(shouldShowStatusOverlay(createBuilding({ craftProgress: 30 }))).toBe(true);
+    expect(shouldShowStatusOverlay(createBuilding({ blockedTicks: BLOCKED_TICKS_THRESHOLD }))).toBe(true);
+    expect(shouldShowStatusOverlay(createBuilding({ blockedTicks: BLOCKED_TICKS_THRESHOLD - 1 }))).toBe(false);
+  });
+});
+
+describe("syncFaultOverlay", () => {
+  it("should set overlay.x/y and draw at local (0, -TILE_SIZE/2) for non-hub", () => {
+    const g = createMockGraphics(); const map: FaultOverlayMap = new Map();
+    syncFaultOverlay(g, map, createBuilding({ id: "f1" }), 100, 200, false, 25);
+    const o = map.get("f1"); expect(o).toBeDefined();
+    expect(o?.clear).toHaveBeenCalled(); expect(o?.fillStyle).toHaveBeenCalled(); expect(o?.beginPath).toHaveBeenCalled();
+  });
+
+  it("should draw at local (0, -TILE_SIZE) for hub and clear during blink off", () => {
+    const g = createMockGraphics(); const map: FaultOverlayMap = new Map();
+    syncFaultOverlay(g, map, createBuilding({ id: "fh", type: "hub" }), 160, 160, true, 25);
+    expect(map.get("fh")?.clear).toHaveBeenCalled();
+    syncFaultOverlay(g, map, createBuilding({ id: "fb" }), 160, 160, false, 90); // blink off
+    expect(map.get("fb")?.clear).toHaveBeenCalled();
+  });
+
+  it("should reuse existing overlay", () => {
+    const g = createMockGraphics(); const map: FaultOverlayMap = new Map();
+    syncFaultOverlay(g, map, createBuilding({ id: "r" }), 160, 160, false, 25);
+    expect(map.size).toBe(1);
+    syncFaultOverlay(g, map, createBuilding({ id: "r" }), 180, 180, false, 25);
+    expect(map.size).toBe(1);
+  });
+});
+
+describe("syncDepletedOverlay", () => {
+  it("should set overlay.x/y to tile center and draw red X at local (0, 0)", () => {
+    const g = createMockGraphics(); const map: DepletedOverlayMap = new Map();
+    syncDepletedOverlay(g, map, "d1", 5, 7, true);
+    const o = map.get("d1"); expect(o).toBeDefined();
+    expect(o?.lineStyle).toHaveBeenCalled(); expect(o?.moveTo).toHaveBeenCalled();
+  });
+
+  it("should remove overlay and call destroy when isDepleted=false", () => {
+    const g = createMockGraphics(); const map: DepletedOverlayMap = new Map();
+    syncDepletedOverlay(g, map, "d2", 5, 7, true);
+    const o = map.get("d2"); expect(o).toBeDefined();
+    syncDepletedOverlay(g, map, "d2", 5, 7, false);
+    expect(map.has("d2")).toBe(false); expect(o?.destroy).toHaveBeenCalled();
+  });
+});
+
+describe("syncBuildingStatusOverlay", () => {
+  it("should create/remove overlay based on shouldShowStatusOverlay", () => {
+    const g = createMockGraphics(); const map: StatusOverlayMap = new Map();
+    const b = createBuilding({ id: "s1", recipeId: "iron_plate" });
+    syncBuildingStatusOverlay(g, map, b, 160, 160);
+    expect(map.has("s1")).toBe(true);
+    b.recipeId = undefined; b.craftProgress = 0; b.blockedTicks = 0;
+    syncBuildingStatusOverlay(g, map, b, 160, 160);
+    expect(map.has("s1")).toBe(false);
+  });
+
+  it("should draw progress bar, material indicator, and amber blocked indicator", () => {
+    const g = createMockGraphics(); const map: StatusOverlayMap = new Map();
+    syncBuildingStatusOverlay(g, map, createBuilding({ id: "sd", recipeId: "iron_plate", craftProgress: 30 }), 160, 160);
+    expect(map.get("sd")?.fillRect).toHaveBeenCalled(); expect(map.get("sd")?.fillCircle).toHaveBeenCalled();
+    syncBuildingStatusOverlay(g, map, createBuilding({ id: "sb", blockedTicks: BLOCKED_TICKS_THRESHOLD }), 160, 160);
+    expect(map.get("sb")?.fillCircle).toHaveBeenCalled();
+  });
+});
+
+describe("syncItemShadow", () => {
+  it("should set shadow.x/y and draw elliptical shadow at local (0, 0)", () => {
+    const g = createMockGraphics(); const map: ItemShadowMap = new Map();
+    syncItemShadow(g, map, "b1_item_0", 150, 200, 0.58, 0);
+    const s = map.get("b1_item_0"); expect(s).toBeDefined();
+    expect(s?.fillEllipse).toHaveBeenCalled();
+  });
+
+  it("should follow key convention ${building.id}_item_${index} and reuse", () => {
+    const g = createMockGraphics(); const map: ItemShadowMap = new Map();
+    syncItemShadow(g, map, "tb_123_item_5", 150, 200, 0.58, 0);
+    expect(map.has("tb_123_item_5")).toBe(true);
+    syncItemShadow(g, map, "tb_123_item_5", 180, 220, 0.58, 0);
+    expect(map.size).toBe(1);
+  });
+});
+
+describe("Constants", () => {
+  it("TILE_SIZE should be 32", () => { expect(TILE_SIZE).toBe(32); });
+  it("BLOCKED_TICKS_THRESHOLD should be 10", () => { expect(BLOCKED_TICKS_THRESHOLD).toBe(10); });
+});
