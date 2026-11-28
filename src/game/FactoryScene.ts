@@ -263,6 +263,9 @@ export class FactoryScene extends Scene {
     const activeShadowKeys = new Set<string>();
     const activeDepletedKeys = new Set<string>();
 
+    // Factory function for creating graphics (used by sync* helpers only when needed)
+    const createGraphics = () => this.add.graphics();
+
     // Sync buildings with differential updates
     for (const building of Object.values(world.buildings)) {
       activeBuildingIds.add(building.id);
@@ -290,12 +293,10 @@ export class FactoryScene extends Scene {
       }
 
       // Sync fault overlay
-      const faultGraphics = this.add.graphics();
-      syncFaultOverlay(faultGraphics, this.faultOverlays, building, posX, posY, isHub, world.tick);
+      syncFaultOverlay(createGraphics, this.faultOverlays, building, posX, posY, isHub, world.tick);
 
       // Sync status overlay
-      const statusGraphics = this.add.graphics();
-      syncBuildingStatusOverlay(statusGraphics, this.statusOverlays, building, posX, posY);
+      syncBuildingStatusOverlay(createGraphics, this.statusOverlays, building, posX, posY);
 
       // Sync belt items
       for (let i = 0; i < building.beltItems.length; i++) {
@@ -320,7 +321,7 @@ export class FactoryScene extends Scene {
         }
 
         // Sync item shadow
-        syncItemShadow(this.add.graphics(), this.itemShadows, spriteKey, itemPos.x, itemPos.y, itemPos.scale, building.y + 0.4);
+        syncItemShadow(createGraphics, this.itemShadows, spriteKey, itemPos.x, itemPos.y, itemPos.scale, building.y + 0.4);
         activeShadowKeys.add(spriteKey);
       }
     }
@@ -332,13 +333,32 @@ export class FactoryScene extends Scene {
         if (!tile || !tile.deposit) continue;
 
         const key = `depleted_${x}_${y}`;
-        const tileCenterX = x * TILE_SIZE + TILE_SIZE / 2;
-        const tileCenterY = y * TILE_SIZE + TILE_SIZE / 2;
         
-        syncDepletedOverlay(this.add.graphics(), this.depletedOverlays, key, x, y, tile.deposit.remaining <= 0);
+        syncDepletedOverlay(createGraphics, this.depletedOverlays, key, x, y, tile.deposit.remaining <= 0);
         
         if (tile.deposit.remaining <= 0) {
           activeDepletedKeys.add(key);
+        }
+      }
+    }
+
+    // Update deposit sprite textures when stage changes
+    for (let y = 0; y < world.height; y++) {
+      for (let x = 0; x < world.width; x++) {
+        const tile = world.tiles[y]?.[x];
+        if (!tile || !tile.deposit) continue;
+
+        const depositKeyWithPos = `${tile.deposit.material}_${x}_${y}`;
+        const newStage = getDepositStage(tile.deposit.remaining, tile.deposit.initialAmount);
+        const cachedStage = this.depositStageCache.get(depositKeyWithPos);
+
+        if (cachedStage !== newStage) {
+          const sprite = this.depositSprites.get(depositKeyWithPos);
+          if (sprite) {
+            const newTextureKey = getDepositTextureKey(tile.deposit.material, 0, newStage);
+            sprite.setTexture(newTextureKey);
+            this.depositStageCache.set(depositKeyWithPos, newStage);
+          }
         }
       }
     }
