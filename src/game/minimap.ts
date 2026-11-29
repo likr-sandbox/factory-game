@@ -40,6 +40,8 @@ export interface MinimapOptions {
   cameraY?: number;
   /** Whether minimap is visible */
   visible?: boolean;
+  /** Whether minimap canvas starts collapsed (display: none) while keeping toggle button visible */
+  initialCollapsed?: boolean;
 }
 
 // ============================================================================
@@ -363,40 +365,151 @@ export function mountMinimap(
   
   // Initial visibility state
   let isVisible = options.visible ?? true;
+  const isInitialCollapsed = options.initialCollapsed ?? false;
   minimapContainer.style.display = isVisible ? "block" : "none";
+  // If initialCollapsed is true, hide the canvas but keep the container visible
+  if (isInitialCollapsed) {
+    canvas.style.display = "none";
+  }
+  
+  // Set touchAction to none to prevent scrolling/zooming on mobile during touch interactions
+  canvas.style.touchAction = "none";
+  
+  // Helper function to scale coordinates from CSS pixels to internal canvas coordinates
+  function scaleCoordinates(
+    clientX: number,
+    clientY: number,
+    rect: DOMRect
+  ): { x: number; y: number } {
+    // Scale based on the ratio of internal canvas size to displayed CSS size
+    const scaleX = MINIMAP_SIZE / rect.width;
+    const scaleY = MINIMAP_SIZE / rect.height;
+    const canvasX = (clientX - rect.left) * scaleX;
+    const canvasY = (clientY - rect.top) * scaleY;
+    return { x: canvasX, y: canvasY };
+  }
   
   // Setup event handlers
-  let isMouseDown = false;
+  let isPointerDown = false;
   
-  const handleMouseDown = (event: Event) => {
-    const mouseEvent = event as MouseEvent;
-    if (mouseEvent.target === canvas && currentMinimap) {
-      isMouseDown = true;
-      dragState.isDragging = true;
-      dragState.lastX = mouseEvent.clientX;
-      dragState.lastY = mouseEvent.clientY;
-      handleClick(currentMinimap, mouseEvent);
+  const handlePointerDown = (event: Event) => {
+    const pointerEvent = event as PointerEvent | TouchEvent;
+    if (event.target !== canvas || !currentMinimap) return;
+    
+    let clientX: number, clientY: number;
+    
+    if ("clientX" in pointerEvent && "clientY" in pointerEvent) {
+      // PointerEvent or MouseEvent
+      clientX = pointerEvent.clientX;
+      clientY = pointerEvent.clientY;
+    } else if ("touches" in pointerEvent && pointerEvent.touches.length > 0) {
+      // TouchEvent
+      const touch = pointerEvent.touches[0];
+      if (!touch) return;
+      clientX = touch.clientX;
+      clientY = touch.clientY;
+    } else {
+      return;
     }
+    
+    const rect = canvas.getBoundingClientRect();
+    const scaled = scaleCoordinates(clientX, clientY, rect);
+    
+    isPointerDown = true;
+    dragState.isDragging = true;
+    dragState.lastX = scaled.x;
+    dragState.lastY = scaled.y;
+    
+    // Create a mock object for handleClick
+    handleClick(currentMinimap, { clientX: scaled.x, clientY: scaled.y } as { clientX: number; clientY: number });
   };
   
-  const handleMouseUp = () => {
-    isMouseDown = false;
+  const handlePointerUp = () => {
+    isPointerDown = false;
     dragState.isDragging = false;
   };
   
-  const handleMouseMove = (event: Event) => {
-    const mouseEvent = event as MouseEvent;
-    if (isMouseDown && mouseEvent.target === canvas && currentMinimap) {
-      handleDrag(currentMinimap, mouseEvent);
+  const handlePointerMove = (event: Event) => {
+    const pointerEvent = event as PointerEvent | TouchEvent;
+    if (!isPointerDown || event.target !== canvas || !currentMinimap) return;
+    
+    let clientX: number, clientY: number;
+    
+    if ("clientX" in pointerEvent && "clientY" in pointerEvent) {
+      // PointerEvent or MouseEvent
+      clientX = pointerEvent.clientX;
+      clientY = pointerEvent.clientY;
+    } else if ("touches" in pointerEvent && pointerEvent.touches.length > 0) {
+      // TouchEvent
+      const touch = pointerEvent.touches[0];
+      if (!touch) return;
+      clientX = touch.clientX;
+      clientY = touch.clientY;
+    } else {
+      return;
+    }
+    
+    const rect = canvas.getBoundingClientRect();
+    const scaled = scaleCoordinates(clientX, clientY, rect);
+    
+    handleDrag(currentMinimap, { clientX: scaled.x, clientY: scaled.y } as { clientX: number; clientY: number });
+  };
+  
+  const handlePointerCancel = () => {
+    isPointerDown = false;
+    dragState.isDragging = false;
+  };
+  
+  // Add pointer/touch event listeners to canvas
+  canvas.addEventListener("pointerdown", handlePointerDown);
+  
+  // Keep mousedown for backward compatibility with existing code
+  const handleMouseDownCompat = (event: MouseEvent) => {
+    if (event.target === canvas && currentMinimap) {
+      // Convert mouse coordinates to scaled coordinates
+      const rect = canvas.getBoundingClientRect();
+      const scaled = scaleCoordinates(event.clientX, event.clientY, rect);
+      
+      isPointerDown = true;
+      dragState.isDragging = true;
+      dragState.lastX = scaled.x;
+      dragState.lastY = scaled.y;
+      
+      handleClick(currentMinimap, { clientX: scaled.x, clientY: scaled.y });
     }
   };
   
-  canvas.addEventListener("mousedown", handleMouseDown);
+  const handleMouseUpCompat = () => {
+    isPointerDown = false;
+    dragState.isDragging = false;
+  };
+  
+  const handleMouseMoveCompat = (event: MouseEvent) => {
+    if (!isPointerDown || event.target !== canvas || !currentMinimap) return;
+    
+    const rect = canvas.getBoundingClientRect();
+    const scaled = scaleCoordinates(event.clientX, event.clientY, rect);
+    
+    handleDrag(currentMinimap, { clientX: scaled.x, clientY: scaled.y });
+  };
+  
+  canvas.addEventListener("mousedown", handleMouseDownCompat);
   
   // Only add global event listeners if window is available (browser environment)
   if (typeof window !== "undefined") {
-    window.addEventListener("mouseup", handleMouseUp);
-    window.addEventListener("mousemove", handleMouseMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointercancel", handlePointerCancel);
+    
+    // Fallback touch event listeners for browsers without full pointer event support
+    window.addEventListener("touchstart", handlePointerDown, { passive: false });
+    window.addEventListener("touchend", handlePointerUp);
+    window.addEventListener("touchmove", handlePointerMove, { passive: false });
+    window.addEventListener("touchcancel", handlePointerCancel);
+    
+    // Mouse compatibility global listeners
+    window.addEventListener("mouseup", handleMouseUpCompat);
+    window.addEventListener("mousemove", handleMouseMoveCompat);
   }
   
   // Toggle button handler - only hide/show canvas, not the entire container
@@ -426,12 +539,24 @@ export function mountMinimap(
     
     /** Destroy minimap and clean up event listeners */
     destroy(): void {
-      canvas.removeEventListener("mousedown", handleMouseDown);
+      canvas.removeEventListener("pointerdown", handlePointerDown);
+      canvas.removeEventListener("mousedown", handleMouseDownCompat);
       
       // Only remove global event listeners if window is available
       if (typeof window !== "undefined") {
-        window.removeEventListener("mouseup", handleMouseUp);
-        window.removeEventListener("mousemove", handleMouseMove);
+        window.removeEventListener("pointerup", handlePointerUp);
+        window.removeEventListener("pointermove", handlePointerMove);
+        window.removeEventListener("pointercancel", handlePointerCancel);
+        
+        // Remove touch fallback listeners
+        window.removeEventListener("touchstart", handlePointerDown);
+        window.removeEventListener("touchend", handlePointerUp);
+        window.removeEventListener("touchmove", handlePointerMove);
+        window.removeEventListener("touchcancel", handlePointerCancel);
+        
+        // Remove mouse compatibility listeners
+        window.removeEventListener("mouseup", handleMouseUpCompat);
+        window.removeEventListener("mousemove", handleMouseMoveCompat);
       }
       
       toggleButton.removeEventListener("click", handleToggle);
