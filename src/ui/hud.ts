@@ -212,10 +212,15 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   infoContentQuests.className = "info-section info-content-quests";
   infoContentQuests.textContent = "クエスト：なし";
 
+  const infoContentBuildings = doc.createElement("div");
+  infoContentBuildings.className = "info-section info-content-buildings";
+  infoContentBuildings.textContent = "稼働/故障：0 / 0";
+
   infoDrawerEl.appendChild(infoCloseBtn);
   infoDrawerEl.appendChild(infoContentTutorial);
   infoDrawerEl.appendChild(infoContentTech);
   infoDrawerEl.appendChild(infoContentQuests);
+  infoDrawerEl.appendChild(infoContentBuildings);
 
   // Append to HUD bar (maintain existing order: spmEl, speedControlsEl, countEl, rpEl, tutorialEl, questsEl, techToggleBtn, seedToggleBtn)
   hudEl.appendChild(spmEl);
@@ -402,6 +407,9 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
       // Update building counts
       countEl.textContent = `稼働/故障：${summary.activeCount} / ${summary.faultedCount}`;
+
+      // Update info drawer buildings section (direct reference)
+      infoContentBuildings.textContent = `稼働/故障：${summary.activeCount} / ${summary.faultedCount}`;
 
       // Update research points
       rpEl.textContent = `RP:${summary.researchPoints}`;
