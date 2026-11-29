@@ -93,7 +93,7 @@ describe("mountPaletteBar", () => {
     const onBuildingSelect = vi.fn();
     const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect, onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
     const btns = container.querySelectorAll("button");
-    expect(btns.length).toBe(12); // 9 building + 3 action
+    expect(btns.length).toBe(13); // 9 building + 4 action (including 移動)
     expect(btns[0]!.textContent).toBe("採掘機");
     expect(btns[1]!.textContent).toBe("コンベア");
     expect(btns[2]!.textContent).toBe("分配器");
@@ -103,6 +103,47 @@ describe("mountPaletteBar", () => {
     expect(btns[6]!.textContent).toBe("組立機");
     expect(btns[7]!.textContent).toBe("不純物処理炉");
     expect(btns[8]!.textContent).toBe("センサー");
+    handle.destroy();
+  });
+
+  it("includes 移動 (pan) button in action group", () => {
+    const onPanMode = vi.fn();
+    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect: vi.fn(), onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn(), onPanMode });
+    const wrapper = container.children[0]!;
+    const actionGroup = wrapper.children[1]!;
+    const panBtn = Array.from(actionGroup.children).find(b => b.textContent === "移動") as MockElement;
+    expect(panBtn).toBeDefined();
+    expect(panBtn!.className).toContain("palette-action-btn");
+    
+    panBtn!.dispatchEvent("click");
+    expect(onPanMode).toHaveBeenCalled();
+    
+    handle.destroy();
+  });
+
+  it("highlights 移動 button when inputState.mode is 'pan'", () => {
+    const inputState = createInputState();
+    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect: vi.fn(), onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn(), onPanMode: vi.fn() });
+    
+    const world = createWorld(42);
+    handle.sync(world, inputState);
+    
+    const wrapper = container.children[0]!;
+    const actionGroup = wrapper.children[1]!;
+    const panBtn = Array.from(actionGroup.children).find(b => b.textContent === "移動") as MockElement;
+    
+    // Initially not highlighted
+    expect(panBtn!.className).not.toContain("selected");
+    expect(panBtn!.style.borderColor).toBe("");
+    
+    // Set to pan mode and sync
+    inputState.mode = "pan";
+    handle.sync(world, inputState);
+    
+    // Should be highlighted
+    expect(panBtn!.className).toContain("selected");
+    expect(panBtn!.style.borderColor).toBe("#e94560");
+    
     handle.destroy();
   });
 
@@ -216,7 +257,7 @@ describe("mountPaletteBar", () => {
     const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect, onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
     
     const allBtns = container.querySelectorAll("button");
-    expect(allBtns.length).toBe(12); // 9 building + 3 action
+    expect(allBtns.length).toBe(13); // 9 building + 4 action (including 移動)
     
     // Verify building buttons have canvas icons and labels (first 9 buttons)
     const buildingBtns = Array.from(allBtns).slice(0, 9);
@@ -273,7 +314,7 @@ describe("createInspector", () => {
     world.buildings["assembler1"] = { id: "assembler1", type: "assembler", x: 10, y: 20, direction: "E", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: false, load: 0, idleTicks: 0, blockedTicks: 0, recipeId: "copper_wire" };
     handle.update(world, { x: 10, y: 20 });
     const panel = container.children[0]!;
-    const infoDiv = panel.children[0]!;
+    const infoDiv = panel.children[1]!; // Header is now children[0], infoDiv is children[1]
     expect(infoDiv.textContent).toContain("組立機 (10, 20)");
     handle.destroy();
   });
@@ -367,6 +408,21 @@ describe("createInspector", () => {
     world.buildings["smelter1"] = { id: "smelter1", type: "smelter", x: 15, y: 15, direction: "N", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: false, load: 0, idleTicks: 0, blockedTicks: 0, recipeId: "iron_plate" };
     handle.update(world, { x: 15, y: 15 });
     expect(panel.style.display).not.toBe("none");
+    
+    handle.destroy();
+  });
+
+  it("includes close (×) button and calls onClose callback when clicked", () => {
+    const onClose = vi.fn();
+    const handle = createInspector(container as unknown as HTMLElement, { onRepair: vi.fn(), onSetRecipe: vi.fn(), onClose });
+    
+    const panel = container.children[0]!;
+    const closeBtn = panel.querySelector(".inspector-close-btn") as MockElement;
+    expect(closeBtn).toBeDefined();
+    expect(closeBtn!.textContent).toBe("×");
+    
+    closeBtn!.dispatchEvent("click");
+    expect(onClose).toHaveBeenCalled();
     
     handle.destroy();
   });

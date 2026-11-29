@@ -215,6 +215,10 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         inspector?.update(activeWorld, inputState.inspectedCoord);
       }
     },
+    onPanMode: () => {
+      inputState.mode = "pan";
+      paletteBar?.sync(activeWorld, inputState);
+    },
   });
 
   inspector = createInspector(inspectorContainer, {
@@ -256,6 +260,10 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       paletteBar?.sync(activeWorld, inputState);
       inspector?.update(activeWorld, inputState.inspectedCoord);
     },
+    onClose: () => {
+      inputState.inspectedCoord = null;
+      inspector?.update(activeWorld, null);
+    },
   });
 
   // Register WebMCP tools and mount panel
@@ -273,6 +281,42 @@ export function initGame(doc: Document = globalThis.document as Document): void 
 
   mountWebMcpPanel(webmcpContainer, webmcpHandle);
 
+  // Create camera controls container inside gameContainer
+  const cameraControlsContainer = doc.createElement("div");
+  cameraControlsContainer.id = "camera-controls";
+  cameraControlsContainer.style.cssText = "position:absolute;top:10px;left:10px;z-index:50;display:flex;gap:4px;";
+  gameContainer?.appendChild(cameraControlsContainer);
+  
+  // Zoom in button
+  const zoomInBtn = doc.createElement("button");
+  zoomInBtn.textContent = "+";
+  zoomInBtn.id = "camera-zoom-in";
+  zoomInBtn.style.cssText = "width:40px;height:40px;font-size:20px;background:rgba(22,33,62,0.9);color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;";
+  zoomInBtn.addEventListener("click", () => {
+    scene?.zoomBy(0.25);
+  });
+  cameraControlsContainer.appendChild(zoomInBtn);
+  
+  // Zoom out button
+  const zoomOutBtn = doc.createElement("button");
+  zoomOutBtn.textContent = "-";
+  zoomOutBtn.id = "camera-zoom-out";
+  zoomOutBtn.style.cssText = "width:40px;height:40px;font-size:20px;background:rgba(22,33,62,0.9);color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;";
+  zoomOutBtn.addEventListener("click", () => {
+    scene?.zoomBy(-0.25);
+  });
+  cameraControlsContainer.appendChild(zoomOutBtn);
+  
+  // Center hub button
+  const centerHubBtn = doc.createElement("button");
+  centerHubBtn.textContent = "⌂";
+  centerHubBtn.id = "camera-center-hub";
+  centerHubBtn.style.cssText = "width:40px;height:40px;font-size:18px;background:rgba(22,33,62,0.9);color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;";
+  centerHubBtn.addEventListener("click", () => {
+    scene?.centerCameraOnHub();
+  });
+  cameraControlsContainer.appendChild(centerHubBtn);
+  
   // Mount minimap - create container inside gameContainer if #minimap-container doesn't exist
   let actualMinimapContainer = minimapContainer;
   if (!actualMinimapContainer && gameContainer) {
@@ -287,6 +331,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         scene?.centerCameraOnTile(tileX, tileY);
       },
       visible: true,
+      initialCollapsed: true,
     });
   }
 

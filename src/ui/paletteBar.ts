@@ -10,6 +10,7 @@ export interface PaletteBarOptions {
   onRotate: () => void;
   onDemolish: () => void;
   onInspectToggle: () => void;
+  onPanMode?: () => void;
 }
 
 export interface PaletteBarHandle {
@@ -33,10 +34,12 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   container.innerHTML = "";
 
   const wrapper = doc.createElement("div");
+  wrapper.className = "palette-wrapper";
   wrapper.style.cssText = "display:flex;align-items:center;flex-wrap:nowrap;overflow-x:auto;gap:6px;width:100%;height:64px;min-height:64px";
   container.appendChild(wrapper);
 
   const buildingGroup = doc.createElement("div");
+  buildingGroup.className = "palette-building-group";
   buildingGroup.style.cssText = "display:flex;gap:6px;flex-shrink:0";
   wrapper.appendChild(buildingGroup);
 
@@ -79,8 +82,17 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   }
 
   const actionGroup = doc.createElement("div");
+  actionGroup.className = "palette-action-group";
   actionGroup.style.cssText = "display:flex;gap:6px;flex-shrink:0;align-items:center";
   wrapper.appendChild(actionGroup);
+
+  // Pan mode button (移動)
+  const panBtn = doc.createElement("button");
+  panBtn.textContent = "移動";
+  panBtn.className = "palette-action-btn";
+  panBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px";
+  panBtn.addEventListener("click", () => options.onPanMode?.());
+  actionGroup.appendChild(panBtn);
 
   const directionIndicator = doc.createElement("span");
   directionIndicator.className = "direction-indicator";
@@ -89,18 +101,21 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   const rotateBtn = doc.createElement("button");
   rotateBtn.textContent = ACTION_LABELS.rotate;
+  rotateBtn.className = "palette-action-btn";
   rotateBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px";
   rotateBtn.addEventListener("click", options.onRotate);
   actionGroup.appendChild(rotateBtn);
 
   const demolishBtn = doc.createElement("button");
   demolishBtn.textContent = ACTION_LABELS.demolish;
+  demolishBtn.className = "palette-action-btn";
   demolishBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px";
   demolishBtn.addEventListener("click", options.onDemolish);
   actionGroup.appendChild(demolishBtn);
 
   const inspectBtn = doc.createElement("button");
   inspectBtn.textContent = ACTION_LABELS.inspect;
+  inspectBtn.className = "palette-action-btn";
   inspectBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px";
   inspectBtn.addEventListener("click", options.onInspectToggle);
   actionGroup.appendChild(inspectBtn);
@@ -124,6 +139,12 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
         btn.style.boxShadow = "";
       }
     }
+
+    // Pan mode button highlighting
+    const isPan = inputState.mode === "pan";
+    panBtn.style.borderColor = isPan ? "#e94560" : "";
+    panBtn.style.boxShadow = isPan ? "0 0 8px #e94560" : "";
+    panBtn.classList.toggle("selected", isPan);
 
     const isInspect = inputState.mode === "inspect";
     inspectBtn.style.borderColor = isInspect ? "#e94560" : "";
@@ -162,7 +183,13 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   }
 
   function setFeedback(message: string | null): void {
-    feedbackElement.textContent = message ?? "";
+    if (message) {
+      feedbackElement.textContent = message;
+      feedbackElement.classList.add("visible");
+    } else {
+      feedbackElement.textContent = "";
+      feedbackElement.classList.remove("visible");
+    }
   }
 
   function destroy(): void {

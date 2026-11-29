@@ -5,7 +5,7 @@ import { isHubTile, getTile, oppositeDirection, inBounds } from "../sim/world";
 import { RECIPE_CATALOG } from "../sim/catalog";
 import { isRecipeUnlocked, isBuildingUnlocked } from "../sim/progression";
 
-export type InputMode = "place" | "demolish" | "inspect";
+export type InputMode = "place" | "pan" | "demolish" | "inspect";
 
 export interface InputState {
   mode: InputMode;
@@ -105,6 +105,14 @@ export function handleTileClick(
     });
   } else if (state.mode === "demolish") {
     return removeArea(world, { x, y, width: 1, height: 1 });
+  } else if (state.mode === "pan") {
+    const tile = getTile(world, x, y);
+    if (tile?.buildingId) {
+      state.inspectedCoord = { x, y };
+    } else {
+      state.inspectedCoord = null;
+    }
+    return { success: true, worldTick: world.tick };
   } else if (state.mode === "inspect") {
     state.inspectedCoord = { x, y };
     return { success: true, worldTick: world.tick };
@@ -132,6 +140,12 @@ export function endBeltDrag(world: WorldState, state: InputState, endX: number, 
   state.dragStartX = null;
   state.dragStartY = null;
   return result;
+}
+
+export function cancelBeltDrag(state: InputState): void {
+  state.isDraggingBelt = false;
+  state.dragStartX = null;
+  state.dragStartY = null;
 }
 
 export function applyRecipe(world: WorldState, x: number, y: number, recipeId: RecipeId): ActionResult {
