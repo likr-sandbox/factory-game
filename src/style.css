@@ -809,13 +809,20 @@ html, body {
     padding: 2px 8px;
     flex-wrap: nowrap;
     overflow-x: auto;
-    overflow-y: hidden;
+    overflow-y: visible;
   }
 
   .hud-item {
     padding: 3px 6px;
     font-size: 11px;
     min-width: fit-content;
+  }
+
+  /* Hide overflow elements on mobile */
+  .building-counts,
+  .tutorial-display,
+  .quests-display {
+    display: none;
   }
 
   .seed-input {
@@ -849,6 +856,8 @@ html, body {
     width: 100%;
     overflow-x: auto;
     flex-shrink: 0;
+    touch-action: pan-x;
+    -webkit-overflow-scrolling: touch;
   }
 
   .palette-action-group {
@@ -880,10 +889,10 @@ html, body {
     font-size: 13px;
   }
 
-  /* Inspector bottom sheet style */
+  /* Inspector positioned directly above bottom palette dock */
   #inspector-container {
     position: fixed;
-    bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
+    bottom: calc(108px + env(safe-area-inset-bottom, 0px));
     right: 10px;
     left: 10px;
     max-width: none;
@@ -908,9 +917,9 @@ html, body {
     font-size: 24px;
   }
 
-  /* WebMCP panel adjusted to not conflict with minimap */
+  /* WebMCP panel adjusted to not conflict with minimap - positioned below inspector */
   #webmcp-container {
-    bottom: calc(100px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(180px + env(safe-area-inset-bottom, 0px));
     left: 10px;
   }
 
@@ -919,9 +928,9 @@ html, body {
     max-height: 200px;
   }
 
-  /* Minimap repositioned to avoid conflicts */
+  /* Minimap repositioned to avoid conflicts - above WebMCP */
   .minimap-container {
-    bottom: calc(100px + env(safe-area-inset-bottom, 0px));
+    bottom: calc(220px + env(safe-area-inset-bottom, 0px));
     right: 10px;
   }
 
@@ -954,6 +963,26 @@ html, body {
   /* Larger input/select font sizes for mobile */
   input, select {
     font-size: 16px !important;
+  }
+
+  /* Mobile popover/drawer positioning - fixed overlay to prevent clipping */
+  .hud-popover,
+  .tech-drawer,
+  .seed-popover,
+  .info-drawer {
+    position: fixed !important;
+    left: 8px !important;
+    right: 8px !important;
+    width: auto !important;
+    max-height: 60dvh !important;
+    overflow-y: auto !important;
+    top: 50px !important;
+    z-index: 100 !important;
+  }
+
+  /* Info drawer specific styling */
+  .info-drawer {
+    max-height: 70dvh !important;
   }
 }
 
