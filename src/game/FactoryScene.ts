@@ -36,6 +36,10 @@ export const ZOOM_MIN = 0.5;
 export const ZOOM_MAX = 2.5;
 export const ZOOM_SENSITIVITY = 0.1;
 
+// Touch input thresholds
+const TAP_THRESHOLD = 10;    // Max pixels moved to be considered a tap
+const DRAG_THRESHOLD = 12;   // Min pixels moved to be considered a drag (for touch placement)
+
 const CAMERA_SPEED = 5;
 
 export class FactoryScene extends Scene {
@@ -180,6 +184,12 @@ export class FactoryScene extends Scene {
     this.touchControls.setGestureCallback((type, value) => {
       if (type === "zoom") {
         this.cameras.main.zoom = value;
+      } else if (type === "pan") {
+        // Pan with value 0 indicates a tap was detected
+        if (value === 0) {
+          // Tap detected - could trigger inspect or placement confirmation
+          // This is handled by the pointerup event in setupCameraControls
+        }
       }
     });
     this.touchControls.setOnCancelInteractionCallback(() => {
@@ -459,15 +469,39 @@ export class FactoryScene extends Scene {
 
     let dragStartTile: { x: number; y: number } | null = null;
 
+    // Track touch drag state for threshold-based confirmation
+    let touchDragStartPosition: { x: number; y: number } | null = null;
+    let isTouchDragTracking = false;
+
     this.input.on("pointerdown", (pointer: Phaser.Input.Pointer) => {
       if (pointer.button === 1 || pointer.button === 2) {
         // Middle or right mouse button - start camera pan
         this.cameraPanStart = { x: pointer.x, y: pointer.y };
         this.lastMousePos = { x: pointer.x, y: pointer.y };
       } else if (pointer.button === 0) {
-        // Left mouse button - handle tile click or belt drag
         const tileX = Math.floor(pointer.worldX / TILE_SIZE);
         const tileY = Math.floor(pointer.worldY / TILE_SIZE);
+
+        // For touch input or pan mode, track drag start position for threshold detection
+        // Use type assertion for pointerType as it may not be in Phaser's type definition
+        const isTouchInput = (pointer as any).pointerType === "touch";
+        if (isTouchInput || this.inputState?.mode === "pan") {
+          touchDragStartPosition = { x: pointer.x, y: pointer.y };
+          isTouchDragTracking = true;
+          
+          // For pan mode, don't immediately handle tile click - wait to see if it's a tap or drag
+          if (this.inputState?.mode === "pan") {
+            return; // Defer click handling until pointerup
+          }
+          
+          // For touch input with non-conveyor operations, track for threshold
+          if (this.inputState?.mode === "place" && this.inputState.selectedBuilding !== "belt") {
+            return; // Defer placement until pointerup if drag threshold not exceeded
+          }
+          if (this.inputState?.mode === "demolish") {
+            return; // Defer demolition until pointerup if drag threshold not exceeded
+          }
+        }
 
         // Check if we're starting a belt drag (holding shift or in place mode with belt selected)
         if (this.inputState?.mode === "place" && this.inputState.selectedBuilding === "belt") {
@@ -502,6 +536,31 @@ export class FactoryScene extends Scene {
         camera.scrollX -= dx / camera.zoom;
         camera.scrollY -= dy / camera.zoom;
         this.lastMousePos = { x: pointer.x, y: pointer.y };
+      }
+
+      // Handle pan mode 1-finger drag pan and touch drag threshold
+      if (isTouchDragTracking && touchDragStartPosition) {
+        const dx = pointer.x - touchDragStartPosition.x;
+        const dy = pointer.y - touchDragStartPosition.y;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+
+        // For pan mode: if drag exceeds tap threshold, start camera pan
+        if (this.inputState?.mode === "pan" && distance > 10) {
+          // Transition to camera pan mode
+          this.cameraPanStart = { x: pointer.x, y: pointer.y };
+          this.lastMousePos = { x: pointer.x, y: pointer.y };
+          isTouchDragTracking = false;
+        }
+
+        // For touch placement/demolition: if drag exceeds threshold, transition to camera pan
+        const isTouchInput = (pointer as any).pointerType === "touch";
+        if (isTouchInput && distance > DRAG_THRESHOLD) {
+          // Transition to camera pan to prevent accidental placement/demolition
+          this.cameraPanStart = { x: pointer.x, y: pointer.y };
+          this.lastMousePos = { x: pointer.x, y: pointer.y };
+          isTouchDragTracking = false;
+          touchDragStartPosition = null;
+        }
       }
 
       // Track hover position for ghost updates on rotation
@@ -552,24 +611,75 @@ export class FactoryScene extends Scene {
       if (pointer.button === 1 || pointer.button === 2) {
         this.cameraPanStart = null;
         this.lastMousePos = null;
-      } else if (pointer.button === 0 && this.inputState?.isDraggingBelt && dragStartTile) {
-        // End belt drag
-        const endTileX = Math.floor(pointer.worldX / TILE_SIZE);
-        const endTileY = Math.floor(pointer.worldY / TILE_SIZE);
-        
-        if (this.world && this.inputState) {
-          const result = endBeltDrag(this.world, this.inputState, endTileX, endTileY);
-          if (result.success) {
-            this.events.emit("worldMutated");
-          } else {
-            this.events.emit("actionFailed", result.error);
+      } else if (pointer.button === 0) {
+        // Handle tap detection for pan mode and touch placement/demolition
+        if (isTouchDragTracking && touchDragStartPosition && (!this.inputState?.isDraggingBelt)) {
+          const dx = pointer.x - touchDragStartPosition.x;
+          const dy = pointer.y - touchDragStartPosition.y;
+          const distance = Math.sqrt(dx * dx + dy * dy);
+          
+          // If movement was within tap threshold, treat as tap
+          if (distance <= 10) {
+            const tileX = Math.floor(pointer.worldX / TILE_SIZE);
+            const tileY = Math.floor(pointer.worldY / TILE_SIZE);
+            
+            if (this.world && this.inputState) {
+              // For pan mode: handle tile click for inspect
+              if (this.inputState.mode === "pan") {
+                const result = handleTileClick(this.world, this.inputState, tileX, tileY);
+                if (result.success) {
+                  // After handleTileClick, mode may have changed to "inspect"
+                  // Use type assertion to bypass TypeScript narrowing
+                  if ((this.inputState.mode as string) === "inspect" && this.modeOverlay && this.inputState.inspectedCoord) {
+                    this.modeOverlay.setMode("inspect");
+                    this.modeOverlay.setSelectedTile(this.inputState.inspectedCoord.x, this.inputState.inspectedCoord.y);
+                  }
+                  this.events.emit("worldMutated");
+                }
+              }
+              // For touch placement/demolition: confirm action on tap
+              else {
+                const isTouchInput = (pointer as any).pointerType === "touch";
+                if (isTouchInput) {
+                  if (this.inputState.mode === "place" && this.inputState.selectedBuilding !== "belt") {
+                    const result = handleTileClick(this.world, this.inputState, tileX, tileY);
+                    if (result.success) {
+                      this.events.emit("worldMutated");
+                    }
+                  } else if (this.inputState.mode === "demolish") {
+                    const result = handleTileClick(this.world, this.inputState, tileX, tileY);
+                    if (result.success) {
+                      this.events.emit("worldMutated");
+                    }
+                  }
+                }
+              }
+            }
           }
+          
+          isTouchDragTracking = false;
+          touchDragStartPosition = null;
         }
-        // Hide belt drag preview
-        if (this.beltDragPreview) {
-          this.beltDragPreview.hide();
+        
+        // Handle belt drag end
+        if (this.inputState?.isDraggingBelt && dragStartTile) {
+          const endTileX = Math.floor(pointer.worldX / TILE_SIZE);
+          const endTileY = Math.floor(pointer.worldY / TILE_SIZE);
+          
+          if (this.world && this.inputState) {
+            const result = endBeltDrag(this.world, this.inputState, endTileX, endTileY);
+            if (result.success) {
+              this.events.emit("worldMutated");
+            } else {
+              this.events.emit("actionFailed", result.error);
+            }
+          }
+          // Hide belt drag preview
+          if (this.beltDragPreview) {
+            this.beltDragPreview.hide();
+          }
+          dragStartTile = null;
         }
-        dragStartTile = null;
       }
     });
 
