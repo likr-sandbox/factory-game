@@ -612,6 +612,13 @@ export class FactoryScene extends Scene {
         this.cameraPanStart = null;
         this.lastMousePos = null;
       } else if (pointer.button === 0) {
+        // Reset camera pan state if it was set during pan mode drag or touch drag
+        // This prevents continuous panning after pointer release
+        if (this.cameraPanStart && this.lastMousePos) {
+          this.cameraPanStart = null;
+          this.lastMousePos = null;
+        }
+
         // Handle tap detection for pan mode and touch placement/demolition
         if (isTouchDragTracking && touchDragStartPosition && (!this.inputState?.isDraggingBelt)) {
           const dx = pointer.x - touchDragStartPosition.x;
@@ -645,11 +652,15 @@ export class FactoryScene extends Scene {
                     const result = handleTileClick(this.world, this.inputState, tileX, tileY);
                     if (result.success) {
                       this.events.emit("worldMutated");
+                    } else {
+                      this.events.emit("actionFailed", result.error);
                     }
                   } else if (this.inputState.mode === "demolish") {
                     const result = handleTileClick(this.world, this.inputState, tileX, tileY);
                     if (result.success) {
                       this.events.emit("worldMutated");
+                    } else {
+                      this.events.emit("actionFailed", result.error);
                     }
                   }
                 }
