@@ -291,7 +291,7 @@ export class BeltDragPreview {
 export class ModeOverlay {
   private graphics: GameObjects.Graphics | null = null;
   private scene: Scene;
-  private mode: "place" | "demolish" | "inspect" = "place";
+  private mode: "place" | "pan" | "demolish" | "inspect" = "place";
   private hoveredTile: { x: number; y: number } | null = null;
   private selectedTile: { x: number; y: number } | null = null;
 
@@ -301,10 +301,14 @@ export class ModeOverlay {
 
   /**
    * Set the current input mode and update overlay accordingly
-   * @param mode - The input mode ("place", "demolish", or "inspect")
+   * @param mode - The input mode ("place", "pan", "demolish", or "inspect")
    */
-  setMode(mode: "place" | "demolish" | "inspect"): void {
+  setMode(mode: "place" | "pan" | "demolish" | "inspect"): void {
     this.mode = mode;
+    // Clear demolish hover when switching away from demolish mode
+    if (this.mode !== "demolish") {
+      this.hoveredTile = null;
+    }
     this.update();
   }
 
@@ -347,8 +351,8 @@ export class ModeOverlay {
 
     this.graphics.clear();
 
-    // Always draw the tile grid in place and demolish modes
-    if (this.mode === "place" || this.mode === "demolish") {
+    // Always draw the tile grid in place, pan, and demolish modes
+    if (this.mode === "place" || this.mode === "pan" || this.mode === "demolish") {
       this.drawGrid();
     }
 

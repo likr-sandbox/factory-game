@@ -4,7 +4,7 @@ import { isHubTile } from "../../src/sim/world";
 import type { WorldState } from "../../src/sim/types";
 import {
   createInputState, rotateDirection, rotateBuildingAt, handleTileClick,
-  startBeltDrag, endBeltDrag, applyRecipe, repairBuilding,
+  startBeltDrag, endBeltDrag, cancelBeltDrag, applyRecipe, repairBuilding,
   canPlaceBuildingAt, computeBeltPreviewPath,
 } from "../../src/game/input";
 
@@ -134,6 +134,62 @@ describe("Input Controller", () => {
       const s = createInputState(); s.mode = "inspect";
       handleTileClick(world, s, 15, 20);
       expect(s.inspectedCoord).toEqual({ x: 15, y: 20 });
+    });
+  });
+
+  describe("handleTileClick - pan mode", () => {
+    it("should set inspectedCoord when clicking on a tile with a building in pan mode", () => {
+      world = createWorld(42);
+      const ps = createInputState(); ps.mode = "place"; ps.selectedBuilding = "belt";
+      handleTileClick(world, ps, 10, 10); // Place a building
+      
+      const s = createInputState(); s.mode = "pan";
+      const r = handleTileClick(world, s, 10, 10);
+      expect(r.success).toBe(true);
+      expect(s.inspectedCoord).toEqual({ x: 10, y: 10 });
+    });
+
+    it("should clear inspectedCoord when clicking on an empty tile in pan mode", () => {
+      world = createWorld(42);
+      const s = createInputState(); s.mode = "pan"; s.inspectedCoord = { x: 5, y: 5 };
+      const r = handleTileClick(world, s, 20, 20);
+      expect(r.success).toBe(true);
+      expect(s.inspectedCoord).toBeNull();
+    });
+
+    it("should return success with worldTick when clicking empty ground in pan mode", () => {
+      world = createWorld(42);
+      const s = createInputState(); s.mode = "pan";
+      const r = handleTileClick(world, s, 25, 30);
+      expect(r.success).toBe(true);
+      if (r.success) {
+        expect(r.worldTick).toBe(world.tick);
+      }
+    });
+  });
+
+  describe("cancelBeltDrag", () => {
+    it("should cancel an active belt drag", () => {
+      const s = createInputState();
+      startBeltDrag(s, 10, 10);
+      expect(s.isDraggingBelt).toBe(true);
+      expect(s.dragStartX).toBe(10);
+      expect(s.dragStartY).toBe(10);
+      
+      cancelBeltDrag(s);
+      expect(s.isDraggingBelt).toBe(false);
+      expect(s.dragStartX).toBeNull();
+      expect(s.dragStartY).toBeNull();
+    });
+
+    it("should handle canceling when no drag is active", () => {
+      const s = createInputState();
+      expect(s.isDraggingBelt).toBe(false);
+      
+      cancelBeltDrag(s);
+      expect(s.isDraggingBelt).toBe(false);
+      expect(s.dragStartX).toBeNull();
+      expect(s.dragStartY).toBeNull();
     });
   });
 
