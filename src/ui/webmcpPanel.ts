@@ -35,9 +35,9 @@ export function mountWebMcpPanel(container: HTMLElement, handle: WebMcpHandle): 
   const content = doc.createElement("div");
   content.className = "webmcp-panel-content";
 
-  // Compact status badge for collapsed view
+  // Compact status badge for collapsed/mobile view (space-saving)
   const badge = doc.createElement("span");
-  badge.className = "webmcp-panel-badge";
+  badge.className = "webmcp-panel-badge webmcp-panel-badge-compact";
   badge.textContent = handle.detected ? "接続済み" : "手動";
 
   // Status text (full description shown when expanded)

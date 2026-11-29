@@ -20,12 +20,22 @@ class MockElement {
 
   appendChild(child: MockElement): void { child.parentNode = this; this.children.push(child); }
   removeChild(child: MockElement): void { const idx = this.children.indexOf(child); if (idx !== -1) { this.children.splice(idx, 1); child.parentNode = null; } }
+  contains(child: MockElement | Node): boolean { 
+    if (!(child instanceof MockElement)) return false;
+    let current: MockElement | null = child;
+    while (current && current.parentNode !== this) {
+      current = current.parentNode;
+    }
+    return current?.parentNode === this;
+  }
   querySelectorAll(sel: string): MockElement[] { 
     if (sel === ".speed-btn") return this.children.filter(c => c.className.includes("speed-btn"));
     if (sel === ".tech-btn") return this.children.filter(c => c.className.includes("tech-btn"));
     if (sel === ".hud-item") return this.children.filter(c => c.className.includes("hud-item"));
     if (sel === ".tech-drawer") return this.children.filter(c => c.className.includes("tech-drawer"));
     if (sel === ".seed-popover") return this.children.filter(c => c.className.includes("seed-popover"));
+    if (sel === ".info-drawer") return this.children.filter(c => c.className.includes("info-drawer"));
+    if (sel === ".info-toggle-btn") return this.children.filter(c => c.className.includes("info-toggle-btn"));
     return [];
   }
   classList = { 
@@ -145,7 +155,7 @@ describe("mountHud", () => {
 
   it("should cleanup on destroy", () => {
     const handle = mountHud(container as unknown as HTMLElement);
-    expect(container.children).toHaveLength(3); // hud-bar + tech-drawer + seed-popover
+    expect(container.children).toHaveLength(4); // hud-bar + tech-drawer + seed-popover + info-drawer
     handle.destroy();
     expect(container.children).toHaveLength(0);
   });
@@ -644,7 +654,7 @@ describe("mountHud", () => {
 
   it("should cleanup on destroy", () => {
     const handle = mountHud(container as unknown as HTMLElement);
-    expect(container.children).toHaveLength(3); // hud-bar + tech-drawer + seed-popover
+    expect(container.children).toHaveLength(4); // hud-bar + tech-drawer + seed-popover + info-drawer
     handle.destroy();
     expect(container.children).toHaveLength(0);
   });
@@ -789,5 +799,134 @@ describe("mountHud", () => {
     expect(texts).toContain("高度精錬技術 (150RP)");
     
     handle.destroy();
+  });
+
+  it("should have info toggle button at the end of HUD", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    const hud = container.children[0]!;
+    
+    // Info toggle button should be at index 8 (after spmEl, speedControlsEl, countEl, rpEl, tutorialEl, questsEl, techToggleBtn, seedToggleBtn)
+    const infoToggleBtn = hud.children[8]!;
+    expect(infoToggleBtn.className).toContain("info-toggle-btn");
+    expect(infoToggleBtn.textContent).toBe("情報");
+    
+    handle.destroy();
+  });
+
+  it("should have info drawer with close button and sections", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    const infoDrawer = container.children[3]!; // info-drawer is the 4th element (after hud-bar, tech-drawer, seed-popover)
+    
+    expect(infoDrawer.className).toContain("info-drawer");
+    expect(infoDrawer.style.display).toBe("none");
+    
+    // Should have close button
+    const closeBtn = infoDrawer.children[0]!;
+    expect(closeBtn.className).toContain("info-close-btn");
+    expect(closeBtn.textContent).toBe("×");
+    
+    // Should have three content sections
+    expect(infoDrawer.children[1]!.className).toContain("info-content-tutorial");
+    expect(infoDrawer.children[2]!.className).toContain("info-content-tech");
+    expect(infoDrawer.children[3]!.className).toContain("info-content-quests");
+    
+    handle.destroy();
+  });
+
+  it("should open info drawer when info toggle button clicked", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    const hud = container.children[0]!;
+    const infoToggleBtn = hud.children[8]!;
+    const infoDrawer = container.children[3]!;
+    
+    // Initially hidden
+    expect(infoDrawer.style.display).toBe("none");
+    
+    // Click to open
+    infoToggleBtn.dispatchEvent("click");
+    expect(infoDrawer.style.display).not.toBe("none");
+    expect(infoToggleBtn.className).toContain("active");
+    
+    handle.destroy();
+  });
+
+  it("should close info drawer when close button clicked", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    const hud = container.children[0]!;
+    const infoToggleBtn = hud.children[8]!;
+    const infoDrawer = container.children[3]!;
+    
+    // Open first
+    infoToggleBtn.dispatchEvent("click");
+    expect(infoDrawer.style.display).not.toBe("none");
+    
+    // Close via close button
+    const closeBtn = infoDrawer.children[0]!;
+    closeBtn.dispatchEvent("click");
+    expect(infoDrawer.style.display).toBe("none");
+    expect(infoToggleBtn.className.includes("active")).toBe(false);
+    
+    handle.destroy();
+  });
+
+  it("should update info drawer sections on world update", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    const world = makeWorld();
+    world.tutorialPhase = 1;
+    world.unlockedTechs = ["filter_splitter"];
+    world.activeQuests = [
+      {
+        questId: "quest_0",
+        stepIndex: 0,
+        progress: { iron_plate: 5 },
+        startedAtTick: 500,
+        questCatalogId: "iron_plate",
+        targets: { iron_plate: 15 },
+        rewardPoints: 50,
+      } as ActiveQuestState,
+    ];
+    world.tick = 1000;
+    
+    handle.update(world);
+    
+    const infoDrawer = container.children[3]!;
+    const infoContentTutorial = infoDrawer.children[1]!;
+    const infoContentTech = infoDrawer.children[2]!;
+    const infoContentQuests = infoDrawer.children[3]!;
+    
+    expect(infoContentTutorial.textContent).toContain("チュートリアル：Phase 1");
+    expect(infoContentTech.textContent).toBe("研究：1/8");
+    expect(infoContentQuests.textContent).toContain("クエスト");
+    
+    handle.destroy();
+  });
+
+  it("should close other popovers when info drawer is opened", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    const hud = container.children[0]!;
+    const techToggleBtn = hud.children[6]!;
+    const seedToggleBtn = hud.children[7]!;
+    const infoToggleBtn = hud.children[8]!;
+    const techDrawer = container.children[1]!;
+    const seedPopover = container.children[2]!;
+    const infoDrawer = container.children[3]!;
+    
+    // Open tech drawer
+    techToggleBtn.dispatchEvent("click");
+    expect(techDrawer.style.display).not.toBe("none");
+    
+    // Open info drawer (should close tech drawer)
+    infoToggleBtn.dispatchEvent("click");
+    expect(techDrawer.style.display).toBe("none");
+    expect(infoDrawer.style.display).not.toBe("none");
+    
+    handle.destroy();
+  });
+
+  it("should cleanup info drawer on destroy", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    expect(container.children).toHaveLength(4); // hud-bar + tech-drawer + seed-popover + info-drawer
+    handle.destroy();
+    expect(container.children).toHaveLength(0);
   });
 });
