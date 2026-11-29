@@ -18,20 +18,29 @@
 
 html, body {
   width: 100%;
-  height: 100%;
+  height: 100dvh;
   overflow: hidden;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
   font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
   background-color: var(--bg-dark);
   color: var(--text-primary);
+  margin: 0;
+  padding: env(safe-area-inset-top, 0) env(safe-area-inset-right, 0) env(safe-area-inset-bottom, 0) env(safe-area-inset-left, 0);
 }
 
 #app {
   width: 100vw;
-  height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   position: relative;
   overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* Game Container - Center canvas area (flexible, takes remaining space) */
@@ -226,6 +235,22 @@ html, body {
 .palette-feedback {
   font-size: 11px;
   color: var(--text-secondary);
+}
+
+.palette-feedback.visible {
+  position: fixed;
+  bottom: calc(50% + 60px);
+  left: 50%;
+  transform: translateX(-50%);
+  background-color: rgba(233, 69, 96, 0.95);
+  color: white;
+  padding: 12px 24px;
+  border-radius: 8px;
+  font-size: 14px;
+  z-index: 100;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  white-space: nowrap;
+  text-align: center;
 }
 
 .palette-btn {
@@ -770,4 +795,302 @@ html, body {
   height: 12px;
   border-radius: 2px;
   border: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+/* ============================================================================
+   Mobile Responsive Styles (max-width: 768px)
+   ============================================================================ */
+
+@media (max-width: 768px) {
+  /* Adjust top HUD for horizontal overflow - reduce height and compact elements */
+  #hud-container {
+    height: 40px;
+    max-height: 44px;
+    padding: 2px 8px;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: visible;
+  }
+
+  .hud-item {
+    padding: 3px 6px;
+    font-size: 11px;
+    min-width: fit-content;
+  }
+
+  /* Hide overflow elements on mobile */
+  .building-counts,
+  .tutorial-display,
+  .quests-display {
+    display: none;
+  }
+
+  .seed-input {
+    font-size: 16px !important;
+    min-width: 80px;
+  }
+
+  select, input[type="text"], input[type="number"] {
+    font-size: 16px !important;
+  }
+
+  /* Two-row bottom dock: actions on top row always visible, palette swipable on bottom row */
+  #palette-container {
+    flex-direction: column;
+    height: auto;
+    min-height: 100px;
+    max-height: 120px;
+    padding: 2px 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+
+  .palette-wrapper {
+    flex-wrap: wrap !important;
+    min-height: 52px !important;
+    height: auto !important;
+  }
+
+  .palette-building-group {
+    order: 2;
+    width: 100%;
+    overflow-x: auto;
+    flex-shrink: 0;
+    touch-action: pan-x;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .palette-action-group {
+    order: 1;
+    width: 100%;
+    justify-content: space-around;
+    flex-shrink: 0;
+  }
+
+  .palette-btn {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+
+  .palette-icon {
+    width: 32px;
+    height: 32px;
+  }
+
+  .palette-label {
+    font-size: 11px;
+  }
+
+  .palette-action-btn {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 8px 12px;
+    font-size: 13px;
+  }
+
+  /* Inspector positioned directly above bottom palette dock */
+  #inspector-container {
+    position: fixed;
+    bottom: calc(108px + env(safe-area-inset-bottom, 0px));
+    right: 10px;
+    left: 10px;
+    max-width: none;
+    z-index: 60;
+  }
+
+  .inspector-panel {
+    max-width: none;
+    margin: 0 auto;
+    max-height: 40vh;
+    overflow-y: auto;
+    background-color: rgba(22, 33, 62, 0.98);
+    backdrop-filter: blur(8px);
+    border-radius: 12px 12px 0 0;
+    border: 2px solid var(--border-color);
+    border-bottom: none;
+  }
+
+  .inspector-close-btn {
+    min-width: 40px;
+    min-height: 40px;
+    font-size: 24px;
+  }
+
+  /* WebMCP panel adjusted to not conflict with minimap - positioned below inspector */
+  #webmcp-container {
+    bottom: calc(180px + env(safe-area-inset-bottom, 0px));
+    left: 10px;
+  }
+
+  .webmcp-panel:not(.collapsed) {
+    max-width: min(320px, calc(100vw - 32px));
+    max-height: 200px;
+  }
+
+  /* Minimap repositioned to avoid conflicts - above WebMCP */
+  .minimap-container {
+    bottom: calc(220px + env(safe-area-inset-bottom, 0px));
+    right: 10px;
+  }
+
+  .minimap-canvas {
+    width: 100px;
+    height: 100px;
+  }
+
+  /* Camera controls larger touch targets */
+  #camera-controls {
+    top: calc(env(safe-area-inset-top, 0px) + 10px);
+    left: 10px;
+    gap: 6px;
+  }
+
+  #camera-controls button {
+    width: 48px;
+    height: 48px;
+    font-size: 22px;
+    min-width: 48px;
+    min-height: 48px;
+  }
+
+  /* Ensure buttons have minimum touch target size */
+  button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* Larger input/select font sizes for mobile */
+  input, select {
+    font-size: 16px !important;
+  }
+
+  /* Mobile popover/drawer positioning - fixed overlay to prevent clipping */
+  .hud-popover,
+  .tech-drawer,
+  .seed-popover,
+  .info-drawer {
+    position: fixed !important;
+    left: 8px !important;
+    right: 8px !important;
+    width: auto !important;
+    max-height: 60dvh !important;
+    overflow-y: auto !important;
+    top: 50px !important;
+    z-index: 100 !important;
+  }
+
+  /* Info drawer specific styling */
+  .info-drawer {
+    max-height: 70dvh !important;
+  }
+}
+
+/* ============================================================================
+   Short Height Breakpoint (max-height: 500px)
+   ============================================================================ */
+
+@media (max-height: 500px) {
+  /* Compact HUD for short screens */
+  #hud-container {
+    height: 36px;
+    max-height: 40px;
+    padding: 1px 6px;
+  }
+
+  .hud-item {
+    padding: 2px 4px;
+    font-size: 10px;
+  }
+
+  /* Compact two-row dock */
+  #palette-container {
+    min-height: 80px;
+    max-height: 100px;
+  }
+
+  .palette-action-group {
+    justify-content: space-around;
+  }
+
+  .palette-action-btn {
+    min-width: 40px;
+    min-height: 40px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  .palette-building-group {
+    order: 2;
+  }
+
+  /* Compact inspector */
+  #inspector-container {
+    bottom: calc(env(safe-area-inset-bottom, 0px) + 5px);
+  }
+
+  .inspector-panel {
+    max-height: 30vh;
+    padding: 6px 10px;
+    font-size: 11px;
+  }
+
+  /* Smaller minimap */
+  .minimap-canvas {
+    width: 80px;
+    height: 80px;
+  }
+
+  /* Adjust camera controls */
+  #camera-controls button {
+    width: 40px;
+    height: 40px;
+    font-size: 18px;
+    min-width: 40px;
+    min-height: 40px;
+  }
+}
+
+/* ============================================================================
+   Desktop Layout (>= 1024px) - Maintain original behavior
+   ============================================================================ */
+
+@media (min-width: 1024px) {
+  #hud-container {
+    overflow: visible;
+  }
+
+  #palette-container {
+    flex-direction: row;
+    height: 58px;
+    max-height: 68px;
+  }
+
+  .palette-wrapper {
+    flex-wrap: nowrap !important;
+    min-height: 64px !important;
+    height: 64px !important;
+  }
+
+  .palette-building-group {
+    order: 1;
+    width: auto;
+  }
+
+  .palette-action-group {
+    order: 2;
+    width: auto;
+  }
+
+  #inspector-container {
+    bottom: 70px;
+    right: 12px;
+    left: auto;
+    max-width: 280px;
+  }
+
+  .inspector-panel {
+    max-width: 280px;
+    border-radius: 6px;
+  }
 }
