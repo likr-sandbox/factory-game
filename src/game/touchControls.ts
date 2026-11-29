@@ -18,6 +18,8 @@ export interface TouchControlsState {
   dragStartPos: { x: number; y: number } | null;
   tapStartTime: number | null;
   tapStartPosition: { x: number; y: number } | null;
+  initialMidpoint: { x: number; y: number } | null;
+  previousMidpoint: { x: number; y: number } | null;
 }
 
 /**
@@ -56,6 +58,8 @@ export class TouchControls {
       dragStartPos: null,
       tapStartTime: null,
       tapStartPosition: null,
+      initialMidpoint: null,
+      previousMidpoint: null,
     };
   }
 
@@ -161,7 +165,7 @@ export class TouchControls {
    * Handle pointer down event
    */
   private handlePointerDown(pointer: Phaser.Input.Pointer): void {
-    if (!this.state.enabled || !pointer.id) return;
+    if (!this.state.enabled || pointer.id === undefined || pointer.id === null) return;
 
     const pointers = this.getActivePointers();
 
@@ -201,7 +205,7 @@ export class TouchControls {
    * Handle pointer move event
    */
   private handlePointerMove(pointer: Phaser.Input.Pointer): void {
-    if (!this.state.enabled || !pointer.id) return;
+    if (!this.state.enabled || pointer.id === undefined || pointer.id === null) return;
 
     const pointers = this.getActivePointers();
     const camera = this.scene?.cameras?.main;
@@ -219,6 +223,11 @@ export class TouchControls {
       const currentDistance = this.calculateDistance(p1, p2);
       const midpoint = this.calculateMidpoint(p1, p2);
 
+      // Initialize initialMidpoint on first frame of two-finger gesture
+      if (this.state.initialMidpoint === null) {
+        this.state.initialMidpoint = midpoint;
+      }
+
       // Check if primarily pinching (distance changed significantly)
       const distanceRatio = currentDistance / this.state.initialDistance;
       const newZoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, this.state.initialZoom * distanceRatio));
@@ -228,17 +237,26 @@ export class TouchControls {
         this.onGestureCallback("zoom", newZoom);
       }
 
-      // Also handle pan component (two-finger pan)
-      if (this.state.lastPrimaryPos) {
-        const dx = p1.x - this.state.lastPrimaryPos.x;
-        const dy = p1.y - this.state.lastPrimaryPos.y;
-        
-        // Pan camera by opposite direction (1:1 natural follow)
-        camera.scrollX -= dx / camera.zoom;
-        camera.scrollY -= dy / camera.zoom;
-      }
+      // Midpoint-based scroll correction: keep the world point under midpoint stationary
+      // Calculate world coordinates of midpoint before zoom
+      const worldX = (midpoint.x - camera.scrollX) / camera.zoom;
+      const worldY = (midpoint.y - camera.scrollY) / camera.zoom;
+      
+      // After setting new zoom, adjust scroll to keep world coordinates under midpoint
+      camera.zoom = newZoom;
+      camera.scrollX = midpoint.x - worldX * newZoom;
+      camera.scrollY = midpoint.y - worldY * newZoom;
 
-      this.state.lastPrimaryPos = { x: p1.x, y: p1.y };
+      // Track previous midpoint for two-finger pan component
+      if (this.state.previousMidpoint) {
+        const panDx = midpoint.x - this.state.previousMidpoint.x;
+        const panDy = midpoint.y - this.state.previousMidpoint.y;
+        
+        // Apply additional pan based on midpoint movement (compensated for current zoom)
+        camera.scrollX -= panDx / newZoom;
+        camera.scrollY -= panDy / newZoom;
+      }
+      this.state.previousMidpoint = midpoint;
     } else if (pointers.length === 1 && this.state.primaryPointerId !== null) {
       // Single finger - track movement for tap/drag detection
       const p = pointers[0]!;
@@ -270,7 +288,7 @@ export class TouchControls {
    * Handle pointer up event
    */
   private handlePointerUp(pointer: Phaser.Input.Pointer): void {
-    if (!this.state.enabled || !pointer.id) return;
+    if (!this.state.enabled || pointer.id === undefined || pointer.id === null) return;
 
     const pointers = this.getActivePointers();
 
