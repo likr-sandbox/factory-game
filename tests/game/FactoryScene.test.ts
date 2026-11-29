@@ -56,11 +56,16 @@ const mockGraphics = {
   fillStyle: vi.fn(),
   fillRect: vi.fn(),
   fillCircle: vi.fn(),
+  fillEllipse: vi.fn(),
   lineStyle: vi.fn(),
   beginPath: vi.fn(),
   moveTo: vi.fn(),
   lineTo: vi.fn(),
+  closePath: vi.fn(),
   strokePath: vi.fn(),
+  fillPath: vi.fn(),
+  strokeCircle: vi.fn(),
+  strokeRect: vi.fn(),
   clear: vi.fn(),
   setVisible: vi.fn(),
   destroy: vi.fn(),
@@ -75,19 +80,20 @@ const mockSprite = {
   setPosition: vi.fn(),
   setVisible: vi.fn(),
   setTexture: vi.fn(),
+  setScale: vi.fn(),
 };
 
 vi.mock("phaser", () => {
   const MockScene = class {
-    cameras = { 
-      main: { 
-        setBounds: vi.fn(), 
-        setZoom: vi.fn(), 
-        scrollX: 0, 
-        scrollY: 0, 
+    cameras = {
+      main: {
+        setBounds: vi.fn(),
+        setZoom: vi.fn(),
+        scrollX: 0,
+        scrollY: 0,
         zoom: 1,
         centerOn: vi.fn(),
-      } 
+      }
     };
     input = {
       on: vi.fn(),
@@ -291,9 +297,9 @@ describe("FactoryScene", () => {
       const mockInputElement = { tagName: "INPUT" };
       const originalDocument = globalThis.document;
       globalThis.document = { activeElement: mockInputElement as unknown as Element } as unknown as Document;
-      
+
       expect((scene as any).isInputFocused()).toBe(true);
-      
+
       globalThis.document = originalDocument;
     });
 
@@ -301,9 +307,9 @@ describe("FactoryScene", () => {
       const mockTextareaElement = { tagName: "TEXTAREA" };
       const originalDocument = globalThis.document;
       globalThis.document = { activeElement: mockTextareaElement as unknown as Element } as unknown as Document;
-      
+
       expect((scene as any).isInputFocused()).toBe(true);
-      
+
       globalThis.document = originalDocument;
     });
 
@@ -311,9 +317,9 @@ describe("FactoryScene", () => {
       const mockSelectElement = { tagName: "SELECT" };
       const originalDocument = globalThis.document;
       globalThis.document = { activeElement: mockSelectElement as unknown as Element } as unknown as Document;
-      
+
       expect((scene as any).isInputFocused()).toBe(true);
-      
+
       globalThis.document = originalDocument;
     });
 
@@ -321,18 +327,18 @@ describe("FactoryScene", () => {
       const mockDivElement = { tagName: "DIV" };
       const originalDocument = globalThis.document;
       globalThis.document = { activeElement: mockDivElement as unknown as Element } as unknown as Document;
-      
+
       expect((scene as any).isInputFocused()).toBe(false);
-      
+
       globalThis.document = originalDocument;
     });
 
     it("should return false when no element is focused", () => {
       const originalDocument = globalThis.document;
       globalThis.document = { activeElement: null } as unknown as Document;
-      
+
       expect((scene as any).isInputFocused()).toBe(false);
-      
+
       globalThis.document = originalDocument;
     });
   });
@@ -348,7 +354,7 @@ describe("FactoryScene", () => {
 
       // Explicitly set add to undefined to test the guard branch
       (scene as unknown as { add: unknown }).add = undefined;
-      
+
       // Should not throw - early return when this.add is undefined
       expect(() => scene.syncWorld(world)).not.toThrow();
       expect(scene["buildingSprites"].size).toBe(0);
@@ -429,7 +435,7 @@ describe("FactoryScene", () => {
         return textureArg?.includes("hub") ?? false;
       });
       expect(hubCall).toBeDefined();
-      
+
       // Position should be (1024, 1024)
       expect(hubCall![0]).toBe(1024);
       expect(hubCall![1]).toBe(1024);
@@ -453,7 +459,7 @@ describe("FactoryScene", () => {
 
     it("should zoom in by 0.1 on wheel up (deltaY = -100)", () => {
       scene.create();
-      
+
       // Re-capture handler after create() registers it
       (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.forEach((call: unknown[]) => {
         if (call[0] === "wheel" && typeof call[1] === "function") {
@@ -462,11 +468,11 @@ describe("FactoryScene", () => {
       });
 
       expect(wheelHandler).toBeDefined();
-      
+
       const initialZoom = scene.cameras.main.zoom;
       // Call the handler with deltaY = -100 (realistic wheel up event)
       wheelHandler!(null as unknown, null as unknown, 0, -100);
-      
+
       // Zoom should increase by exactly ZOOM_SENSITIVITY (0.1)
       expect(scene.cameras.main.zoom).toBe(initialZoom + 0.1);
       expect(scene.cameras.main.zoom).toBe(1.1);
@@ -474,7 +480,7 @@ describe("FactoryScene", () => {
 
     it("should zoom out by 0.1 on wheel down (deltaY = 100)", () => {
       scene.create();
-      
+
       // Re-capture handler after create() registers it
       (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.forEach((call: unknown[]) => {
         if (call[0] === "wheel" && typeof call[1] === "function") {
@@ -483,11 +489,11 @@ describe("FactoryScene", () => {
       });
 
       expect(wheelHandler).toBeDefined();
-      
+
       const initialZoom = scene.cameras.main.zoom;
       // Call the handler with deltaY = 100 (realistic wheel down event)
       wheelHandler!(null as unknown, null as unknown, 0, 100);
-      
+
       // Zoom should decrease by exactly ZOOM_SENSITIVITY (0.1)
       expect(scene.cameras.main.zoom).toBe(initialZoom - 0.1);
       expect(scene.cameras.main.zoom).toBe(0.9);
@@ -495,7 +501,7 @@ describe("FactoryScene", () => {
 
     it("should clamp zoom to [ZOOM_MIN, ZOOM_MAX]", () => {
       scene.create();
-      
+
       // Re-capture handler after create() registers it
       (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.forEach((call: unknown[]) => {
         if (call[0] === "wheel" && typeof call[1] === "function") {
@@ -504,14 +510,14 @@ describe("FactoryScene", () => {
       });
 
       expect(wheelHandler).toBeDefined();
-      
+
       // Set zoom to minimum
       scene.cameras.main.zoom = 0.5;
       // Wheel up multiple times with realistic deltaY
       for (let i = 0; i < 20; i++) {
         wheelHandler!(null as unknown, null as unknown, 0, -100);
       }
-      
+
       // Should be clamped at ZOOM_MAX (2.5)
       expect(scene.cameras.main.zoom).toBe(2.5);
     });
@@ -522,16 +528,16 @@ describe("FactoryScene", () => {
 
     it("should move camera by -dx / zoom, -dy / zoom for 1:1 natural follow", () => {
       scene.create();
-      
+
       // Capture the pointermove handler after create()
       (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.forEach((call: unknown[]) => {
         if (call[0] === "pointermove" && typeof call[1] === "function") {
           pointerMoveHandler = call[1] as typeof pointerMoveHandler;
         }
       });
-      
+
       expect(pointerMoveHandler).toBeDefined();
-      
+
       // Set up camera pan start state
       (scene as any).cameraPanStart = { x: 100, y: 100 };
       (scene as any).lastMousePos = { x: 100, y: 100 };
@@ -542,7 +548,7 @@ describe("FactoryScene", () => {
       // Simulate pointer move with dx=50, dy=30
       const mockPointer = { x: 150, y: 130 };
       pointerMoveHandler!(mockPointer);
-      
+
       // scrollX should be -50/1 = -50, scrollY should be -30/1 = -30
       expect(scene.cameras.main.scrollX).toBe(-50);
       expect(scene.cameras.main.scrollY).toBe(-30);
@@ -550,16 +556,16 @@ describe("FactoryScene", () => {
 
     it("should account for zoom level in pan calculation", () => {
       scene.create();
-      
+
       // Capture the pointermove handler after create()
       (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.forEach((call: unknown[]) => {
         if (call[0] === "pointermove" && typeof call[1] === "function") {
           pointerMoveHandler = call[1] as typeof pointerMoveHandler;
         }
       });
-      
+
       expect(pointerMoveHandler).toBeDefined();
-      
+
       // Set up camera pan start state with zoom = 2
       (scene as any).cameraPanStart = { x: 100, y: 100 };
       (scene as any).lastMousePos = { x: 100, y: 100 };
@@ -570,7 +576,7 @@ describe("FactoryScene", () => {
       // Simulate pointer move with dx=50, dy=30
       const mockPointer = { x: 150, y: 130 };
       pointerMoveHandler!(mockPointer);
-      
+
       // scrollX should be -50/2 = -25, scrollY should be -30/2 = -15
       expect(scene.cameras.main.scrollX).toBe(-25);
       expect(scene.cameras.main.scrollY).toBe(-15);
@@ -620,7 +626,7 @@ describe("FactoryScene", () => {
   describe("getCameraViewport", () => {
     it("should return correct viewport bounds", () => {
       scene.create();
-      
+
       // Set camera position and size
       scene.cameras.main.scrollX = 320; // 10 tiles * 32
       scene.cameras.main.scrollY = 640; // 20 tiles * 32
@@ -628,7 +634,7 @@ describe("FactoryScene", () => {
       scene.cameras.main.height = 544;  // 17 tiles * 32
 
       const viewport = scene.getCameraViewport();
-      
+
       expect(viewport.left).toBe(10);
       expect(viewport.top).toBe(20);
       expect(viewport.right).toBe(40); // 10 + 30
@@ -640,7 +646,7 @@ describe("FactoryScene", () => {
     it("should return zeros when camera is not initialized", () => {
       // Don't call create(), so camera is not set up
       const viewport = scene.getCameraViewport();
-      
+
       expect(viewport.left).toBe(0);
       expect(viewport.right).toBe(0);
       expect(viewport.top).toBe(0);
@@ -697,6 +703,380 @@ describe("FactoryScene", () => {
   });
 });
 
+describe("FactoryScene syncWorld ID-based differential updates", () => {
+  let scene: FactoryScene;
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    scene = new FactoryScene();
+  });
+
+  describe("building sprite reuse via setTexture/setPosition/setScale", () => {
+    it("should reuse existing building sprite and call setTexture/setPosition on sync", () => {
+      const world1 = createMockWorld({
+        tick: 0,
+        buildings: {
+          building_1: createMockBuilding({ id: "building_1", type: "belt", x: 5, y: 5, direction: "N", faulted: false }),
+        },
+      });
+
+      scene.syncWorld(world1);
+
+      // First sync should create sprite
+      expect((scene.add.sprite as ReturnType<typeof vi.fn>).mock.calls.length).toBe(1);
+
+      // Clear mock to track only second sync calls
+      (scene.add.sprite as ReturnType<typeof vi.fn>).mockClear();
+      (mockSprite.setTexture as ReturnType<typeof vi.fn>).mockClear();
+      (mockSprite.setPosition as ReturnType<typeof vi.fn>).mockClear();
+
+      const world2 = createMockWorld({
+        tick: 5,
+        buildings: {
+          building_1: createMockBuilding({ id: "building_1", type: "belt", x: 5, y: 5, direction: "N", faulted: false }),
+        },
+      });
+
+      scene.syncWorld(world2);
+
+      // Should NOT create new sprite
+      expect(scene.add.sprite).not.toHaveBeenCalled();
+      // Should update texture and position
+      expect(mockSprite.setTexture).toHaveBeenCalled();
+      expect(mockSprite.setPosition).toHaveBeenCalled();
+    });
+
+    it("should destroy sprite only for removed building IDs", () => {
+      const world1 = createMockWorld({
+        buildings: {
+          building_1: createMockBuilding({ id: "building_1", x: 5, y: 5 }),
+          building_2: createMockBuilding({ id: "building_2", x: 10, y: 10 }),
+        },
+      });
+
+      scene.syncWorld(world1);
+      expect(scene["buildingSprites"].size).toBe(2);
+
+      // Reset destroy call count
+      (mockSprite.destroy as ReturnType<typeof vi.fn>).mockClear();
+
+      const world2 = createMockWorld({
+        buildings: {
+          building_1: createMockBuilding({ id: "building_1", x: 5, y: 5 }),
+        },
+      });
+
+      scene.syncWorld(world2);
+
+      // Only building_2 sprite should be destroyed
+      expect(mockSprite.destroy).toHaveBeenCalledTimes(1);
+      expect(scene["buildingSprites"].size).toBe(1);
+      expect(scene["buildingSprites"].has("building_1")).toBe(true);
+    });
+
+    it("should call setScale for belt item sprites with pos.scale", () => {
+      const world = createMockWorld({
+        tick: 0,
+        buildings: {
+          building_1: createMockBuilding({
+            id: "building_1",
+            type: "belt",
+            x: 5,
+            y: 5,
+            direction: "N",
+            beltItems: [
+              { material: "iron_ore", movedAtTick: 0 },
+            ],
+          }),
+        },
+      });
+
+      scene.syncWorld(world);
+
+      // Verify setScale was called with the expected scale (0.58)
+      expect(mockSprite.setScale).toHaveBeenCalledWith(0.58);
+    });
+
+    it("should animate building frame based on world.tick", () => {
+      const world1 = createMockWorld({
+        tick: 0,
+        buildings: {
+          building_1: createMockBuilding({ id: "building_1", type: "belt", x: 5, y: 5, direction: "N", faulted: false }),
+        },
+      });
+
+      scene.syncWorld(world1);
+
+      // Check texture key from add.sprite call (first sync creates sprite)
+      const firstSpriteCall = (scene.add.sprite as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(firstSpriteCall).toBeDefined();
+      const firstTextureKey = firstSpriteCall?.[2] as string;
+      expect(firstTextureKey).toMatch(/_0_ok$/); // Frame 0
+
+      (scene.add.sprite as ReturnType<typeof vi.fn>).mockClear();
+      (mockSprite.setTexture as ReturnType<typeof vi.fn>).mockClear();
+
+      const world2 = createMockWorld({
+        tick: 5,
+        buildings: {
+          building_1: createMockBuilding({ id: "building_1", type: "belt", x: 5, y: 5, direction: "N", faulted: false }),
+        },
+      });
+
+      scene.syncWorld(world2);
+
+      // Second sync should NOT create new sprite but call setTexture
+      expect(scene.add.sprite).not.toHaveBeenCalled();
+      const setTextureCall = (mockSprite.setTexture as ReturnType<typeof vi.fn>).mock.calls[0];
+      expect(setTextureCall).toBeDefined();
+      const secondTextureKey = setTextureCall?.[0] as string;
+      expect(secondTextureKey).toMatch(/_1_ok$/); // Frame 1
+    });
+  });
+
+  describe("fault overlay positioning at (posX, posY) with local (0, 0)", () => {
+    it("should set overlay.x/overlay.y to building posX/posY and draw at local (0, 0)", () => {
+      const world = createMockWorld({
+        buildings: {
+          building_1: createMockBuilding({ faulted: true, x: 5, y: 5, id: "building_1" }),
+        },
+      });
+
+      scene.syncWorld(world);
+
+      const overlay = scene["faultOverlays"].get("building_1");
+      expect(overlay).toBeDefined();
+
+      // Overlay should be positioned at tile center (5 * 32 + 16 = 176)
+      expect(overlay?.x).toBe(176);
+      expect(overlay?.y).toBe(176);
+
+      // Graphics drawing methods should use local coordinates
+      // For non-hub: localY = -TILE_SIZE/2 = -16, so localY + 8 = -8
+      expect(mockGraphics.moveTo).toHaveBeenCalledWith(-8, -8);
+    });
+
+    it("should NOT create fault overlay when building.faulted is false", () => {
+      const world = createMockWorld({
+        buildings: {
+          building_1: createMockBuilding({ faulted: false, x: 5, y: 5, id: "building_1" }),
+        },
+      });
+
+      scene.syncWorld(world);
+
+      expect(scene["faultOverlays"].size).toBe(0);
+    });
+
+    it("should destroy existing fault overlay when building.faulted becomes false", () => {
+      const world1 = createMockWorld({
+        buildings: {
+          building_1: createMockBuilding({ faulted: true, x: 5, y: 5, id: "building_1" }),
+        },
+      });
+
+      scene.syncWorld(world1);
+      expect(scene["faultOverlays"].size).toBe(1);
+
+      (mockGraphics.destroy as ReturnType<typeof vi.fn>).mockClear();
+
+      const world2 = createMockWorld({
+        buildings: {
+          building_1: createMockBuilding({ faulted: false, x: 5, y: 5, id: "building_1" }),
+        },
+      });
+
+      scene.syncWorld(world2);
+
+      expect(mockGraphics.destroy).toHaveBeenCalledTimes(1);
+      expect(scene["faultOverlays"].size).toBe(0);
+    });
+  });
+
+  describe("depleted overlay positioning at (tileX, tileY) center with local (0, 0)", () => {
+    it("should set overlay.x/overlay.y to tile center and draw X at local (0, 0)", () => {
+      const world = createMockWorld({
+        tiles: Array.from({ length: 10 }, (_, y) =>
+          Array.from({ length: 10 }, (_, x) => ({
+            x,
+            y,
+            terrain: "grass" as const,
+            deposit: x === 5 && y === 5
+              ? ({ material: "iron_ore" as const, remaining: 0, initialAmount: 1000 })
+              : null,
+            buildingId: null,
+          }))
+        ),
+      });
+
+      scene.syncWorld(world);
+
+      const overlay = scene["depletedOverlays"].get("depleted_5_5");
+      expect(overlay).toBeDefined();
+
+      // Tile center: (5 * 32 + 16 = 176, 5 * 32 + 16 = 176)
+      expect(overlay?.x).toBe(176);
+      expect(overlay?.y).toBe(176);
+
+      // Graphics should draw at local coordinates (-6, -6) to (6, 6)
+      expect(mockGraphics.moveTo).toHaveBeenCalledWith(-6, -6);
+    });
+
+    it("should NOT create depleted overlay when deposit.remaining > 0", () => {
+      const world = createMockWorld({
+        tiles: Array.from({ length: 10 }, (_, y) =>
+          Array.from({ length: 10 }, (_, x) => ({
+            x,
+            y,
+            terrain: "grass" as const,
+            deposit: x === 5 && y === 5
+              ? ({ material: "iron_ore" as const, remaining: 100, initialAmount: 1000 })
+              : null,
+            buildingId: null,
+          }))
+        ),
+      });
+
+      scene.syncWorld(world);
+
+      expect(scene["depletedOverlays"].size).toBe(0);
+    });
+
+    it("should destroy depleted overlay when deposit is no longer depleted", () => {
+      const world1 = createMockWorld({
+        tiles: Array.from({ length: 10 }, (_, y) =>
+          Array.from({ length: 10 }, (_, x) => ({
+            x,
+            y,
+            terrain: "grass" as const,
+            deposit: x === 5 && y === 5
+              ? ({ material: "iron_ore" as const, remaining: 0, initialAmount: 1000 })
+              : null,
+            buildingId: null,
+          }))
+        ),
+      });
+
+      scene.syncWorld(world1);
+      expect(scene["depletedOverlays"].size).toBe(1);
+
+      (mockGraphics.destroy as ReturnType<typeof vi.fn>).mockClear();
+
+      const world2 = createMockWorld({
+        tiles: Array.from({ length: 10 }, (_, y) =>
+          Array.from({ length: 10 }, (_, x) => ({
+            x,
+            y,
+            terrain: "grass" as const,
+            deposit: x === 5 && y === 5
+              ? ({ material: "iron_ore" as const, remaining: 100, initialAmount: 1000 })
+              : null,
+            buildingId: null,
+          }))
+        ),
+      });
+
+      scene.syncWorld(world2);
+
+      expect(mockGraphics.destroy).toHaveBeenCalledTimes(1);
+      expect(scene["depletedOverlays"].size).toBe(0);
+    });
+  });
+
+  describe("status overlay rendering", () => {
+    it("should render progress bar when craftProgress > 0", () => {
+      const world = createMockWorld({
+        buildings: {
+          building_1: createMockBuilding({
+            id: "building_1",
+            type: "assembler",
+            x: 5,
+            y: 5,
+            recipeId: "iron_plate",
+            craftProgress: 5,
+            blockedTicks: 0,
+          }),
+        },
+      });
+
+      scene.syncWorld(world);
+
+      expect(scene["statusOverlays"].size).toBe(1);
+
+      // Progress bar fillRect should be called
+      expect(mockGraphics.fillRect).toHaveBeenCalled();
+      // Progress bar strokeRect should be called
+      expect(mockGraphics.strokeRect).toHaveBeenCalled();
+    });
+
+    it("should render recipe output indicator circle", () => {
+      const world = createMockWorld({
+        buildings: {
+          building_1: createMockBuilding({
+            id: "building_1",
+            type: "assembler",
+            x: 5,
+            y: 5,
+            recipeId: "iron_plate",
+            craftProgress: 0,
+            blockedTicks: 0,
+          }),
+        },
+      });
+
+      scene.syncWorld(world);
+
+      expect(scene["statusOverlays"].size).toBe(1);
+
+      // Output indicator fillCircle and strokeCircle should be called
+      expect(mockGraphics.fillCircle).toHaveBeenCalled();
+      expect(mockGraphics.strokeCircle).toHaveBeenCalled();
+    });
+
+    it("should render blocked status indicator when blockedTicks >= 10", () => {
+      const world = createMockWorld({
+        buildings: {
+          building_1: createMockBuilding({
+            id: "building_1",
+            type: "assembler",
+            x: 5,
+            y: 5,
+            craftProgress: 0,
+            blockedTicks: 10,
+          }),
+        },
+      });
+
+      scene.syncWorld(world);
+
+      expect(scene["statusOverlays"].size).toBe(1);
+
+      // Blocked indicator (amber circle) should be drawn
+      expect(mockGraphics.fillCircle).toHaveBeenCalled();
+      expect(mockGraphics.strokeCircle).toHaveBeenCalled();
+    });
+
+    it("should NOT create status overlay when no status to show", () => {
+      const world = createMockWorld({
+        buildings: {
+          building_1: createMockBuilding({
+            id: "building_1",
+            type: "belt",
+            x: 5,
+            y: 5,
+            craftProgress: 0,
+            blockedTicks: 0,
+          }),
+        },
+      });
+
+      scene.syncWorld(world);
+
+      expect(scene["statusOverlays"].size).toBe(0);
+    });
+  });
+});
+
 describe("FactoryScene syncWorld overlays", () => {
   let scene: FactoryScene;
 
@@ -722,7 +1102,7 @@ describe("FactoryScene syncWorld overlays", () => {
       // Verify graphics methods were called for warning indicator
       expect(mockGraphics.fillStyle).toHaveBeenCalled();
       expect(mockGraphics.fillRect).toHaveBeenCalled();
-      expect(mockGraphics.fillCircle).toHaveBeenCalled();
+      expect(mockGraphics.strokePath).toHaveBeenCalled();
     });
 
     it("should NOT render fault overlay for non-faulted buildings", () => {
@@ -757,7 +1137,7 @@ describe("FactoryScene syncWorld overlays", () => {
       });
 
       scene.syncWorld(world2);
-      
+
       // Old overlay should be destroyed
       expect(mockGraphics.destroy).toHaveBeenCalledTimes(1);
       expect(scene["faultOverlays"].size).toBe(0);
@@ -789,7 +1169,7 @@ describe("FactoryScene syncWorld overlays", () => {
             x,
             y,
             terrain: "grass" as const,
-            deposit: x === 5 && y === 5 
+            deposit: x === 5 && y === 5
               ? ({ material: "iron_ore" as const, remaining: 0, initialAmount: 1000 })
               : null,
             buildingId: null,
@@ -818,7 +1198,7 @@ describe("FactoryScene syncWorld overlays", () => {
             x,
             y,
             terrain: "grass" as const,
-            deposit: x === 5 && y === 5 
+            deposit: x === 5 && y === 5
               ? ({ material: "iron_ore" as const, remaining: 100, initialAmount: 1000 })
               : null,
             buildingId: null,
@@ -838,7 +1218,7 @@ describe("FactoryScene syncWorld overlays", () => {
             x,
             y,
             terrain: "grass" as const,
-            deposit: x === 5 && y === 5 
+            deposit: x === 5 && y === 5
               ? ({ material: "iron_ore" as const, remaining: 0, initialAmount: 1000 })
               : null,
             buildingId: null,
@@ -855,7 +1235,7 @@ describe("FactoryScene syncWorld overlays", () => {
             x,
             y,
             terrain: "grass" as const,
-            deposit: x === 5 && y === 5 
+            deposit: x === 5 && y === 5
               ? ({ material: "iron_ore" as const, remaining: 100, initialAmount: 1000 })
               : null,
             buildingId: null,
@@ -864,7 +1244,7 @@ describe("FactoryScene syncWorld overlays", () => {
       });
 
       scene.syncWorld(world2);
-      
+
       // Old overlay should be destroyed
       expect(mockGraphics.destroy).toHaveBeenCalledTimes(1);
       expect(scene["depletedOverlays"].size).toBe(0);
@@ -922,7 +1302,7 @@ describe("FactoryScene syncWorld overlays", () => {
             x,
             y,
             terrain: "grass" as const,
-            deposit: x === 3 && y === 3 
+            deposit: x === 3 && y === 3
               ? ({ material: "copper_ore" as const, remaining: 0, initialAmount: 500 })
               : null,
             buildingId: null,
@@ -990,7 +1370,7 @@ describe("PlacementGhost", () => {
       setTexture: vi.fn(),
       destroy: vi.fn(),
     };
-    
+
     mockGraphics = {
       setDepth: vi.fn(),
       lineStyle: vi.fn(),
@@ -1005,7 +1385,7 @@ describe("PlacementGhost", () => {
       setVisible: vi.fn(),
       destroy: vi.fn(),
     };
-    
+
     mockScene = {
       add: {
         sprite: vi.fn().mockReturnValue(ghostSprite),
@@ -1043,10 +1423,10 @@ describe("PlacementGhost", () => {
   it("should update texture on subsequent show calls with different building/direction", () => {
     const ghost = new PlacementGhost(mockScene as unknown as Scene);
     ghost.show(5, 5, "belt", "E");
-    
+
     // Second call should not create new sprite but update texture
     ghost.show(5, 5, "miner", "N");
-    
+
     expect(mockScene.add.sprite).toHaveBeenCalledTimes(1); // Only once
     expect(ghostSprite.setTexture).toHaveBeenCalled(); // Texture updated
   });
@@ -1098,7 +1478,7 @@ describe("FactoryScene terrain rendering with edges and deposit stages", () => {
       // Should create 4 terrain images (2x2 grid)
       const imageCalls = (scene.add.image as ReturnType<typeof vi.fn>).mock.calls;
       expect(imageCalls.length).toBe(4);
-      
+
       // All should have terrain keys with variant seeds (0-4 for grass)
       for (const call of imageCalls) {
         const textureKey = call[2] as string;
@@ -1123,7 +1503,7 @@ describe("FactoryScene terrain rendering with edges and deposit stages", () => {
         return textureKey.startsWith("edge:water:mask:");
       });
       expect(edgeImages.length).toBeGreaterThan(0);
-      
+
       // Check that setDepth was called with 0.2 for edge overlays
       const allImageObjects = imageCalls.map((call: unknown[]) => call[3]);
       // The mock returns an object with setDepth: vi.fn()
@@ -1184,10 +1564,10 @@ describe("FactoryScene terrain rendering with edges and deposit stages", () => {
       scene.renderTerrainTilemap();
 
       const initialImageCalls = (scene.add.image as ReturnType<typeof vi.fn>).mock.calls.length;
-      
+
       // Re-render with same world
       scene.renderTerrainTilemap();
-      
+
       // Should have destroyed old objects and created new ones
       // The destroy method should have been called on previous objects
       const secondImageCalls = (scene.add.image as ReturnType<typeof vi.fn>).mock.calls.length;
@@ -1205,10 +1585,10 @@ describe("FactoryScene terrain rendering with edges and deposit stages", () => {
       });
       scene.setContext(world1, createInputState());
       scene.renderTerrainTilemap();
-      
+
       // First sync should create the deposit sprite with rich stage
       scene.syncWorld(world1);
-      
+
       // Check that sprite was created with rich stage texture
       const spriteCalls = (scene.add.sprite as ReturnType<typeof vi.fn>).mock.calls;
       const richTextureCall = spriteCalls.find((call: unknown[]) => {
@@ -1224,12 +1604,12 @@ describe("FactoryScene terrain rendering with edges and deposit stages", () => {
           [{ x: 0, y: 1, terrain: "grass", deposit: null, buildingId: null }, { x: 1, y: 1, terrain: "grass", deposit: null, buildingId: null }],
         ],
       });
-      
+
       // Clear only setTexture mock, keep sprite calls
       (mockSprite.setTexture as ReturnType<typeof vi.fn>).mockClear();
-      
+
       scene.syncWorld(world2);
-      
+
       // Should have called setTexture with medium stage
       const setTextureCalls = (mockSprite.setTexture as ReturnType<typeof vi.fn>).mock.calls;
       const mediumTextureCall = setTextureCalls.find((call: unknown[]) => {
@@ -1252,10 +1632,10 @@ describe("FactoryScene terrain rendering with edges and deposit stages", () => {
 
       // Reset mock
       vi.mocked(mockSprite.setTexture).mockClear();
-      
+
       // Sync same world again
       scene.syncWorld(world1);
-      
+
       // Should not call setTexture since stage hasn't changed
       expect(mockSprite.setTexture).not.toHaveBeenCalled();
     });
@@ -1272,16 +1652,16 @@ describe("FactoryScene terrain rendering with edges and deposit stages", () => {
       scene.syncWorld(world1);
 
       vi.mocked(mockSprite.setTexture).mockClear();
-      
+
       const world2 = createMockWorld({
         tiles: [
           [{ x: 0, y: 0, terrain: "grass", deposit: { material: "copper_ore", remaining: 0, initialAmount: 1000 }, buildingId: null }, { x: 1, y: 0, terrain: "grass", deposit: null, buildingId: null }],
           [{ x: 0, y: 1, terrain: "grass", deposit: null, buildingId: null }, { x: 1, y: 1, terrain: "grass", deposit: null, buildingId: null }],
         ],
       });
-      
+
       scene.syncWorld(world2);
-      
+
       // Should update texture to "depleted" stage
       const depletedTextureCall = (mockSprite.setTexture as ReturnType<typeof vi.fn>).mock.calls.find((call: unknown[]) => {
         const textureKey = call[0] as string;
