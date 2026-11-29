@@ -825,10 +825,11 @@ describe("mountHud", () => {
     expect(closeBtn.className).toContain("info-close-btn");
     expect(closeBtn.textContent).toBe("×");
     
-    // Should have three content sections
+    // Should have four content sections (tutorial, tech, quests, buildings)
     expect(infoDrawer.children[1]!.className).toContain("info-content-tutorial");
     expect(infoDrawer.children[2]!.className).toContain("info-content-tech");
     expect(infoDrawer.children[3]!.className).toContain("info-content-quests");
+    expect(infoDrawer.children[4]!.className).toContain("info-content-buildings");
     
     handle.destroy();
   });
@@ -886,6 +887,11 @@ describe("mountHud", () => {
       } as ActiveQuestState,
     ];
     world.tick = 1000;
+    world.buildings = {
+      "b1": { id: "b1", type: "miner", x: 0, y: 0, direction: "N", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: false, load: 1, idleTicks: 0, blockedTicks: 0 },
+      "b2": { id: "b2", type: "smelter", x: 1, y: 0, direction: "E", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: true, load: 0, idleTicks: 0, blockedTicks: 0 },
+    };
+    world.tiles = [[{ x: 0, y: 0, terrain: "grass", deposit: { material: "iron_ore", remaining: 100, initialAmount: 100 }, buildingId: "b1" }]];
     
     handle.update(world);
     
@@ -893,10 +899,12 @@ describe("mountHud", () => {
     const infoContentTutorial = infoDrawer.children[1]!;
     const infoContentTech = infoDrawer.children[2]!;
     const infoContentQuests = infoDrawer.children[3]!;
+    const infoContentBuildings = infoDrawer.children[4]!;
     
     expect(infoContentTutorial.textContent).toContain("チュートリアル：Phase 1");
     expect(infoContentTech.textContent).toBe("研究：1/8");
     expect(infoContentQuests.textContent).toContain("クエスト");
+    expect(infoContentBuildings.textContent).toBe("稼働/故障：1 / 1");
     
     handle.destroy();
   });
