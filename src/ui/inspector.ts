@@ -8,6 +8,7 @@ export interface InspectorCallbacks {
   onRepair: (x: number, y: number) => void;
   onSetRecipe: (x: number, y: number, recipeId: RecipeId) => void;
   onSetFilter?: (x: number, y: number, material: MaterialId | null) => void;
+  onClose?: () => void;
 }
 
 export interface InspectorHandle {
@@ -35,6 +36,24 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
   const panel = doc.createElement("div");
   panel.className = "inspector-panel";
   panel.style.cssText = "background:rgba(22,33,62,0.95);border:2px solid #4a4a6a;border-radius:8px;padding:12px;min-width:220px;color:#eaeaea;font-family:'Segoe UI',sans-serif";
+  
+  // Header with close button
+  const header = doc.createElement("div");
+  header.style.cssText = "display:flex;justify-content:space-between;align-items:center;margin-bottom:8px";
+  panel.appendChild(header);
+  
+  const headerTitle = doc.createElement("span");
+  headerTitle.textContent = "インスペクタ";
+  headerTitle.style.cssText = "font-size:14px;font-weight:bold;color:#eaeaea";
+  header.appendChild(headerTitle);
+  
+  const closeBtn = doc.createElement("button");
+  closeBtn.className = "inspector-close-btn";
+  closeBtn.textContent = "×";
+  closeBtn.style.cssText = "background:none;border:none;color:#eaeaea;cursor:pointer;font-size:18px;padding:0 4px";
+  closeBtn.addEventListener("click", () => callbacks.onClose?.());
+  header.appendChild(closeBtn);
+  
   container.appendChild(panel);
 
   const infoDiv = doc.createElement("div");
