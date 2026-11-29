@@ -23,16 +23,20 @@ import {
   createInputState,
   computeBeltPreviewPath,
   canPlaceBuildingAt,
+  cancelBeltDrag,
 } from "./input";
 import { UI_PALETTE } from "./palette";
 import { PlacementGhost, BeltDragPreview, ModeOverlay } from "./overlays";
+import { TouchControls } from "./touchControls";
 
 export const TILE_SIZE = 32;
 
+// Re-export zoom constants for external use
+export const ZOOM_MIN = 0.5;
+export const ZOOM_MAX = 2.5;
+export const ZOOM_SENSITIVITY = 0.1;
+
 const CAMERA_SPEED = 5;
-const ZOOM_MIN = 0.5;
-const ZOOM_MAX = 2.5;
-const ZOOM_SENSITIVITY = 0.1;
 
 export class FactoryScene extends Scene {
   private cameraPanStart: { x: number; y: number } | null = null;
@@ -59,6 +63,8 @@ export class FactoryScene extends Scene {
   private beltDragPreview: BeltDragPreview | null = null;
   // Mode overlay (grid, hover, selection frames)
   private modeOverlay: ModeOverlay | null = null;
+  // Touch controls for multi-touch gestures
+  private touchControls: TouchControls | null = null;
 
   constructor() {
     super("FactoryScene");
@@ -99,6 +105,17 @@ export class FactoryScene extends Scene {
     if (!this.cameras?.main) return;
     const camera = this.cameras.main;
     camera.centerOn(tx * TILE_SIZE + TILE_SIZE / 2, ty * TILE_SIZE + TILE_SIZE / 2);
+  }
+
+  /**
+   * Zoom camera by a delta factor
+   * @param delta - Zoom delta (positive for zoom in, negative for zoom out)
+   */
+  zoomBy(delta: number): void {
+    if (!this.cameras?.main) return;
+    const camera = this.cameras.main;
+    const newZoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, camera.zoom + delta));
+    camera.zoom = newZoom;
   }
 
   /**
@@ -155,6 +172,22 @@ export class FactoryScene extends Scene {
     this.beltDragPreview = new BeltDragPreview(this);
     // Initialize mode overlay
     this.modeOverlay = new ModeOverlay(this);
+    // Initialize touch controls
+    this.touchControls = new TouchControls(this);
+    this.touchControls.enable(this);
+
+    // Set up touch gesture callbacks
+    this.touchControls.setGestureCallback((type, value) => {
+      if (type === "zoom") {
+        this.cameras.main.zoom = value;
+      }
+    });
+    this.touchControls.setOnCancelInteractionCallback(() => {
+      // Cancel any ongoing belt drag when multi-touch is detected
+      if (this.inputState?.isDraggingBelt) {
+        cancelBeltDrag(this.inputState);
+      }
+    });
 
     // Sync the initial world state now that Phaser is ready
     if (this.world) {

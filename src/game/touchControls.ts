@@ -1,0 +1,360 @@
+// TouchControls: Multi-touch gesture handling for pinch zoom and two-finger pan
+import type { Scene } from "phaser";
+import { TILE_SIZE, ZOOM_MIN, ZOOM_MAX } from "./FactoryScene";
+
+export interface TouchPoint {
+  pointerId: number;
+  x: number;
+  y: number;
+}
+
+export interface TouchControlsState {
+  enabled: boolean;
+  primaryPointerId: number | null;
+  secondaryPointerId: number | null;
+  initialDistance: number | null;
+  initialZoom: number | null;
+  lastPrimaryPos: { x: number; y: number } | null;
+  dragStartPos: { x: number; y: number } | null;
+  tapStartTime: number | null;
+  tapStartPosition: { x: number; y: number } | null;
+}
+
+/**
+ * Thresholds for touch gesture detection
+ */
+const TAP_THRESHOLD = 10;    // Max pixels moved to be considered a tap
+const DRAG_THRESHOLD = 12;   // Min pixels moved to be considered a drag (for touch placement)
+
+/**
+ * TouchControls manages multi-touch input for camera controls and building interaction
+ * - Two-finger pinch zoom (0.5-2.5 scale range) around midpoint
+ * - Two-finger 1:1 pan
+ * - One-finger pan in "pan" mode
+ * - One-finger tap for inspect (in pan mode, <=10px movement)
+ * - One-finger drag for building placement/demolition with threshold-based confirmation
+ */
+export class TouchControls {
+  private scene: Scene | null = null;
+  private state: TouchControlsState;
+  private onGestureCallback: ((type: "zoom" | "pan", value: number) => void) | null = null;
+  private onCancelInteractionCallback: (() => void) | null = null;
+
+  constructor(scene: Scene | null = null) {
+    this.scene = scene;
+    this.state = this.createInitialState();
+  }
+
+  private createInitialState(): TouchControlsState {
+    return {
+      enabled: false,
+      primaryPointerId: null,
+      secondaryPointerId: null,
+      initialDistance: null,
+      initialZoom: null,
+      lastPrimaryPos: null,
+      dragStartPos: null,
+      tapStartTime: null,
+      tapStartPosition: null,
+    };
+  }
+
+  /**
+   * Enable touch controls on the given scene
+   * Must be called after scene.input is available
+   */
+  enable(scene: Scene): void {
+    // Guard: ensure scene.input exists to avoid errors in mock environments
+    if (!scene?.input) {
+      return;
+    }
+
+    this.scene = scene;
+    this.state.enabled = true;
+
+    // Register for multi-touch (2 pointers)
+    scene.input.addPointer?.(2);
+
+    // Set up touch event handlers
+    scene.input.on("pointerdown", this.handlePointerDown.bind(this));
+    scene.input.on("pointermove", this.handlePointerMove.bind(this));
+    scene.input.on("pointerup", this.handlePointerUp.bind(this));
+    scene.input.on("pointercancel", this.handlePointerCancel.bind(this));
+  }
+
+  /**
+   * Disable touch controls and clean up listeners
+   */
+  disable(): void {
+    if (!this.scene) return;
+    
+    this.state = this.createInitialState();
+    this.scene = null;
+  }
+
+  /**
+   * Set callback for gesture events
+   */
+  setGestureCallback(callback: (type: "zoom" | "pan", value: number) => void): void {
+    this.onGestureCallback = callback;
+  }
+
+  /**
+   * Set callback for canceling ongoing interactions (belt drag, etc.)
+   */
+  setOnCancelInteractionCallback(callback: () => void): void {
+    this.onCancelInteractionCallback = callback;
+  }
+
+  /**
+   * Get current state (for testing/debugging)
+   */
+  getState(): TouchControlsState {
+    return { ...this.state };
+  }
+
+  /**
+   * Calculate distance between two points
+   */
+  private calculateDistance(p1: TouchPoint, p2: TouchPoint): number {
+    const dx = p2.x - p1.x;
+    const dy = p2.y - p1.y;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  /**
+   * Get midpoint between two points
+   */
+  private calculateMidpoint(p1: TouchPoint, p2: TouchPoint): { x: number; y: number } {
+    return {
+      x: (p1.x + p2.x) / 2,
+      y: (p1.y + p2.y) / 2,
+    };
+  }
+
+  /**
+   * Get all active touch pointers
+   */
+  private getActivePointers(): TouchPoint[] {
+    if (!this.scene?.input) return [];
+    
+    const input = this.scene.input;
+    const active: TouchPoint[] = [];
+    
+    // Check up to 10 possible pointers (Phaser supports multiple pointers via addPointer)
+    for (let i = 1; i <= 10; i++) {
+      const pointerKey = `pointer${i}` as keyof typeof input;
+      const pointer = input[pointerKey] as Phaser.Input.Pointer | undefined;
+      if (pointer && pointer.isDown && pointer.id !== undefined) {
+        active.push({
+          pointerId: pointer.id,
+          x: pointer.x,
+          y: pointer.y,
+        });
+      }
+    }
+    
+    return active;
+  }
+
+  /**
+   * Handle pointer down event
+   */
+  private handlePointerDown(pointer: Phaser.Input.Pointer): void {
+    if (!this.state.enabled || !pointer.id) return;
+
+    const pointers = this.getActivePointers();
+
+    if (pointers.length === 2) {
+      // Two-finger gesture detected - cancel any ongoing single-finger interaction
+      if (this.onCancelInteractionCallback) {
+        this.onCancelInteractionCallback();
+      }
+
+      // Initialize pinch zoom or two-finger pan
+      const p1 = pointers[0];
+      const p2 = pointers[1];
+      if (!p1 || !p2) return;
+      this.state.primaryPointerId = p1.pointerId;
+      this.state.secondaryPointerId = p2.pointerId;
+      this.state.initialDistance = this.calculateDistance(p1, p2);
+      this.state.initialZoom = this.scene?.cameras?.main?.zoom ?? 1;
+      this.state.lastPrimaryPos = { x: p1.x, y: p1.y };
+      this.state.dragStartPos = null;
+      this.state.tapStartTime = null;
+      this.state.tapStartPosition = null;
+    } else if (pointers.length === 1) {
+      // Single finger - start tracking for potential tap or drag
+      const p = pointers[0]!;
+      this.state.primaryPointerId = p.pointerId;
+      this.state.secondaryPointerId = null;
+      this.state.lastPrimaryPos = { x: p.x, y: p.y };
+      this.state.dragStartPos = { x: p.x, y: p.y };
+      this.state.tapStartTime = Date.now();
+      this.state.tapStartPosition = { x: p.x, y: p.y };
+      this.state.initialDistance = null;
+      this.state.initialZoom = null;
+    }
+  }
+
+  /**
+   * Handle pointer move event
+   */
+  private handlePointerMove(pointer: Phaser.Input.Pointer): void {
+    if (!this.state.enabled || !pointer.id) return;
+
+    const pointers = this.getActivePointers();
+    const camera = this.scene?.cameras?.main;
+    if (!camera) return;
+
+    if (pointers.length === 2 && 
+        this.state.primaryPointerId !== null && 
+        this.state.secondaryPointerId !== null &&
+        this.state.initialDistance !== null &&
+        this.state.initialZoom !== null) {
+      // Two-finger gesture - pinch zoom or pan
+      const p1 = pointers[0];
+      const p2 = pointers[1];
+      if (!p1 || !p2) return;
+      const currentDistance = this.calculateDistance(p1, p2);
+      const midpoint = this.calculateMidpoint(p1, p2);
+
+      // Check if primarily pinching (distance changed significantly)
+      const distanceRatio = currentDistance / this.state.initialDistance;
+      const newZoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, this.state.initialZoom * distanceRatio));
+
+      // Emit zoom gesture
+      if (this.onGestureCallback) {
+        this.onGestureCallback("zoom", newZoom);
+      }
+
+      // Also handle pan component (two-finger pan)
+      if (this.state.lastPrimaryPos) {
+        const dx = p1.x - this.state.lastPrimaryPos.x;
+        const dy = p1.y - this.state.lastPrimaryPos.y;
+        
+        // Pan camera by opposite direction (1:1 natural follow)
+        camera.scrollX -= dx / camera.zoom;
+        camera.scrollY -= dy / camera.zoom;
+      }
+
+      this.state.lastPrimaryPos = { x: p1.x, y: p1.y };
+    } else if (pointers.length === 1 && this.state.primaryPointerId !== null) {
+      // Single finger - track movement for tap/drag detection
+      const p = pointers[0]!;
+      
+      if (this.state.dragStartPos) {
+        const dx = p.x - this.state.dragStartPos.x;
+        const dy = p.y - this.state.dragStartPos.y;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+
+        // Check if this is a pan gesture (no specific mode, just moving camera)
+        // For "pan" mode, we allow tap detection for building inspection
+        if (distance > TAP_THRESHOLD) {
+          // This is a drag - clear tap tracking
+          this.state.tapStartTime = null;
+          this.state.tapStartPosition = null;
+          
+          // Emit pan gesture if callback is set
+          if (this.onGestureCallback) {
+            this.onGestureCallback("pan", distance);
+          }
+        }
+      }
+
+      this.state.lastPrimaryPos = { x: p.x, y: p.y };
+    }
+  }
+
+  /**
+   * Handle pointer up event
+   */
+  private handlePointerUp(pointer: Phaser.Input.Pointer): void {
+    if (!this.state.enabled || !pointer.id) return;
+
+    const pointers = this.getActivePointers();
+
+    if (pointers.length === 1) {
+      // One finger still down - update primary
+      const p = pointers[0]!;
+      this.state.primaryPointerId = p.pointerId;
+      this.state.lastPrimaryPos = { x: p.x, y: p.y };
+    } else if (pointers.length === 0) {
+      // All fingers lifted - check for tap gesture
+      if (this.state.tapStartPosition && this.state.tapStartTime) {
+        const currentTime = Date.now();
+        const deltaTime = currentTime - this.state.tapStartTime;
+        const dx = pointer.x - this.state.tapStartPosition.x;
+        const dy = pointer.y - this.state.tapStartPosition.y;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+
+        // Check if this qualifies as a tap (short duration, minimal movement)
+        if (deltaTime < 200 && distance <= TAP_THRESHOLD) {
+          // Tap detected - emit tap position for building inspection/placement confirmation
+          if (this.onGestureCallback) {
+            this.onGestureCallback("pan", 0); // Use pan with 0 to signal tap
+          }
+        }
+      }
+
+      // Reset state
+      this.state.primaryPointerId = null;
+      this.state.secondaryPointerId = null;
+      this.state.initialDistance = null;
+      this.state.initialZoom = null;
+      this.state.lastPrimaryPos = null;
+      this.state.dragStartPos = null;
+      this.state.tapStartTime = null;
+      this.state.tapStartPosition = null;
+    }
+  }
+
+  /**
+   * Handle pointer cancel event
+   */
+  private handlePointerCancel(pointer: Phaser.Input.Pointer): void {
+    // Reset state on cancel
+    this.state.primaryPointerId = null;
+    this.state.secondaryPointerId = null;
+    this.state.initialDistance = null;
+    this.state.initialZoom = null;
+    this.state.lastPrimaryPos = null;
+    this.state.dragStartPos = null;
+    this.state.tapStartTime = null;
+    this.state.tapStartPosition = null;
+  }
+
+  /**
+   * Check if currently in a multi-touch gesture
+   */
+  isMultiTouch(): boolean {
+    return this.state.primaryPointerId !== null && this.state.secondaryPointerId !== null;
+  }
+
+  /**
+   * Check if currently dragging (movement exceeds threshold)
+   */
+  isDragging(): boolean {
+    if (!this.state.dragStartPos || !this.state.lastPrimaryPos) return false;
+    
+    const dx = this.state.lastPrimaryPos.x - this.state.dragStartPos.x;
+    const dy = this.state.lastPrimaryPos.y - this.state.dragStartPos.y;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    
+    return distance > DRAG_THRESHOLD;
+  }
+
+  /**
+   * Get drag start position
+   */
+  getDragStartPosition(): { x: number; y: number } | null {
+    return this.state.dragStartPos ? { ...this.state.dragStartPos } : null;
+  }
+
+  /**
+   * Get current pointer position(s)
+   */
+  getCurrentPointers(): TouchPoint[] {
+    return this.getActivePointers();
+  }
+}

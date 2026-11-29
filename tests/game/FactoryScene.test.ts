@@ -529,12 +529,15 @@ describe("FactoryScene", () => {
     it("should move camera by -dx / zoom, -dy / zoom for 1:1 natural follow", () => {
       scene.create();
 
-      // Capture the pointermove handler after create()
+      // Capture all pointermove handlers and get the first one (FactoryScene's, registered before touch controls)
+      const handlers: Array<(pointer: unknown) => void> = [];
       (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.forEach((call: unknown[]) => {
         if (call[0] === "pointermove" && typeof call[1] === "function") {
-          pointerMoveHandler = call[1] as typeof pointerMoveHandler;
+          handlers.push(call[1] as (pointer: unknown) => void);
         }
       });
+      // Get the first handler which is FactoryScene's camera pan handler
+      pointerMoveHandler = handlers[0] || null;
 
       expect(pointerMoveHandler).toBeDefined();
 
@@ -557,12 +560,14 @@ describe("FactoryScene", () => {
     it("should account for zoom level in pan calculation", () => {
       scene.create();
 
-      // Capture the pointermove handler after create()
+      // Capture all pointermove handlers and get the first one (FactoryScene's)
+      const handlers: Array<(pointer: unknown) => void> = [];
       (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.forEach((call: unknown[]) => {
         if (call[0] === "pointermove" && typeof call[1] === "function") {
-          pointerMoveHandler = call[1] as typeof pointerMoveHandler;
+          handlers.push(call[1] as (pointer: unknown) => void);
         }
       });
+      pointerMoveHandler = handlers[0] || null;
 
       expect(pointerMoveHandler).toBeDefined();
 
@@ -653,6 +658,65 @@ describe("FactoryScene", () => {
       expect(viewport.bottom).toBe(0);
       expect(viewport.width).toBe(0);
       expect(viewport.height).toBe(0);
+    });
+  });
+
+  describe("zoomBy", () => {
+    it("should zoom in by delta value", () => {
+      scene.create();
+
+      const initialZoom = scene.cameras.main.zoom;
+      scene.zoomBy(0.5);
+
+      expect(scene.cameras.main.zoom).toBe(initialZoom + 0.5);
+    });
+
+    it("should zoom out by delta value", () => {
+      scene.create();
+
+      const initialZoom = scene.cameras.main.zoom;
+      scene.zoomBy(-0.3);
+
+      expect(scene.cameras.main.zoom).toBe(initialZoom - 0.3);
+    });
+
+    it("should clamp zoom to ZOOM_MIN (0.5)", () => {
+      scene.create();
+
+      scene.cameras.main.zoom = 0.6;
+      scene.zoomBy(-0.5);
+
+      expect(scene.cameras.main.zoom).toBe(0.5);
+    });
+
+    it("should clamp zoom to ZOOM_MAX (2.5)", () => {
+      scene.create();
+
+      scene.cameras.main.zoom = 2.4;
+      scene.zoomBy(0.5);
+
+      expect(scene.cameras.main.zoom).toBe(2.5);
+    });
+
+    it("should handle large positive delta without exceeding ZOOM_MAX", () => {
+      scene.create();
+
+      scene.zoomBy(10);
+
+      expect(scene.cameras.main.zoom).toBe(2.5);
+    });
+
+    it("should handle large negative delta without going below ZOOM_MIN", () => {
+      scene.create();
+
+      scene.zoomBy(-10);
+
+      expect(scene.cameras.main.zoom).toBe(0.5);
+    });
+
+    it("should not throw when camera is not initialized", () => {
+      // Don't call create()
+      expect(() => scene.zoomBy(0.5)).not.toThrow();
     });
   });
 
