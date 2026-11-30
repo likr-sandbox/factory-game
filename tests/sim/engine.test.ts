@@ -568,6 +568,17 @@ describe("Overload and faulting integration", () => {
     // Test smelter becoming faulted after output blockage
     const smelterId = placeBuilding(world, 10, 10, "smelter", "S", "iron_plate");
     const smelter = world.buildings[smelterId]!;
+
+    // Place a belt directly in front of the smelter (facing S -> tile (10, 11))
+    // and fill it with iron_plate so the smelter's output is connected but jammed.
+    placeBuilding(world, 10, 11, "belt", "S");
+    const forwardBelt = world.buildings[
+      world.tiles[11]![10]!.buildingId!
+    ]!;
+    forwardBelt.beltItems.push({ material: "iron_plate", movedAtTick: world.tick });
+    forwardBelt.beltItems.push({ material: "iron_plate", movedAtTick: world.tick });
+    forwardBelt.beltItems.push({ material: "iron_plate", movedAtTick: world.tick });
+
     smelter.inputBuffer.iron_ore = 100;
 
     // Craft and fill output buffer
