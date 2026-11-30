@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 import type { BuildingState, WorldState, MaterialId, BeltItem, Tile, ResourceDeposit } from "../../src/sim/types";
-import { computeBuildingAnimFrame, computeBeltItemPosition, shouldShowStatusOverlay, syncFaultOverlay, syncDepletedOverlay, syncBuildingStatusOverlay, syncItemShadow, TILE_SIZE, BLOCKED_TICKS_THRESHOLD, type FaultOverlayMap, type DepletedOverlayMap, type StatusOverlayMap, type ItemShadowMap } from "../../src/game/statusRenderer";
+import { computeBuildingAnimFrame, computeBeltItemPosition, shouldShowStatusOverlay, syncFaultOverlay, syncDepletedOverlay, syncBuildingStatusOverlay, syncItemShadow, TILE_SIZE, BLOCKED_TICKS_THRESHOLD, HIGH_LOAD_WARNING_RATIO, type FaultOverlayMap, type DepletedOverlayMap, type StatusOverlayMap, type ItemShadowMap } from "../../src/game/statusRenderer";
+import { OVERLOAD_THRESHOLD } from "../../src/sim/reliability";
+import { SHADING_PALETTE } from "../../src/game/palette";
 import type { GameObjects } from "phaser";
 type Graphics = GameObjects.Graphics;
 
@@ -110,6 +112,20 @@ describe("shouldShowStatusOverlay", () => {
     expect(shouldShowStatusOverlay(createBuilding({ blockedTicks: BLOCKED_TICKS_THRESHOLD }))).toBe(true);
     expect(shouldShowStatusOverlay(createBuilding({ blockedTicks: BLOCKED_TICKS_THRESHOLD - 1 }))).toBe(false);
   });
+
+  it("should return true when non-faulted load reaches OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO", () => {
+    const warningLoad = OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO;
+    expect(shouldShowStatusOverlay(createBuilding({ type: "smelter", load: warningLoad }))).toBe(true);
+    expect(shouldShowStatusOverlay(createBuilding({ type: "smelter", load: OVERLOAD_THRESHOLD }))).toBe(true);
+  });
+
+  it("should return false when load is below warning ratio with no other status conditions", () => {
+    expect(shouldShowStatusOverlay(createBuilding({ type: "smelter", load: OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO - 1 }))).toBe(false);
+  });
+
+  it("should not show high-load warning for faulted buildings", () => {
+    expect(shouldShowStatusOverlay(createBuilding({ type: "smelter", faulted: true, load: OVERLOAD_THRESHOLD }))).toBe(false);
+  });
 });
 
 describe("syncFaultOverlay", () => {
@@ -196,6 +212,52 @@ describe("syncBuildingStatusOverlay", () => {
     expect(map.get("sd")?.fillRect).toHaveBeenCalled(); expect(map.get("sd")?.fillCircle).toHaveBeenCalled();
     syncBuildingStatusOverlay(createG, map, createBuilding({ id: "sb", blockedTicks: BLOCKED_TICKS_THRESHOLD }), 160, 160);
     expect(map.get("sb")?.fillCircle).toHaveBeenCalled();
+  });
+
+  it("should draw compact amber high-load warning bar at y=8 for non-faulted building at warning load", () => {
+    const createG = () => createMockGraphics();
+    const map: StatusOverlayMap = new Map();
+    const b = createBuilding({ id: "sw", type: "smelter", load: OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO });
+    syncBuildingStatusOverlay(createG, map, b, 160, 160);
+
+    const o = map.get("sw");
+    expect(o).toBeDefined();
+
+    const fillRectCalls = (o?.fillRect as unknown as { mock: { calls: number[][] } }).mock.calls;
+    // Dark gray background bar: width 24, height 3, at y = 8
+    expect(fillRectCalls).toContainEqual([-12, 8, 24, 3]);
+    // Amber fill up to load ratio (0.6 of threshold -> 0.6 of bar width)
+    expect(fillRectCalls).toContainEqual([-12, 8, 24 * 0.6, 3]);
+
+    const strokeRectCalls = (o?.strokeRect as unknown as { mock: { calls: number[][] } }).mock.calls;
+    // Outline border around the full warning bar
+    expect(strokeRectCalls).toContainEqual([-12, 8, 24, 3]);
+
+    const fillStyleCalls = (o?.fillStyle as unknown as { mock: { calls: [number, number][] } }).mock.calls;
+    const amberColor = parseInt(SHADING_PALETTE.alertAmber.hex.substring(1), 16);
+    const darkGrayColor = 0x333333;
+    expect(fillStyleCalls).toContainEqual([darkGrayColor, 1]);
+    expect(fillStyleCalls).toContainEqual([amberColor, 1]);
+  });
+
+  it("should clamp warning bar fill to full width when load exceeds OVERLOAD_THRESHOLD", () => {
+    const createG = () => createMockGraphics();
+    const map: StatusOverlayMap = new Map();
+    const b = createBuilding({ id: "sc", type: "smelter", load: OVERLOAD_THRESHOLD * 2 });
+    syncBuildingStatusOverlay(createG, map, b, 160, 160);
+
+    const o = map.get("sc");
+    const fillRectCalls = (o?.fillRect as unknown as { mock: { calls: number[][] } }).mock.calls;
+    expect(fillRectCalls).toContainEqual([-12, 8, 24 * 1, 3]);
+  });
+
+  it("should not draw high-load warning bar for faulted buildings", () => {
+    const createG = () => createMockGraphics();
+    const map: StatusOverlayMap = new Map();
+    const b = createBuilding({ id: "sf", type: "smelter", faulted: true, load: OVERLOAD_THRESHOLD });
+    syncBuildingStatusOverlay(createG, map, b, 160, 160);
+
+    expect(map.has("sf")).toBe(false);
   });
 });
 

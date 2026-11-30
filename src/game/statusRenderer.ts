@@ -9,6 +9,7 @@
 import type { BuildingState, WorldState, MaterialId, BeltItem } from "../sim/types";
 import { BELT_MOVE_INTERVAL } from "../sim/catalog";
 import { RECIPE_CATALOG } from "../sim/catalog";
+import { OVERLOAD_THRESHOLD } from "../sim/reliability";
 import { SHADING_PALETTE, getMaterialColor } from "./palette";
 import type { GameObjects } from "phaser";
 type Graphics = GameObjects.Graphics;
@@ -19,6 +20,7 @@ type Graphics = GameObjects.Graphics;
 
 export const TILE_SIZE = 32;
 export const BLOCKED_TICKS_THRESHOLD = 10;
+export const HIGH_LOAD_WARNING_RATIO = 0.6;
 
 // ============================================================================
 // Overlay Map Types
@@ -166,6 +168,9 @@ export function shouldShowStatusOverlay(building: BuildingState): boolean {
     return true;
   }
   if (building.blockedTicks >= BLOCKED_TICKS_THRESHOLD) {
+    return true;
+  }
+  if (!building.faulted && building.load >= OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO) {
     return true;
   }
   return false;
@@ -369,6 +374,26 @@ export function syncBuildingStatusOverlay(
     overlay.fillCircle(-8, -6, 3);
     overlay.lineStyle(1, outlineColor, 1);
     overlay.strokeCircle(-8, -6, 3);
+  }
+
+  if (!building.faulted && building.load >= OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO) {
+    const warningBarWidth = 24;
+    const warningBarHeight = 3;
+    const loadRatio = Math.min(building.load / OVERLOAD_THRESHOLD, 1);
+
+    overlay.fillStyle(darkGrayColor, 1);
+    overlay.fillRect(-warningBarWidth / 2, 8, warningBarWidth, warningBarHeight);
+
+    overlay.fillStyle(amberColor, 1);
+    overlay.fillRect(
+      -warningBarWidth / 2,
+      8,
+      warningBarWidth * loadRatio,
+      warningBarHeight
+    );
+
+    overlay.lineStyle(1, outlineColor, 1);
+    overlay.strokeRect(-warningBarWidth / 2, 8, warningBarWidth, warningBarHeight);
   }
 }
 
