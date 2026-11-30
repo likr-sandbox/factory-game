@@ -3,7 +3,7 @@ import { describe, it, expect } from "vitest";
 import { stepTick, stepTicks } from "../../src/sim/engine";
 import { createWorld } from "../../src/sim/world";
 import { OVERLOAD_THRESHOLD } from "../../src/sim/reliability";
-import { MINING_INTERVAL, BELT_MOVE_INTERVAL } from "../../src/sim/catalog";
+import { MINING_INTERVAL, BELT_MOVE_INTERVAL, MAX_OUTPUT_BUFFER } from "../../src/sim/catalog";
 import type { WorldState, BuildingState } from "../../src/sim/types";
 
 
@@ -568,6 +568,17 @@ describe("Overload and faulting integration", () => {
     // Test smelter becoming faulted after output blockage
     const smelterId = placeBuilding(world, 10, 10, "smelter", "S", "iron_plate");
     const smelter = world.buildings[smelterId]!;
+
+    // Place a belt directly in front of the smelter (facing S -> tile (10, 11))
+    // and fill it with iron_plate so the smelter's output is connected but jammed.
+    placeBuilding(world, 10, 11, "belt", "S");
+    const forwardBelt = world.buildings[
+      world.tiles[11]![10]!.buildingId!
+    ]!;
+    forwardBelt.beltItems.push({ material: "iron_plate", movedAtTick: world.tick });
+    forwardBelt.beltItems.push({ material: "iron_plate", movedAtTick: world.tick });
+    forwardBelt.beltItems.push({ material: "iron_plate", movedAtTick: world.tick });
+
     smelter.inputBuffer.iron_ore = 100;
 
     // Craft and fill output buffer
@@ -1000,5 +1011,91 @@ describe("Production ratio tests", () => {
     // Verify input consumption: 3 ore per cycle * ~5 cycles = ~15 ore consumed
     const consumed = 30 - (smelter.inputBuffer.iron_ore || 0);
     expect(consumed).toBeGreaterThanOrEqual(12); // At least 4 cycles worth
+  });
+});
+
+describe("Miner output buffer drain, cap, and unconnected output", () => {
+  it("drains a full outputBuffer to a belt placed in front without faulting", () => {
+    const world = createWorld(12345);
+    world.tick = 0;
+
+    // Miner on a deposit with no forward building: everything piles into outputBuffer
+    world.tiles[10]![10]!.deposit = {
+      material: "iron_ore",
+      remaining: 50,
+      initialAmount: 50,
+    };
+    const minerId = placeBuilding(world, 10, 10, "miner", "S");
+    const miner = world.buildings[minerId]!;
+
+    stepTicks(world, MINING_INTERVAL * 10);
+    expect(miner.outputBuffer.iron_ore || 0).toBeGreaterThanOrEqual(MAX_OUTPUT_BUFFER);
+
+    const bufferedBefore = miner.outputBuffer.iron_ore || 0;
+
+    // Connect a belt in front of the miner (facing S -> tile (10, 11))
+    const beltId = placeBuilding(world, 10, 11, "belt", "S");
+    const belt = world.buildings[beltId]!;
+
+    stepTicks(world, 10);
+
+    // Items were drained out of the miner onto the belt
+    expect(miner.outputBuffer.iron_ore || 0).toBeLessThan(bufferedBefore);
+    expect(belt.beltItems.length).toBeGreaterThan(0);
+    // Draining keeps the miner healthy: no overload fault
+    expect(miner.faulted).toBe(false);
+  });
+
+  it("stops mining and preserves the deposit once outputBuffer reaches MAX_OUTPUT_BUFFER", () => {
+    const world = createWorld(12345);
+    world.tick = 0;
+
+    world.tiles[10]![10]!.deposit = {
+      material: "iron_ore",
+      remaining: 50,
+      initialAmount: 50,
+    };
+    const minerId = placeBuilding(world, 10, 10, "miner", "S");
+    const miner = world.buildings[minerId]!;
+
+    // Fill the output buffer with no output destination
+    stepTicks(world, MINING_INTERVAL * 10);
+    expect(miner.outputBuffer.iron_ore || 0).toBe(MAX_OUTPUT_BUFFER);
+
+    const remainingAtCap = world.tiles[10]![10]!.deposit?.remaining;
+
+    // Keep ticking well past several more mining intervals
+    stepTicks(world, MINING_INTERVAL * 5);
+
+    // Deposit must not be consumed while the buffer is full
+    expect(world.tiles[10]![10]!.deposit?.remaining).toBe(remainingAtCap);
+    expect(miner.outputBuffer.iron_ore || 0).toBe(MAX_OUTPUT_BUFFER);
+  });
+
+  it("does not overload-fault active machines whose output is unconnected", () => {
+    const world = createWorld(12345);
+    world.tick = 0;
+
+    // Smelter with no building in front (hasConnectedOutput === false)
+    const smelterId = placeBuilding(world, 10, 10, "smelter", "S", "iron_plate");
+    const smelter = world.buildings[smelterId]!;
+    smelter.outputBuffer.iron_plate = MAX_OUTPUT_BUFFER;
+
+    // Miner on a deposit with no building in front
+    world.tiles[20]![20]!.deposit = {
+      material: "iron_ore",
+      remaining: 50,
+      initialAmount: 50,
+    };
+    const minerId = placeBuilding(world, 20, 20, "miner", "S");
+    const miner = world.buildings[minerId]!;
+    miner.outputBuffer.iron_ore = MAX_OUTPUT_BUFFER;
+
+    stepTicks(world, OVERLOAD_THRESHOLD + 100);
+
+    expect(smelter.faulted).toBe(false);
+    expect(smelter.load).toBe(0);
+    expect(miner.faulted).toBe(false);
+    expect(miner.load).toBe(0);
   });
 });

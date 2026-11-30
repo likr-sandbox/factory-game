@@ -1077,4 +1077,9 @@ describe("initGame failure feedback", () => {
     // This test verifies worldMutated clears feedback
     expect(() => initGame(mockDoc)).not.toThrow();
   });
+
+  it("should wire onRepairAll callback in mountHud", () => {
+    expect(() => initGame(mockDoc)).not.toThrow();
+    expect(getWebMcpHandle()).toBeTruthy();
+  });
 });

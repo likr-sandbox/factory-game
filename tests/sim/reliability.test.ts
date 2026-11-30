@@ -507,42 +507,44 @@ describe("updateReliabilityAndOverload", () => {
 
   // Active machines tests
   describe("active machines (miner, smelter, assembler, recycler)", () => {
-    it("accumulates load when blocked", () => {
+    it("accumulates load when blocked with a connected output", () => {
       const world = createTestWorld(5, 5);
       const miner = addBuilding(world, "miner", 2, 2, "N");
       miner.outputBuffer = { iron_ore: 10 }; // Full, blocked
-      
+      addBuilding(world, "belt", 2, 1, "S"); // Connected output in front
+
       updateReliabilityAndOverload(world);
-      
+
       expect(miner.blockedTicks).toBe(1);
       expect(miner.load).toBe(1);
     });
 
-    it("faults at OVERLOAD_THRESHOLD (1800)", () => {
+    it(`faults at OVERLOAD_THRESHOLD (${OVERLOAD_THRESHOLD})`, () => {
       const world = createTestWorld(5, 5);
       const smelter = addBuilding(world, "smelter", 2, 2, "N");
-      
+      addBuilding(world, "belt", 2, 1, "S"); // Connected output in front
+
       // Simulate ticks until faulted
       for (let i = 0; i < OVERLOAD_THRESHOLD; i++) {
         world.tick = i + 1;
         smelter.outputBuffer = { iron_plate: 10 }; // Always full
         updateReliabilityAndOverload(world);
       }
-      
+
       expect(smelter.faulted).toBe(true);
       expect(smelter.load).toBe(OVERLOAD_THRESHOLD);
     });
 
-    it("cools down load at 2x rate when unblocked and not faulted", () => {
+    it("cools down load at 4x rate when unblocked and not faulted", () => {
       const world = createTestWorld(5, 5);
       const assembler = addBuilding(world, "assembler", 2, 2, "N");
       assembler.load = 100;
       assembler.blockedTicks = 0;
       assembler.outputBuffer = {}; // Not blocked
-      
+
       updateReliabilityAndOverload(world);
-      
-      expect(assembler.load).toBe(98); // Decreased by 2
+
+      expect(assembler.load).toBe(96); // Decreased by 4
     });
 
     it("does not cool down when faulted", () => {
@@ -551,10 +553,37 @@ describe("updateReliabilityAndOverload", () => {
       recycler.load = 100;
       recycler.faulted = true;
       recycler.outputBuffer = {};
-      
+
       updateReliabilityAndOverload(world);
-      
+
       expect(recycler.load).toBe(100); // No cooldown when faulted
+    });
+
+    it("does not accumulate load or fault with full outputBuffer but no connected output", () => {
+      const world = createTestWorld(5, 5);
+      const smelter = addBuilding(world, "smelter", 2, 2, "N");
+      // No building placed at (2, 1): output tile is empty -> unconnected
+
+      // Simulate well beyond OVERLOAD_THRESHOLD ticks while output stays full
+      for (let i = 0; i < OVERLOAD_THRESHOLD + 10; i++) {
+        world.tick = i + 1;
+        smelter.outputBuffer = { iron_plate: 10 }; // Always full
+        updateReliabilityAndOverload(world);
+      }
+
+      expect(smelter.load).toBe(0); // Treated as idle/under-construction
+      expect(smelter.faulted).toBe(false);
+    });
+
+    it("cools down prior load when output is unconnected", () => {
+      const world = createTestWorld(5, 5);
+      const miner = addBuilding(world, "miner", 2, 2, "N");
+      miner.load = 100;
+      miner.outputBuffer = { iron_ore: 10 }; // Full, but no building in front
+
+      updateReliabilityAndOverload(world);
+
+      expect(miner.load).toBe(96); // Decreased by 4 despite being "blocked"
     });
 
     it("clears blockedTicks when not blocked", () => {
