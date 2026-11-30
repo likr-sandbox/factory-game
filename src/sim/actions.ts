@@ -343,12 +343,13 @@ export function setRecipe(
 
   // Handle repair
   if (repair === true) {
-    if (building.faulted) {
-      building.faulted = false;
+    const wasFaulted = building.faulted;
+    building.faulted = false;
+    building.load = 0;
+    building.blockedTicks = 0;
+    if (wasFaulted) {
       changes.repaired = true;
     }
-    building.blockedTicks = 0;
-    building.load = 0;
   }
 
   // Handle recipeId (smelter/assembler only)
@@ -386,6 +387,25 @@ export function setRecipe(
   }
 
   return { success: true, worldTick: world.tick, changes };
+}
+
+// ============================================================================
+// repairAllBuildings
+// ============================================================================
+
+export function repairAllBuildings(world: WorldState): ActionResult {
+  let repairedCount = 0;
+
+  for (const building of Object.values(world.buildings)) {
+    if (!building.faulted) continue;
+
+    building.faulted = false;
+    building.load = 0;
+    building.blockedTicks = 0;
+    repairedCount++;
+  }
+
+  return { success: true, worldTick: world.tick, changes: { repairedCount } };
 }
 
 // ============================================================================
