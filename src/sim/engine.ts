@@ -20,7 +20,32 @@ function processMiners(world: WorldState): void {
     if (building.faulted) continue; // Skip faulted buildings
 
     const tile = world.tiles[building.y]![building.x]!;
+
+    // Drain accumulated output buffer to the forward building every tick,
+    // same as the output push phase in processCraftingBuildings
+    const { dx, dy } = directionDelta(building.direction);
+    const targetX = building.x + dx;
+    const targetY = building.y + dy;
+
+    if (inBounds(world, targetX, targetY)) {
+      const targetTile = world.tiles[targetY]![targetX]!;
+      if (targetTile.buildingId) {
+        const targetBuilding = world.buildings[targetTile.buildingId]!;
+        for (const [material, amount] of Object.entries(building.outputBuffer)) {
+          if ((amount || 0) <= 0) continue;
+          const matKey = material as MaterialId;
+          if (canAcceptItem(targetBuilding, matKey)) {
+            transferItem(building.outputBuffer, targetBuilding, matKey, amount!, world.tick);
+          }
+        }
+      }
+    }
+
     if (!tile.deposit || tile.deposit.remaining <= 0) continue;
+
+    // Skip new mining while the output buffer is at capacity:
+    // do not advance craftProgress, consume the deposit, or add to the buffer
+    if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) continue;
 
     // Mine at fixed interval using craftProgress as a counter
     building.craftProgress++;
@@ -31,10 +56,6 @@ function processMiners(world: WorldState): void {
     tile.deposit.remaining--;
 
     // Try to push to output buffer or adjacent building
-    const { dx, dy } = directionDelta(building.direction);
-    const targetX = building.x + dx;
-    const targetY = building.y + dy;
-
     if (inBounds(world, targetX, targetY)) {
       const targetTile = world.tiles[targetY]![targetX]!;
       if (targetTile.buildingId) {
