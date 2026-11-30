@@ -2,7 +2,7 @@
 import "./style.css";
 import * as Phaser from "phaser";
 import { createWorld } from "./sim/world";
-import { unlockTechAction } from "./sim/actions";
+import { unlockTechAction, repairAllBuildings } from "./sim/actions";
 import { isBuildingUnlocked } from "./sim/progression";
 import type { WorldState, ActionResult } from "./sim/types";
 import { stepTick } from "./sim/engine";
@@ -175,6 +175,14 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       inspector?.update(activeWorld, inputState.inspectedCoord);
       minimapHandle?.update(activeWorld, scene?.getCameraViewport());
       scene?.centerCameraOnHub();
+    },
+    onRepairAll: () => {
+      repairAllBuildings(activeWorld);
+      scene?.syncWorld(activeWorld);
+      hud?.update(activeWorld);
+      paletteBar?.sync(activeWorld, inputState);
+      inspector?.update(activeWorld, inputState.inspectedCoord);
+      paletteBar?.setFeedback(null);
     },
   });
 
