@@ -1,10 +1,11 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { createWorld } from "../../src/sim/world";
-import { placeBuilding, placeBeltLine, removeArea, setRecipe, batchActions, unlockTechAction } from "../../src/sim/actions";
+import { placeBuilding, placeBeltLine, removeArea, setRecipe, batchActions, unlockTechAction, repairAllBuildings } from "../../src/sim/actions";
 import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, type TechId } from "../../src/sim/progression";
-import type { WorldState, Direction, BatchActionItem, ActionResult, ActionResultSuccess, ActionResultFailure } from "../../src/sim/types";
+import type { WorldState, Direction, BatchActionItem, ActionResult, ActionResultSuccess, ActionResultFailure, BuildingState } from "../../src/sim/types";
 
 interface RemoveAreaChanges { removedCount: number; }
+interface RepairAllChanges { repairedCount: number; }
 interface BatchFailedDetails { failedIndex: number; cause: unknown; }
 
 function getSuccessResult(result: ActionResult): ActionResultSuccess {
@@ -241,6 +242,28 @@ describe("setRecipe", () => {
     expect(r.success).toBe(true); expect(world.buildings[s.buildingId!]!.faulted).toBe(false);
   });
 
+  it("should reset faulted, load, and blockedTicks to 0 on repair even with high load/blockedTicks", () => {
+    const p = placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" });
+    const s = getSuccessResult(p);
+    const building = world.buildings[s.buildingId!]!;
+    building.faulted = true;
+    building.load = 999;
+    building.blockedTicks = 500;
+
+    const r = setRecipe(world, { x: 10, y: 10, repair: true });
+    expect(r.success).toBe(true);
+    expect(building.faulted).toBe(false);
+    expect(building.load).toBe(0);
+    expect(building.blockedTicks).toBe(0);
+
+    // Repair on a healthy building must not change anything and still succeed
+    const r2 = setRecipe(world, { x: 10, y: 10, repair: true });
+    expect(r2.success).toBe(true);
+    expect(building.faulted).toBe(false);
+    expect(building.load).toBe(0);
+    expect(building.blockedTicks).toBe(0);
+  });
+
   it("should reject recipe on incompatible building / no building", () => {
     const p = placeBuilding(world, { x: 10, y: 10, type: "belt", direction: "E" });
     expect(p.success).toBe(true);
@@ -287,6 +310,73 @@ describe("setRecipe", () => {
     const r2 = setRecipe(world, { x: 10, y: 10.3, recipeId: "copper_plate" } as any);
     expect(r2.success).toBe(false);
     expect(getFailureResult(r2).error.code).toBe("INVALID_INPUT");
+  });
+});
+
+describe("repairAllBuildings", () => {
+  let world: WorldState;
+  beforeEach(() => { world = createWorld(42); });
+
+  function makeFaulted(x: number, y: number): BuildingState {
+    const p = placeBuilding(world, { x, y, type: "smelter", direction: "N", recipeId: "iron_plate" });
+    const s = getSuccessResult(p);
+    const building = world.buildings[s.buildingId!]!;
+    building.faulted = true;
+    building.load = 100 + x;
+    building.blockedTicks = 200 + y;
+    return building;
+  }
+
+  it("should repair multiple faulted buildings and reset faulted/load/blockedTicks", () => {
+    const faulted1 = makeFaulted(10, 10);
+    const faulted2 = makeFaulted(12, 10);
+    const faulted3 = makeFaulted(14, 10);
+
+    const r = repairAllBuildings(world);
+    expect(r.success).toBe(true);
+    expect(getSuccessResult(r).worldTick).toBe(world.tick);
+
+    for (const b of [faulted1, faulted2, faulted3]) {
+      expect(b.faulted).toBe(false);
+      expect(b.load).toBe(0);
+      expect(b.blockedTicks).toBe(0);
+    }
+  });
+
+  it("should leave non-faulted buildings intact and return repairedCount", () => {
+    const faulted1 = makeFaulted(10, 10);
+    const faulted2 = makeFaulted(12, 10);
+    const healthy = placeBuilding(world, { x: 14, y: 10, type: "splitter", direction: "N" });
+    expect(healthy.success).toBe(true);
+    const healthyBuilding = world.buildings[getSuccessResult(healthy).buildingId!]!;
+    healthyBuilding.load = 42;
+    healthyBuilding.blockedTicks = 7;
+
+    const r = repairAllBuildings(world);
+    expect(r.success).toBe(true);
+    expect((getSuccessResult(r).changes as RepairAllChanges | undefined)?.repairedCount).toBe(2);
+
+    // Faulted buildings were repaired
+    expect(faulted1.faulted).toBe(false);
+    expect(faulted1.load).toBe(0);
+    expect(faulted1.blockedTicks).toBe(0);
+    expect(faulted2.faulted).toBe(false);
+    expect(faulted2.load).toBe(0);
+    expect(faulted2.blockedTicks).toBe(0);
+
+    // Non-faulted building was left intact
+    expect(healthyBuilding.faulted).toBe(false);
+    expect(healthyBuilding.load).toBe(42);
+    expect(healthyBuilding.blockedTicks).toBe(7);
+  });
+
+  it("should return repairedCount 0 when no buildings are faulted", () => {
+    placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" });
+    placeBuilding(world, { x: 12, y: 10, type: "belt", direction: "E" });
+
+    const r = repairAllBuildings(world);
+    expect(r.success).toBe(true);
+    expect((getSuccessResult(r).changes as RepairAllChanges | undefined)?.repairedCount).toBe(0);
   });
 });
 
