@@ -6,7 +6,7 @@ import { directionDelta, inBounds, getTile } from "./world";
 import { MAX_OUTPUT_BUFFER } from "./catalog";
 import { canAcceptItem, canAcceptBeltItem, addToBuffer, countBufferItems, transferItem } from "./buffers";
 
-export const OVERLOAD_THRESHOLD = 1800; // 30s at 60 TPS
+export const OVERLOAD_THRESHOLD = 10800; // 3 minutes at 60 TPS (45s at 4x)
 export const JAM_ALERT_THRESHOLD = 180; // 3s at 60 TPS
 export const RECYCLER_CRAFT_TICKS = 30;
 const UNDERGROUND_RANGE = 4;
@@ -21,6 +21,18 @@ const PASSIVE_LOGISTICS: BuildingType[] = ["belt", "splitter", "filter_splitter"
 
 function isActiveMachine(type: BuildingType): boolean {
   return ACTIVE_MACHINES.includes(type);
+}
+
+/** Check if the tile in the building's facing direction is inBounds and holds a valid building. */
+function hasConnectedOutput(world: WorldState, building: BuildingState): boolean {
+  const { dx, dy } = directionDelta(building.direction);
+  const targetX = building.x + dx, targetY = building.y + dy;
+  if (!inBounds(world, targetX, targetY)) return false;
+
+  const targetTile = getTile(world, targetX, targetY);
+  if (!targetTile?.buildingId) return false;
+
+  return Boolean(world.buildings[targetTile.buildingId]);
 }
 
 function isPassiveLogistics(type: BuildingType): boolean {
@@ -295,12 +307,15 @@ export function updateReliabilityAndOverload(world: WorldState): void {
 
     // Only active machines accumulate load and can become faulted
     if (isActiveMachine(building.type)) {
-      if (isBlocked) {
+      const connected = hasConnectedOutput(world, building);
+
+      if (isBlocked && connected) {
         building.load++;
       } else {
-        // Cool down load at 2x rate when not blocked and not faulted
+        // Unblocked or unconnected output (idle/under-construction):
+        // cool down load at 4x rate when not faulted
         if (!building.faulted && building.load > 0) {
-          building.load = Math.max(0, building.load - 2);
+          building.load = Math.max(0, building.load - 4);
         }
       }
 
