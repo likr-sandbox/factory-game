@@ -13,6 +13,7 @@ export interface HudOptions {
   onPausedToggle?: (paused: boolean) => void;
   onUnlockTech?: (techId: string) => void;
   onResetWorld?: (seed: number) => void;
+  onRepairAll?: () => void;
 }
 
 export interface HudHandle {
@@ -222,7 +223,17 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   infoDrawerEl.appendChild(infoContentQuests);
   infoDrawerEl.appendChild(infoContentBuildings);
 
-  // Append to HUD bar (maintain existing order: spmEl, speedControlsEl, countEl, rpEl, tutorialEl, questsEl, techToggleBtn, seedToggleBtn)
+  // Bulk repair button (compact, shown only when there are faulted buildings)
+  const repairAllBtn = doc.createElement("button");
+  repairAllBtn.className = "repair-all-btn";
+  repairAllBtn.textContent = "一括修理";
+  repairAllBtn.title = "故障した施設をすべて修理";
+  repairAllBtn.style.display = "none";
+  repairAllBtn.addEventListener("click", () => {
+    options.onRepairAll?.();
+  });
+
+  // Append to HUD bar (maintain existing order: spmEl, speedControlsEl, countEl, rpEl, tutorialEl, questsEl, techToggleBtn, seedToggleBtn, infoToggleBtn, repairAllBtn)
   hudEl.appendChild(spmEl);
   hudEl.appendChild(speedControlsEl);
   hudEl.appendChild(countEl);
@@ -232,6 +243,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   hudEl.appendChild(techToggleBtn);
   hudEl.appendChild(seedToggleBtn);
   hudEl.appendChild(infoToggleBtn);
+  hudEl.appendChild(repairAllBtn);
 
   container.appendChild(hudEl);
 
@@ -407,6 +419,14 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
       // Update building counts
       countEl.textContent = `稼働/故障：${summary.activeCount} / ${summary.faultedCount}`;
+
+      // Show bulk repair button only when there are faulted buildings
+      if (summary.faultedCount > 0) {
+        repairAllBtn.style.display = "";
+        repairAllBtn.textContent = `一括修理 (${summary.faultedCount})`;
+      } else {
+        repairAllBtn.style.display = "none";
+      }
 
       // Update info drawer buildings section (direct reference)
       infoContentBuildings.textContent = `稼働/故障：${summary.activeCount} / ${summary.faultedCount}`;

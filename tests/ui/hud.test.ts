@@ -937,4 +937,59 @@ describe("mountHud", () => {
     handle.destroy();
     expect(container.children).toHaveLength(0);
   });
+
+  it("should hide repairAllBtn when faultedCount is 0", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    const world = makeWorld(); // no faulted buildings
+    handle.update(world);
+
+    const hud = container.children[0]!;
+    const repairAllBtn = hud.children[9]!;
+    expect(repairAllBtn.className).toContain("repair-all-btn");
+    expect(repairAllBtn.style.display).toBe("none");
+
+    handle.destroy();
+  });
+
+  it("should show repairAllBtn with faulted count when faultedCount > 0", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    const world = makeWorld();
+    world.buildings = {
+      "b1": { id: "b1", type: "miner", x: 0, y: 0, direction: "N", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: true, load: 0, idleTicks: 0, blockedTicks: 0 },
+      "b2": { id: "b2", type: "smelter", x: 1, y: 0, direction: "E", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: true, load: 0, idleTicks: 0, blockedTicks: 0 },
+      "b3": { id: "b3", type: "assembler", x: 2, y: 0, direction: "S", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: false, load: 1, idleTicks: 0, blockedTicks: 0 },
+    };
+    world.tiles = [[{ x: 0, y: 0, terrain: "grass", deposit: { material: "iron_ore", remaining: 100, initialAmount: 100 }, buildingId: "b1" }]];
+    handle.update(world);
+
+    const hud = container.children[0]!;
+    // repairAllBtn is appended after infoToggleBtn, so indices 0..8 are unchanged
+    const infoToggleBtn = hud.children[8]!;
+    expect(infoToggleBtn.className).toContain("info-toggle-btn");
+    const repairAllBtn = hud.children[9]!;
+    expect(repairAllBtn.className).toContain("repair-all-btn");
+    expect(repairAllBtn.title).toBe("故障した施設をすべて修理");
+    expect(repairAllBtn.style.display).toBe("");
+    expect(repairAllBtn.textContent).toBe("一括修理 (2)");
+
+    handle.destroy();
+  });
+
+  it("should call onRepairAll when repairAllBtn clicked", () => {
+    const onRepairAll = vi.fn();
+    const handle = mountHud(container as unknown as HTMLElement, { onRepairAll });
+    const world = makeWorld();
+    world.buildings = {
+      "b1": { id: "b1", type: "miner", x: 0, y: 0, direction: "N", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: true, load: 0, idleTicks: 0, blockedTicks: 0 },
+    };
+    world.tiles = [[{ x: 0, y: 0, terrain: "grass", deposit: { material: "iron_ore", remaining: 100, initialAmount: 100 }, buildingId: "b1" }]];
+    handle.update(world);
+
+    const repairAllBtn = container.children[0]!.children[9]!;
+    expect(repairAllBtn.style.display).not.toBe("none");
+    repairAllBtn.dispatchEvent("click");
+    expect(onRepairAll).toHaveBeenCalledTimes(1);
+
+    handle.destroy();
+  });
 });
