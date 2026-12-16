@@ -54,6 +54,15 @@ describe("World Generator", () => {
       expect(isHubTile(world, 32, 32)).toBe(true);
       expect(isHubTile(world, 30, 31)).toBe(false);
     });
+    it("isHubTile should respect custom world.hubOrigin", () => {
+      const world = createWorld(42);
+      world.hubOrigin = { x: 10, y: 20 };
+      expect(isHubTile(world, 10, 20)).toBe(true);
+      expect(isHubTile(world, 11, 20)).toBe(true);
+      expect(isHubTile(world, 10, 21)).toBe(true);
+      expect(isHubTile(world, 11, 21)).toBe(true);
+      expect(isHubTile(world, 31, 31)).toBe(false);
+    });
   });
 
   describe("World Creation", () => {

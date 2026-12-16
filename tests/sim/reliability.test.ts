@@ -14,6 +14,7 @@ import {
   RECYCLER_CRAFT_TICKS,
 } from "../../src/sim/reliability";
 import { createWorld, getTile, directionDelta } from "../../src/sim/world";
+import { MAX_OUTPUT_BUFFER, BELT_MOVE_INTERVAL } from "../../src/sim/catalog";
 
 // ============================================================================
 // Test Helpers
@@ -79,10 +80,10 @@ describe("processFilterSplitters", () => {
     const splitter = addBuilding(world, "filter_splitter", 2, 2, "N");
     splitter.filterMaterial = "iron_plate";
 
-    // Add buildings in all directions
-    addBuilding(world, "belt", 2, 1, "S"); // Forward (N)
-    addBuilding(world, "belt", 3, 2, "W"); // Right (E)
-    addBuilding(world, "belt", 1, 2, "E"); // Left (W)
+    // Add buildings in all directions (belts facing outward to accept from splitter)
+    addBuilding(world, "belt", 2, 1, "N"); // Forward (N)
+    addBuilding(world, "belt", 3, 2, "E"); // Right (E)
+    addBuilding(world, "belt", 1, 2, "W"); // Left (W)
 
     // Add items to input buffer
     splitter.inputBuffer = { iron_plate: 3, copper_plate: 2 };
@@ -101,9 +102,9 @@ describe("processFilterSplitters", () => {
 
     const splitter = addBuilding(world, "filter_splitter", 2, 2, "S");
     splitter.filterMaterial = "iron_plate";
-    addBuilding(world, "belt", 2, 3, "N"); // Forward
-    addBuilding(world, "belt", 3, 2, "W"); // Right
-    addBuilding(world, "belt", 1, 2, "E"); // Left
+    addBuilding(world, "belt", 2, 3, "S"); // Forward
+    addBuilding(world, "belt", 3, 2, "E"); // Right
+    addBuilding(world, "belt", 1, 2, "W"); // Left
 
     splitter.inputBuffer = { copper_plate: 4 };
 
@@ -781,5 +782,151 @@ describe("Per-material buffer caps for smelter/assembler", () => {
     // Remaining stays in ub1
     expect(ub1.inputBuffer.iron_plate).toBe(14); // 20 - 6
     expect(ub1.inputBuffer.copper_wire).toBe(11); // 20 - 9
+  });
+});
+
+// ============================================================================
+// Phase 0 P0 Regression Tests
+// ============================================================================
+
+describe("Phase 0 reliability & logistics P0 regressions", () => {
+  it("isFirstItemStagnant triggers only when (world.tick - movedAtTick) >= BELT_MOVE_INTERVAL", () => {
+    const world = createTestWorld(5, 5);
+    const belt = addBuilding(world, "belt", 2, 2, "E");
+    belt.beltItems = [{ material: "iron_ore", movedAtTick: 10 }];
+
+    // In transit (< BELT_MOVE_INTERVAL ticks since movedAtTick): not stagnant
+    world.tick = 10 + BELT_MOVE_INTERVAL - 1;
+    updateReliabilityAndOverload(world);
+    expect(belt.blockedTicks).toBe(0);
+
+    // At or past BELT_MOVE_INTERVAL without advancing: stagnant
+    world.tick = 10 + BELT_MOVE_INTERVAL;
+    updateReliabilityAndOverload(world);
+    expect(belt.blockedTicks).toBe(1);
+  });
+
+  it("tracks and resets recycler idleTicks accurately", () => {
+    const world = createTestWorld(5, 5);
+    const recycler = addBuilding(world, "recycler", 2, 2, "E");
+
+    // Idle with empty inputBuffer and available output space -> accumulates idleTicks
+    processRecyclers(world);
+    processRecyclers(world);
+    expect(recycler.idleTicks).toBe(2);
+
+    // Feeding slag resets idleTicks when crafting resumes
+    recycler.inputBuffer = { slag: 1 };
+    processRecyclers(world);
+    expect(recycler.idleTicks).toBe(0);
+    expect(recycler.craftProgress).toBe(1);
+  });
+
+  it("recycler never passes raw slag from inputBuffer to forward building", () => {
+    const world = createTestWorld(5, 5);
+    const recycler = addBuilding(world, "recycler", 1, 2, "E");
+    const belt = addBuilding(world, "belt", 2, 2, "E");
+
+    recycler.inputBuffer = { slag: 4 };
+    recycler.outputBuffer = { silica_sand: 1 };
+    processRecyclers(world);
+
+    expect(belt.beltItems.map((i) => i.material)).toEqual(["silica_sand"]);
+    expect(recycler.inputBuffer.slag).toBe(4);
+    expect(recycler.outputBuffer.silica_sand).toBe(0);
+  });
+
+  it("filter_splitter handles unset filterMaterial, all-blocked outputs without hanging, and single blocked perpendicular side", () => {
+    // 1) Unset filterMaterial distributes round-robin across forward + perpendicular valid receivers
+    const world1 = createTestWorld(5, 5);
+    const fs1 = addBuilding(world1, "filter_splitter", 2, 2, "E");
+    const fwd1 = addBuilding(world1, "belt", 3, 2, "E");
+    const n1 = addBuilding(world1, "belt", 2, 1, "N");
+    const s1 = addBuilding(world1, "belt", 2, 3, "S");
+    fs1.inputBuffer = { iron_plate: 3 };
+    processFilterSplitters(world1);
+    expect(fwd1.beltItems.length).toBe(1);
+    expect(n1.beltItems.length).toBe(1);
+    expect(s1.beltItems.length).toBe(1);
+
+    // 2) Unset filterMaterial with all outputs full/unbounded does not loop infinitely
+    const world2 = createTestWorld(5, 5);
+    const fs2 = addBuilding(world2, "filter_splitter", 2, 2, "E");
+    const fwd2 = addBuilding(world2, "belt", 3, 2, "E");
+    fwd2.beltItems = [
+      { material: "coal", movedAtTick: 0 },
+      { material: "coal", movedAtTick: 0 },
+      { material: "coal", movedAtTick: 0 },
+    ];
+    fs2.inputBuffer = { iron_plate: 4 };
+    processFilterSplitters(world2);
+    expect(fs2.inputBuffer.iron_plate).toBe(4);
+
+    // 3) Set filterMaterial with one perpendicular side blocked sends non-matching items to open side
+    const world3 = createTestWorld(5, 5);
+    const fs3 = addBuilding(world3, "filter_splitter", 2, 2, "N");
+    fs3.filterMaterial = "slag";
+    const fwd3 = addBuilding(world3, "belt", 2, 1, "N");
+    const blockedSide = addBuilding(world3, "belt", 3, 2, "E");
+    blockedSide.beltItems = [
+      { material: "coal", movedAtTick: 0 },
+      { material: "coal", movedAtTick: 0 },
+      { material: "coal", movedAtTick: 0 },
+    ];
+    const openSide = addBuilding(world3, "belt", 1, 2, "W");
+    fs3.inputBuffer = { slag: 1, iron_plate: 2 };
+    processFilterSplitters(world3);
+    expect(fwd3.beltItems.map((i) => i.material)).toEqual(["slag"]);
+    expect(openSide.beltItems.map((i) => i.material)).toEqual(["iron_plate", "iron_plate"]);
+  });
+
+  it("underground_belt crosses non-belt buildings, prevents 3-belt chaining regardless of order, and preserves unpaired items when forward belt is full", () => {
+    // Non-belt crossing
+    const w1 = createTestWorld(8, 5);
+    const ub1 = addBuilding(w1, "underground_belt", 1, 2, "E");
+    addBuilding(w1, "smelter", 2, 2, "N");
+    const ub2 = addBuilding(w1, "underground_belt", 3, 2, "E");
+    ub1.inputBuffer = { iron_plate: 2 };
+    processUndergroundBelts(w1);
+    expect(ub1.inputBuffer.iron_plate).toBe(0);
+    expect(ub2.inputBuffer.iron_plate).toBe(2);
+
+    // No 3-belt chaining in reverse insertion order
+    const w2 = createTestWorld(10, 5);
+    const exit3 = addBuilding(w2, "underground_belt", 6, 2, "E");
+    const mid2 = addBuilding(w2, "underground_belt", 4, 2, "E");
+    const entry1 = addBuilding(w2, "underground_belt", 2, 2, "E");
+    entry1.inputBuffer = { copper_plate: 1 };
+    processUndergroundBelts(w2);
+    expect(entry1.inputBuffer.copper_plate).toBe(0);
+    expect(mid2.inputBuffer.copper_plate).toBe(1);
+    expect(exit3.inputBuffer.copper_plate).toBeUndefined();
+
+    // Preserves unpaired beltItems when forward belt is full
+    const w3 = createTestWorld(6, 5);
+    const solo = addBuilding(w3, "underground_belt", 1, 2, "E");
+    const fullBelt = addBuilding(w3, "belt", 2, 2, "E");
+    fullBelt.beltItems = [
+      { material: "coal", movedAtTick: 0 },
+      { material: "coal", movedAtTick: 0 },
+      { material: "coal", movedAtTick: 0 },
+    ];
+    solo.beltItems = [{ material: "iron_ore", movedAtTick: 0 }];
+    processUndergroundBelts(w3);
+    expect(solo.beltItems).toHaveLength(1);
+    expect(fullBelt.beltItems).toHaveLength(3);
+  });
+
+  it("multi-output assembler at outputCount === 9 accumulates blockedTicks and load", () => {
+    const world = createTestWorld(5, 5);
+    const assembler = addBuilding(world, "assembler", 2, 2, "E");
+    assembler.recipeId = "copper_wire"; // outputs: { copper_wire: 2 }
+    assembler.outputBuffer = { copper_wire: MAX_OUTPUT_BUFFER - 1 }; // 9 items; 9 + 2 > 10
+    addBuilding(world, "belt", 3, 2, "E");
+
+    updateReliabilityAndOverload(world);
+
+    expect(assembler.blockedTicks).toBe(1);
+    expect(assembler.load).toBe(1);
   });
 });

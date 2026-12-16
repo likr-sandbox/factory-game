@@ -456,4 +456,16 @@ describe("Tutorial Phases", () => {
     expect(w.researchPoints).toBe(115);
     expect(w.researchPoints).toBeLessThan(150); // Not enough for underground_belt yet
   });
+
+  it("should not double-charge RP when unlockTech is called on an already-unlocked tech", () => {
+    const w = createWorld();
+    w.researchPoints = 200;
+    expect(unlockTech(w, "underground_belt")).toBe(true);
+    expect(w.researchPoints).toBe(120);
+
+    // Calling unlockTech again returns false and leaves RP and unlockedTechs untouched
+    expect(unlockTech(w, "underground_belt")).toBe(false);
+    expect(w.researchPoints).toBe(120);
+    expect(w.unlockedTechs.filter((t) => t === "underground_belt")).toHaveLength(1);
+  });
 });

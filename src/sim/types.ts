@@ -186,6 +186,7 @@ export interface PlaceBeltLineInput {
   endX: number;
   endY: number;
   cornerFirst?: "x" | "y";
+  direction?: Direction;
 }
 
 export interface RemoveAreaInput {
@@ -199,8 +200,14 @@ export interface SetRecipeInput {
   x: number;
   y: number;
   recipeId?: RecipeId;
-  filterMaterial?: MaterialId;
+  filterMaterial?: MaterialId | null;
   repair?: boolean;
+}
+
+export interface RotateBuildingInput {
+  x: number;
+  y: number;
+  direction?: Direction;
 }
 
 export type BatchActionItem =

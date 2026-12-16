@@ -2,9 +2,9 @@
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
 import type { WorldState, BuildingState, Direction, MaterialId, BeltItem, BuildingType } from "./types";
-import { directionDelta, inBounds, getTile } from "./world";
-import { MAX_OUTPUT_BUFFER } from "./catalog";
-import { canAcceptItem, canAcceptBeltItem, addToBuffer, countBufferItems, transferItem } from "./buffers";
+import { directionDelta, oppositeDirection, inBounds, getTile } from "./world";
+import { MAX_OUTPUT_BUFFER, BELT_MOVE_INTERVAL, RECIPE_CATALOG } from "./catalog";
+import { canAcceptItem, canAcceptBeltItem, addItemToBuilding, addToBuffer, countBufferItems, transferItem } from "./buffers";
 
 export const OVERLOAD_THRESHOLD = 10800; // 3 minutes at 60 TPS (45s at 4x)
 export const JAM_ALERT_THRESHOLD = 180; // 3s at 60 TPS
@@ -42,60 +42,146 @@ function isPassiveLogistics(type: BuildingType): boolean {
 /** Process filter splitters: route filterMaterial forward, other items to perpendicular sides round-robin. */
 export function processFilterSplitters(world: WorldState): void {
   for (const building of Object.values(world.buildings)) {
-    if (building.type !== "filter_splitter" || !building.filterMaterial) continue;
+    if (building.type !== "filter_splitter") continue;
 
     const perpDirs: Direction[] = building.direction === "N" || building.direction === "S" ? ["E", "W"] : ["N", "S"];
+
+    const isValidReceiver = (dir: Direction): boolean => {
+      const { dx, dy } = directionDelta(dir);
+      const targetX = building.x + dx;
+      const targetY = building.y + dy;
+      if (!inBounds(world, targetX, targetY)) return false;
+      const tile = getTile(world, targetX, targetY);
+      if (!tile?.buildingId) return false;
+      const adj = world.buildings[tile.buildingId];
+      if (!adj) return false;
+      return !(adj.type !== "hub" && adj.direction === oppositeDirection(dir));
+    };
+
+    const validSideDirs = perpDirs.filter(isValidReceiver);
+    const allValidDirs: Direction[] = isValidReceiver(building.direction)
+      ? [building.direction, ...validSideDirs]
+      : [...validSideDirs];
+
+    if (!building.filterMaterial) {
+      if (allValidDirs.length === 0) continue;
+
+      for (const [materialStr, amount] of Object.entries(building.inputBuffer)) {
+        if ((amount || 0) <= 0) continue;
+        const material = materialStr as MaterialId;
+        let remaining = amount!;
+
+        while (remaining > 0) {
+          let sent = false;
+          for (let attempt = 0; attempt < allValidDirs.length; attempt++) {
+            const idx = (building.roundRobinIndex + attempt) % allValidDirs.length;
+            const dir = allValidDirs[idx]!;
+            if (trySendToBuilding(world, building, material, 1, dir)) {
+              building.roundRobinIndex = (idx + 1) % allValidDirs.length;
+              remaining--;
+              sent = true;
+              break;
+            }
+          }
+          if (!sent) break;
+        }
+      }
+      continue;
+    }
 
     for (const [materialStr, amount] of Object.entries(building.inputBuffer)) {
       if ((amount || 0) <= 0) continue;
       const material = materialStr as MaterialId;
       let remaining = amount!;
 
-      while (remaining > 0) {
-        if (material === building.filterMaterial) {
+      if (material === building.filterMaterial) {
+        while (remaining > 0) {
           if (!trySendToBuilding(world, building, material, 1, building.direction)) break;
-        } else {
-          const sideDir = perpDirs[building.roundRobinIndex % perpDirs.length]!;
-          if (trySendToBuilding(world, building, material, 1, sideDir)) {
-            building.roundRobinIndex++;
-          } else {
-            building.roundRobinIndex++;
-            if (building.roundRobinIndex >= perpDirs.length * 2) break;
-          }
+          remaining--;
         }
-        remaining--;
+      } else {
+        if (validSideDirs.length === 0) continue;
+        while (remaining > 0) {
+          let sent = false;
+          for (let attempt = 0; attempt < validSideDirs.length; attempt++) {
+            const idx = (building.roundRobinIndex + attempt) % validSideDirs.length;
+            const sideDir = validSideDirs[idx]!;
+            if (trySendToBuilding(world, building, material, 1, sideDir)) {
+              building.roundRobinIndex = (idx + 1) % validSideDirs.length;
+              remaining--;
+              sent = true;
+              break;
+            }
+          }
+          if (!sent) break;
+        }
       }
     }
   }
 }
 
+function forwardBuildingItems(world: WorldState, source: BuildingState, target: BuildingState): void {
+  pushOutputToBuilding(world, source, target);
+  for (const [materialStr, amount] of Object.entries(source.inputBuffer)) {
+    if ((amount || 0) <= 0) continue;
+    transferItem(source.inputBuffer, target, materialStr as MaterialId, amount!, world.tick, source.direction);
+  }
+  while (source.beltItems.length > 0) {
+    const item = source.beltItems[0]!;
+    if (!canAcceptBeltItem(target, item.material, source.direction)) {
+      break;
+    }
+    if (target.type === "belt") {
+      target.beltItems.push({ material: item.material, movedAtTick: world.tick });
+    } else {
+      addItemToBuilding(target, item.material, world.tick);
+    }
+    source.beltItems.shift();
+  }
+}
+
 /** Process underground belts: bridge up to 4 tiles to matching underground_belt facing same direction. */
 export function processUndergroundBelts(world: WorldState): void {
-  for (const building of Object.values(world.buildings).filter(b => b.type === "underground_belt")) {
+  const undergroundBelts = Object.values(world.buildings)
+    .filter(b => b.type === "underground_belt")
+    .sort((a, b) => {
+      const da = directionDelta(a.direction);
+      const db = directionDelta(b.direction);
+      const scoreA = a.x * da.dx + a.y * da.dy;
+      const scoreB = b.x * db.dx + b.y * db.dy;
+      if (scoreA !== scoreB) return scoreA - scoreB;
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+
+  const pairedExitIds = new Set<string>();
+
+  for (const building of undergroundBelts) {
     const { dx, dy } = directionDelta(building.direction);
 
     let foundPair = false;
-    
-    for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
-      const targetX = building.x + dx * step;
-      const targetY = building.y + dy * step;
-      if (!inBounds(world, targetX, targetY)) continue;
 
-      const targetTile = getTile(world, targetX, targetY);
-      if (!targetTile?.buildingId) continue;
+    if (!pairedExitIds.has(building.id)) {
+      for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
+        const targetX = building.x + dx * step;
+        const targetY = building.y + dy * step;
+        if (!inBounds(world, targetX, targetY)) continue;
 
-      const targetBuilding = world.buildings[targetTile.buildingId];
-      if (!targetBuilding) continue;
+        const targetTile = getTile(world, targetX, targetY);
+        if (!targetTile?.buildingId) continue;
 
-      if (targetBuilding.type === "underground_belt" && targetBuilding.direction === building.direction) {
-        transferUndergroundItems(world, building, targetBuilding);
-        foundPair = true;
-        break;
+        const targetBuilding = world.buildings[targetTile.buildingId];
+        if (!targetBuilding) continue;
+
+        if (targetBuilding.type === "underground_belt" && targetBuilding.direction === building.direction) {
+          pairedExitIds.add(targetBuilding.id);
+          transferUndergroundItems(world, building, targetBuilding);
+          foundPair = true;
+          break;
+        }
       }
-      if (targetBuilding.type !== "belt") break;
     }
-    
-    // If no pair found, push items forward to building in front
+
+    // If no pair found (or already claimed as tunnel exit), push items forward to building in front
     if (!foundPair) {
       const forwardX = building.x + dx;
       const forwardY = building.y + dy;
@@ -104,22 +190,7 @@ export function processUndergroundBelts(world: WorldState): void {
         if (forwardTile?.buildingId) {
           const forwardBuilding = world.buildings[forwardTile.buildingId];
           if (forwardBuilding) {
-            // Push outputBuffer items forward
-            pushOutputToBuilding(world, building, forwardBuilding);
-            // Also transfer inputBuffer items (underground belts skip this in pushOutputToBuilding)
-            for (const [materialStr, amount] of Object.entries(building.inputBuffer)) {
-              if ((amount || 0) <= 0) continue;
-              transferItem(building.inputBuffer, forwardBuilding, materialStr as MaterialId, amount!, world.tick);
-            }
-            // Also transfer belt items if the forward building is a belt
-            if (forwardBuilding.type === "belt") {
-              for (const item of building.beltItems) {
-                if (forwardBuilding.beltItems.length < 3) {
-                  forwardBuilding.beltItems.push({ ...item, movedAtTick: world.tick });
-                }
-              }
-              building.beltItems = [];
-            }
+            forwardBuildingItems(world, building, forwardBuilding);
           }
         }
       }
@@ -130,22 +201,22 @@ export function processUndergroundBelts(world: WorldState): void {
 function transferUndergroundItems(world: WorldState, source: BuildingState, target: BuildingState): void {
   // Track if this is a successful pair transfer
   let transferred = false;
-  
+
   // Transfer from source.inputBuffer to target's inputBuffer
   for (const [materialStr, amount] of Object.entries(source.inputBuffer)) {
     if ((amount || 0) <= 0) continue;
-    const transferredAmount = transferItem(source.inputBuffer, target, materialStr as MaterialId, amount!, world.tick);
+    const transferredAmount = transferItem(source.inputBuffer, target, materialStr as MaterialId, amount!, world.tick, source.direction);
     if (transferredAmount > 0) transferred = true;
   }
-  
+
   // Move belt items from source to target (not copy - remove from source)
   const transferredItems: BeltItem[] = [];
   for (const item of source.beltItems) {
-    if (canAcceptBeltItem(target, item.material)) {
+    if (canAcceptBeltItem(target, item.material, source.direction)) {
       transferredItems.push(item);
     }
   }
-  
+
   // Remove moved items from source and add to target
   for (const item of transferredItems) {
     const idx = source.beltItems.indexOf(item);
@@ -155,8 +226,8 @@ function transferUndergroundItems(world: WorldState, source: BuildingState, targ
       transferred = true;
     }
   }
-  
-  // Forward output from target: push items from target's inputBuffer/outputBuffer to buildings in front
+
+  // Forward output from target: push items from target's outputBuffer/inputBuffer/beltItems to building in front
   // Only do this if we successfully transferred items
   if (transferred) {
     const { dx, dy } = directionDelta(target.direction);
@@ -166,9 +237,8 @@ function transferUndergroundItems(world: WorldState, source: BuildingState, targ
       const forwardTile = getTile(world, forwardX, forwardY);
       if (forwardTile?.buildingId) {
         const forwardBuilding = world.buildings[forwardTile.buildingId];
-        if (forwardBuilding && forwardBuilding.type !== "underground_belt") {
-          // Push from target's inputBuffer (which just received items) to forward building
-          pushOutputToBuilding(world, target, forwardBuilding);
+        if (forwardBuilding) {
+          forwardBuildingItems(world, target, forwardBuilding);
         }
       }
     }
@@ -201,6 +271,7 @@ export function processRecyclers(world: WorldState): void {
     
     if (hasSlag && outputSpace > 0) {
       // Advance craft progress
+      building.idleTicks = 0;
       building.craftProgress++;
       
       if (building.craftProgress >= RECYCLER_CRAFT_TICKS) {
@@ -210,6 +281,9 @@ export function processRecyclers(world: WorldState): void {
         building.craftProgress = 0;
       }
     } else {
+      if (outputSpace > 0 && !hasSlag) {
+        building.idleTicks++;
+      }
       // Stop crafting if no slag or output full
       building.craftProgress = 0;
     }
@@ -287,11 +361,22 @@ export function updateReliabilityAndOverload(world: WorldState): void {
     if (building.type === "hub") continue;
 
     const outputCount = countBufferItems(building.outputBuffer);
-    const isOutputFull = outputCount >= MAX_OUTPUT_BUFFER;
+    let isOutputFull = outputCount >= MAX_OUTPUT_BUFFER;
+    if (!isOutputFull && (building.type === "smelter" || building.type === "assembler") && building.recipeId) {
+      const recipe = Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, building.recipeId)
+        ? RECIPE_CATALOG[building.recipeId]
+        : undefined;
+      if (recipe) {
+        const baseOutputCount = Object.values(recipe.outputs).reduce((s, v) => s + (v || 0), 0);
+        if (outputCount + baseOutputCount > MAX_OUTPUT_BUFFER) {
+          isOutputFull = true;
+        }
+      }
+    }
     
-    // Check if belt item at front is stagnant (movedAtTick same as previous tick)
-    const isFirstItemStagnant = building.beltItems.length > 0 && 
-      building.beltItems[0]!.movedAtTick === world.tick - 1;
+    // Check if belt item at front is stagnant (remained at front >= BELT_MOVE_INTERVAL after processBelts)
+    const isFirstItemStagnant = building.beltItems.length > 0 &&
+      (world.tick - building.beltItems[0]!.movedAtTick) >= BELT_MOVE_INTERVAL;
     
     const isBlocked = isOutputFull || isFirstItemStagnant;
 
@@ -340,24 +425,16 @@ function trySendToBuilding(world: WorldState, source: BuildingState, material: M
   const targetBuilding = world.buildings[targetTile.buildingId];
   if (!targetBuilding) return false;
 
-  if (canAcceptItem(targetBuilding, material)) {
-    const transferred = transferItem(source.inputBuffer, targetBuilding, material, amount, world.tick);
+  if (canAcceptItem(targetBuilding, material, dir)) {
+    const transferred = transferItem(source.inputBuffer, targetBuilding, material, amount, world.tick, dir);
     return transferred > 0;
   }
   return false;
 }
 function pushOutputToBuilding(world: WorldState, source: BuildingState, target: BuildingState): void {
-  // Transfer from outputBuffer
+  // Transfer ONLY from outputBuffer (never pass raw inputBuffer like recycler slag)
   for (const [materialStr, amount] of Object.entries(source.outputBuffer)) {
     if ((amount || 0) <= 0) continue;
-    transferItem(source.outputBuffer, target, materialStr as MaterialId, amount!, world.tick);
-  }
-  // Also transfer from inputBuffer (for standalone underground belts and other buildings)
-  // But NOT for paired underground belts - they keep items in inputBuffer until processed
-  if (source.type !== "underground_belt") {
-    for (const [materialStr, amount] of Object.entries(source.inputBuffer)) {
-      if ((amount || 0) <= 0) continue;
-      transferItem(source.inputBuffer, target, materialStr as MaterialId, amount!, world.tick);
-    }
+    transferItem(source.outputBuffer, target, materialStr as MaterialId, amount!, world.tick, source.direction);
   }
 }

@@ -1099,3 +1099,95 @@ describe("Miner output buffer drain, cap, and unconnected output", () => {
     expect(miner.load).toBe(0);
   });
 });
+
+describe("Phase 0 engine P0 regressions", () => {
+  it("splitter handles output removal mid-round-robin without crashing", () => {
+    const world = createWorld(12345);
+    world.tick = 0;
+
+    const splitterId = placeBuilding(world, 10, 10, "splitter", "E");
+    const splitter = world.buildings[splitterId]!;
+    const eastBeltId = placeBuilding(world, 11, 10, "belt", "E");
+    const northBeltId = placeBuilding(world, 10, 9, "belt", "N");
+    const southBeltId = placeBuilding(world, 10, 11, "belt", "S");
+
+    splitter.roundRobinIndex = 2; // Points to index 2 when 3 outputs exist
+    // Demolish southBelt leaving only 2 outputs
+    world.tiles[11]![10]!.buildingId = null;
+    delete world.buildings[southBeltId];
+
+    splitter.inputBuffer.iron_plate = 4;
+    expect(() => stepTick(world)).not.toThrow();
+
+    const eastBelt = world.buildings[eastBeltId]!;
+    const northBelt = world.buildings[northBeltId]!;
+    expect(eastBelt.beltItems.length + northBelt.beltItems.length).toBe(4);
+  });
+
+  it("copper_wire (2-output) and steel_plate (with slagChance) never exceed MAX_OUTPUT_BUFFER (10)", () => {
+    const world = createWorld(12345);
+    world.tick = 0;
+
+    // 1) copper_wire produces 2 per craft: when outputCount === 9, it must skip crafting instead of reaching 11
+    const assemblerId = placeBuilding(world, 10, 10, "assembler", "S", "copper_wire");
+    const assembler = world.buildings[assemblerId]!;
+    assembler.inputBuffer.copper_plate = 10;
+    assembler.outputBuffer.copper_wire = 9;
+    stepTicks(world, 70);
+    expect(assembler.outputBuffer.copper_wire).toBe(9);
+    expect(assembler.inputBuffer.copper_plate).toBe(10);
+
+    // 2) steel_plate with outputBuffer at 9 produces 1 steel_plate (total 10) and must not exceed 10 even if slag rolls
+    for (let seed = 1; seed <= 10; seed++) {
+      const w = createWorld(seed);
+      w.tick = 0;
+      const sid = placeBuilding(w, 10, 10, "smelter", "S", "steel_plate");
+      const smelter = w.buildings[sid]!;
+      smelter.inputBuffer = { iron_plate: 20, coal: 20 };
+      smelter.outputBuffer = { steel_plate: 9 };
+      stepTicks(w, 130);
+      const totalOut = Object.values(smelter.outputBuffer).reduce((a, b) => a + (b || 0), 0);
+      expect(totalOut).toBeLessThanOrEqual(MAX_OUTPUT_BUFFER);
+    }
+  });
+
+  it("faulted miner still drains outputBuffer to a connected forward building", () => {
+    const world = createWorld(12345);
+    world.tick = 0;
+    world.tiles[10]![10]!.deposit = { material: "iron_ore", remaining: 50, initialAmount: 50 };
+    const minerId = placeBuilding(world, 10, 10, "miner", "E");
+    const miner = world.buildings[minerId]!;
+    miner.faulted = true;
+    miner.outputBuffer.iron_ore = 4;
+
+    const beltId = placeBuilding(world, 11, 10, "belt", "E");
+    const belt = world.buildings[beltId]!;
+
+    stepTick(world);
+
+    expect(belt.beltItems.length).toBe(3);
+    expect(miner.outputBuffer.iron_ore).toBe(1);
+    expect(world.tiles[10]![10]!.deposit.remaining).toBe(50);
+  });
+
+  it("retains deliveryHistory up to 10 minutes (36000 ticks) so windowTicks=7200 works accurately", () => {
+    const world = createWorld(12345);
+    world.tick = 0;
+    const hub = world.buildings["hub"]!;
+
+    // First delivery at tick 1
+    hub.inputBuffer.iron_plate = 10;
+    stepTick(world);
+    expect(world.deliveryHistory).toHaveLength(1);
+
+    // Advance 5000 ticks (> 3600, < 7200) and deliver again
+    stepTicks(world, 4999);
+    hub.inputBuffer.iron_plate = 20;
+    stepTick(world);
+
+    // Both deliveries (tick 1 and tick 5001) should still be present within 7200-tick window
+    expect(world.deliveryHistory).toHaveLength(2);
+    expect(world.deliveryHistory[0]!.tick).toBe(1);
+    expect(world.deliveryHistory[1]!.tick).toBe(5001);
+  });
+});

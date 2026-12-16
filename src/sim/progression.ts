@@ -21,7 +21,7 @@ export function calculateTotalResearchPoints(history: Array<{ material: Material
 }
 
 export function getMissingPrerequisites(world: WorldState, techId: TechId): TechId[] {
-  const tech = TECH_CATALOG[techId];
+  const tech = Object.prototype.hasOwnProperty.call(TECH_CATALOG, techId) ? TECH_CATALOG[techId] : undefined;
   if (!tech) throw new Error(`Unknown tech ID: ${techId}`);
   const prereqs = tech.prerequisites || [];
   const unlocked = new Set(world.unlockedTechs || []);
@@ -35,38 +35,42 @@ export function getMissingPrerequisites(world: WorldState, techId: TechId): Tech
 }
 
 function getTechUnlocks(techId: TechId): string[] {
-  const cat = TECH_CATALOG[techId];
+  const cat = Object.prototype.hasOwnProperty.call(TECH_CATALOG, techId) ? TECH_CATALOG[techId] : undefined;
   if (!cat) throw new Error(`Unknown tech ID: ${techId}`);
   return cat.unlocks;
 }
 
 export function unlockTech(world: WorldState, techId: TechId): boolean {
-  const tech = TECH_CATALOG[techId];
+  const tech = Object.prototype.hasOwnProperty.call(TECH_CATALOG, techId) ? TECH_CATALOG[techId] : undefined;
   if (!tech) throw new Error(`Unknown tech ID: ${techId}`);
-  
+
+  // Prevent double-charging when already unlocked
+  if ((world.unlockedTechs || []).includes(techId)) return false;
+
   // Check prerequisites
   const missingPrereqs = getMissingPrerequisites(world, techId);
   if (missingPrereqs.length > 0) return false;
-  
+
   // Check research points
   const cost = tech.cost;
   const pts = world.researchPoints ?? 0;
   if (pts < cost) return false;
-  
+
   world.researchPoints = pts - cost;
-  if (!world.unlockedTechs.includes(techId)) world.unlockedTechs.push(techId);
+  world.unlockedTechs = world.unlockedTechs || [];
+  world.unlockedTechs.push(techId);
   return true;
 }
 
 export function isBuildingUnlocked(world: WorldState, bt: BuildingType): boolean {
-  const b = BUILDING_CATALOG[bt];
+  const b = Object.prototype.hasOwnProperty.call(BUILDING_CATALOG, bt) ? BUILDING_CATALOG[bt] : undefined;
   if (!b) throw new Error(`Unknown building type: ${bt}`);
   if (b.unlockedByDefault) return true;
   return (world.unlockedTechs || []).some(t => getTechUnlocks(t as TechId).includes(bt));
 }
 
 export function isRecipeUnlocked(world: WorldState, rid: RecipeId): boolean {
-  const r = RECIPE_CATALOG[rid];
+  const r = Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, rid) ? RECIPE_CATALOG[rid] : undefined;
   if (!r) throw new Error(`Unknown recipe ID: ${rid}`);
   // Fail-fast: never report a recipe unlocked if its building is locked
   if (!isBuildingUnlocked(world, r.building)) return false;
@@ -122,7 +126,7 @@ const P2: TutorialStep[] = [
 const P3: TutorialStep[] = [
   { id: "p3_electronics_unlock", titleJa: "電子工業アンロック", descriptionJa: "電子工業技術を研究しましょう", phase: 3, rewardPoints: 60, check: w => w.unlockedTechs.includes("electronics") },
   { id: "p3_circuit_board_line", titleJa: "電子基板ライン", descriptionJa: "電子基板を製造するラインを構築しましょう", phase: 3, rewardPoints: 70, check: w => hasType(w.buildings, "assembler") },
-  { id: "p3_filter_splitter", titleJa: "フィルター分配機", descriptionJa: "フィルター分配機を使用して物料を選別しましょう", phase: 3, rewardPoints: 75, check: w => hasType(w.buildings, "filter_splitter") },
+  { id: "p3_filter_splitter", titleJa: "フィルター分配機", descriptionJa: "フィルター分配機を使用して物質を選別しましょう", phase: 3, rewardPoints: 75, check: w => hasType(w.buildings, "filter_splitter") },
   { id: "p3_delivery_target", titleJa: "電子部品納品", descriptionJa: "銅線 20 個と電子基板 5 個を納品しましょう", phase: 3, rewardPoints: 80, check: w => (w.delivered?.copper_wire ?? 0) >= 20 && (w.delivered?.circuit_board ?? 0) >= 5 },
 ];
 

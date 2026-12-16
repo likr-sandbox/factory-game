@@ -238,19 +238,21 @@ export function processQuests(world: WorldState): void {
 }
 
 export function completeQuest(world: WorldState, quest: ActiveQuestState): void {
-  world.completedQuests = world.completedQuests || [];
-  
-  if (!world.completedQuests.includes(quest.questId)) {
-    world.completedQuests.push(quest.questId);
-  }
-
   const dynQuest = quest as DynamicQuestState;
-  
+
   // Fail-fast: throw error if rewardPoints is missing
   if (dynQuest.rewardPoints === undefined) {
     throw new Error(`Quest ${quest.questId} is missing rewardPoints field`);
   }
-  
+
+  world.completedQuests = world.completedQuests || [];
+
+  // Prevent double-reward if quest was already completed
+  if (world.completedQuests.includes(quest.questId)) {
+    return;
+  }
+
+  world.completedQuests.push(quest.questId);
   world.researchPoints = (world.researchPoints ?? 0) + dynQuest.rewardPoints;
 }
 

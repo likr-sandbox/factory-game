@@ -523,4 +523,34 @@ describe("Dynamic Delivery Quests", () => {
       expect(() => completeQuest(world, quest)).toThrow(/missing rewardPoints field/);
     });
   });
+
+  describe("Double-reward prevention (Phase 0 P0 regression)", () => {
+    it("awards RP exactly once when completed via updateQuestProgress followed by processQuests", () => {
+      const world = createTestWorld();
+      const quest = generateDynamicQuest(world)!;
+      const material = Object.keys(quest.progress)[0]!;
+      const target = getQuestProgress(quest)[material]?.target ?? 0;
+      const expectedReward = (quest as unknown as { rewardPoints: number }).rewardPoints;
+
+      updateQuestProgress(world, material as any, target);
+      expect(world.researchPoints).toBe(expectedReward);
+      expect(world.completedQuests).toEqual([quest.questId]);
+
+      processQuests(world);
+      expect(world.researchPoints).toBe(expectedReward);
+      expect(world.completedQuests).toEqual([quest.questId]);
+    });
+
+    it("completeQuest is idempotent if called multiple times for the same questId", () => {
+      const world = createTestWorld();
+      const quest = generateDynamicQuest(world)!;
+      const expectedReward = (quest as unknown as { rewardPoints: number }).rewardPoints;
+
+      completeQuest(world, quest);
+      completeQuest(world, quest);
+
+      expect(world.researchPoints).toBe(expectedReward);
+      expect(world.completedQuests).toEqual([quest.questId]);
+    });
+  });
 });

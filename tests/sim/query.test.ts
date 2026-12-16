@@ -649,5 +649,56 @@ describe("Query Functions", () => {
       expect(metrics2.deliveriesPerMinute.automation_module).toBeUndefined();
       expect(metrics2.deliveriesPerMinute.microchip).toBe(25);
     });
+
+    it("deduplicates alerts by matching alertType so jam does not suppress faulted or depleted alerts", () => {
+      const world = createWorld(42);
+      world.tiles[10]![10]!.deposit = { material: "iron_ore", remaining: 0, initialAmount: 100 };
+      const minerId = `miner_10_10`;
+      world.buildings[minerId] = {
+        id: minerId,
+        type: "miner",
+        x: 10,
+        y: 10,
+        direction: "E",
+        inputBuffer: {},
+        outputBuffer: {},
+        beltItems: [],
+        craftProgress: 0,
+        roundRobinIndex: 0,
+        faulted: true,
+        load: 0,
+        idleTicks: 0,
+        blockedTicks: 200, // Triggers "jam" sensor alert
+      };
+      world.tiles[10]![10]!.buildingId = minerId;
+
+      // Place sensor adjacent to miner at (10, 11)
+      world.buildings["sensor_10_11"] = {
+        id: "sensor_10_11",
+        type: "sensor",
+        x: 10,
+        y: 11,
+        direction: "N",
+        inputBuffer: {},
+        outputBuffer: {},
+        beltItems: [],
+        craftProgress: 0,
+        roundRobinIndex: 0,
+        faulted: false,
+        load: 0,
+        idleTicks: 0,
+        blockedTicks: 0,
+      };
+      world.tiles[11]![10]!.buildingId = "sensor_10_11";
+
+      const metrics = getMetrics(world);
+      const minerAlerts = metrics.alerts.filter((a) => a.buildingId === minerId);
+
+      // Sensor emits: jam, overload, depleted (3 alerts).
+      // Non-sensor faulted & depleted loops must NOT duplicate overload or depleted.
+      expect(minerAlerts).toHaveLength(3);
+      expect(minerAlerts.filter((a) => a.type === "depleted")).toHaveLength(1);
+      expect(minerAlerts.filter((a) => a.type === "faulted")).toHaveLength(2);
+    });
   });
 });

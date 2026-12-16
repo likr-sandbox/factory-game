@@ -1,9 +1,28 @@
 // Buffer management module for building input/output buffers
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
-import type { BuildingState, MaterialId, BuildingType } from "./types";
-import type { RecipeId } from "./types";
+import type { BuildingState, Direction, MaterialId, RecipeId } from "./types";
 import { RECIPE_CATALOG, MAX_OUTPUT_BUFFER, MIN_INPUT_BUFFER_PER_MATERIAL, INPUT_BUFFER_MULTIPLIER } from "./catalog";
+import { oppositeDirection } from "./world";
+
+// ============================================================================
+// Directional Port Rules
+// ============================================================================
+
+/**
+ * Check if a target building can accept an item moving in `moveDirection`.
+ * `moveDirection` is the direction the item travels from source into `target`
+ * (e.g. source at (x-1, y) pushing East into target at (x, y) has moveDirection = "E").
+ */
+export function canAcceptFromDirection(target: BuildingState, moveDirection: Direction): boolean {
+  if (target.type === "miner" || target.type === "sensor") {
+    return false;
+  }
+  if (target.type === "hub") {
+    return true;
+  }
+  return moveDirection !== oppositeDirection(target.direction);
+}
 
 // ============================================================================
 // Buffer Limit Functions
@@ -27,7 +46,9 @@ export function getInputBufferLimit(
     return 0;
   }
 
-  const recipe = RECIPE_CATALOG[building.recipeId as RecipeId];
+  const recipe = Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, building.recipeId)
+    ? RECIPE_CATALOG[building.recipeId as RecipeId]
+    : undefined;
   if (!recipe) {
     return 0;
   }
@@ -48,7 +69,23 @@ export function getInputBufferLimit(
  * - other buffer buildings (splitter, filter_splitter, hub, underground_belt, recycler):
  *   checks total buffer items count against MAX_OUTPUT_BUFFER
  */
-export function canAcceptItem(building: BuildingState, material: MaterialId): boolean {
+export function canAcceptItem(
+  building: BuildingState,
+  material: MaterialId,
+  moveDirection?: Direction
+): boolean {
+  if (moveDirection !== undefined && !canAcceptFromDirection(building, moveDirection)) {
+    return false;
+  }
+
+  if (building.type === "miner" || building.type === "sensor") {
+    return false;
+  }
+
+  if (building.type === "hub") {
+    return material !== "slag" && countBufferItems(building.inputBuffer) < MAX_OUTPUT_BUFFER;
+  }
+
   if (building.type === "belt") {
     return building.beltItems.length < 3;
   }
@@ -74,8 +111,12 @@ export function canAcceptItem(building: BuildingState, material: MaterialId): bo
 /**
  * Check if a building can accept a belt item (same logic as canAcceptItem but for belt transfers).
  */
-export function canAcceptBeltItem(building: BuildingState, material: MaterialId): boolean {
-  return canAcceptItem(building, material);
+export function canAcceptBeltItem(
+  building: BuildingState,
+  material: MaterialId,
+  moveDirection?: Direction
+): boolean {
+  return canAcceptItem(building, material, moveDirection);
 }
 
 /**
@@ -109,6 +150,9 @@ export function addItemToBuilding(
   material: MaterialId,
   tick?: number
 ): void {
+  if (building.type === "miner" || building.type === "sensor" || (building.type === "hub" && material === "slag")) {
+    return;
+  }
   if (building.type === "belt") {
     building.beltItems.push({ material, movedAtTick: tick ?? 0 });
   } else {
@@ -127,8 +171,20 @@ export function transferItem(
   targetBuilding: BuildingState,
   material: MaterialId,
   maxAmount: number,
-  tick?: number
+  tick?: number,
+  moveDirection?: Direction
 ): number {
+  if (moveDirection !== undefined && !canAcceptFromDirection(targetBuilding, moveDirection)) {
+    return 0;
+  }
+
+  if (targetBuilding.type === "miner" || targetBuilding.type === "sensor") {
+    return 0;
+  }
+
+  if (targetBuilding.type === "hub" && material === "slag") {
+    return 0;
+  }
   // Fail-fast: for smelter/assembler, reject invalid/non-recipe materials immediately
   if (targetBuilding.type === "smelter" || targetBuilding.type === "assembler") {
     const limit = getInputBufferLimit(targetBuilding, material);

@@ -1,13 +1,28 @@
 // Symmetric action engine for manual UI and WebMCP
 // Pure headless TypeScript - ZERO imports of Phaser, window, document
 
-import type { WorldState, Tile, BuildingState, ActionResult, ActionError, Direction } from "./types";
-import type { PlaceBuildingInput, PlaceBeltLineInput, RemoveAreaInput, SetRecipeInput, BatchActionsInput, BatchActionItem } from "./types";
-import { BUILDING_CATALOG } from "./catalog";
-import { RECIPE_CATALOG } from "./catalog";
-import { TECH_CATALOG } from "./catalog";
-import { inBounds, getTile, isHubTile, directionDelta, oppositeDirection } from "./world";
+import type { WorldState, Tile, BuildingState, ActionResult, ActionError, Direction, MaterialId, RecipeId } from "./types";
+import type { PlaceBuildingInput, PlaceBeltLineInput, RemoveAreaInput, SetRecipeInput, RotateBuildingInput, BatchActionsInput, BatchActionItem } from "./types";
+import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG } from "./catalog";
+import { inBounds, getTile, isHubTile } from "./world";
 import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, getMissingPrerequisites, type TechId } from "./progression";
+
+function hasOwn<T extends object>(obj: T, key: unknown): key is keyof T {
+  return typeof key === "string" && Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isValidDirection(dir: unknown): dir is Direction {
+  return dir === "N" || dir === "E" || dir === "S" || dir === "W";
+}
+
+function rotateClockwise(dir: Direction): Direction {
+  switch (dir) {
+    case "N": return "E";
+    case "E": return "S";
+    case "S": return "W";
+    case "W": return "N";
+  }
+}
 
 // ============================================================================
 // placeBuilding
@@ -42,7 +57,7 @@ export function placeBuilding(
   }
 
   // Validate building type exists in catalog
-  if (!BUILDING_CATALOG[type]) {
+  if (!hasOwn(BUILDING_CATALOG, type)) {
     return { success: false, error: { code: "INVALID_INPUT", message: `Unknown building type: ${type}`, details: { x, y, type } } };
   }
 
@@ -73,11 +88,21 @@ export function placeBuilding(
     return { success: false, error: { code: "MISSING_RECIPE", message: `${type} requires a recipeId`, details: { x, y, type } } };
   }
 
-  // Validate recipeId belongs to correct building type
-  if (recipeId) {
-    const recipe = RECIPE_CATALOG[recipeId];
-    if (recipe && recipe.building !== type) {
+  // Validate recipeId exists and belongs to correct building type
+  if (recipeId !== undefined) {
+    const recipe = hasOwn(RECIPE_CATALOG, recipeId) ? RECIPE_CATALOG[recipeId] : undefined;
+    if (!recipe) {
+      return { success: false, error: { code: "INVALID_RECIPE", message: `Unknown recipe ID: ${recipeId}`, details: { x, y, recipeId } } };
+    }
+    if (recipe.building !== type) {
       return { success: false, error: { code: "INVALID_RECIPE", message: `Recipe ${recipeId} is for ${recipe.building}, not ${type}`, details: { x, y, recipeId, type } } };
+    }
+  }
+
+  // Validate filterMaterial if provided
+  if (filterMaterial !== undefined) {
+    if (!hasOwn(MATERIAL_CATALOG, filterMaterial)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Unknown material: ${filterMaterial}`, details: { x, y, filterMaterial } } };
     }
   }
 
@@ -121,12 +146,16 @@ export function placeBeltLine(
   world: WorldState,
   input: PlaceBeltLineInput
 ): ActionResult {
-  const { startX, startY, endX, endY, cornerFirst = "x" } = input;
+  const { startX, startY, endX, endY, cornerFirst = "x", direction: inputDirection } = input;
 
   // Validate all coordinates are integers to prevent infinite loops
   if (typeof startX !== "number" || typeof startY !== "number" || typeof endX !== "number" || typeof endY !== "number" ||
       !Number.isInteger(startX) || !Number.isInteger(startY) || !Number.isInteger(endX) || !Number.isInteger(endY)) {
     return { success: false, error: { code: "INVALID_INPUT", message: `startX, startY, endX, endY must be integers`, details: { startX, startY, endX, endY } } };
+  }
+
+  if (inputDirection !== undefined && !isValidDirection(inputDirection)) {
+    return { success: false, error: { code: "INVALID_INPUT", message: `Invalid direction: ${inputDirection}`, details: { direction: inputDirection } } };
   }
 
   // Compute L-shaped path using Manhattan distance
@@ -234,7 +263,7 @@ export function placeBeltLine(
         else if (dy === 1) direction = "S";
         else direction = "N";
       } else {
-        direction = "E";
+        direction = inputDirection ?? "E";
       }
     }
 
@@ -339,26 +368,13 @@ export function setRecipe(
     return { success: false, error: { code: "BUILDING_NOT_FOUND", message: `Building ${tile.buildingId} not found`, details: { buildingId: tile.buildingId } } };
   }
 
-  const changes: Record<string, unknown> = {};
-
-  // Handle repair
-  if (repair === true) {
-    const wasFaulted = building.faulted;
-    building.faulted = false;
-    building.load = 0;
-    building.blockedTicks = 0;
-    if (wasFaulted) {
-      changes.repaired = true;
-    }
-  }
-
-  // Handle recipeId (smelter/assembler only)
+  // Validate ALL parameters before applying any mutations
   if (recipeId !== undefined) {
     if (building.type !== "smelter" && building.type !== "assembler") {
       return { success: false, error: { code: "INCOMPATIBLE_BUILDING", message: `Building ${building.type} cannot have a recipe`, details: { buildingType: building.type } } };
     }
 
-    const recipe = RECIPE_CATALOG[recipeId];
+    const recipe = hasOwn(RECIPE_CATALOG, recipeId) ? RECIPE_CATALOG[recipeId] : undefined;
     if (!recipe) {
       return { success: false, error: { code: "INVALID_RECIPE", message: `Recipe ${recipeId} not found`, details: { recipeId } } };
     }
@@ -367,23 +383,57 @@ export function setRecipe(
       return { success: false, error: { code: "INVALID_RECIPE", message: `Recipe ${recipeId} is for ${recipe.building}, not ${building.type}`, details: { recipeId, buildingType: building.type } } };
     }
 
-    // Check if recipe is unlocked
     if (!isRecipeUnlocked(world, recipeId)) {
       return { success: false, error: { code: "TECH_LOCKED", message: `Recipe ${recipeId} is not unlocked`, details: { x, y, recipeId } } };
     }
-
-    building.recipeId = recipeId;
-    changes.recipeId = recipeId;
   }
 
-  // Handle filterMaterial (filter_splitter only)
   if (filterMaterial !== undefined) {
     if (building.type !== "filter_splitter") {
       return { success: false, error: { code: "INCOMPATIBLE_BUILDING", message: `Building ${building.type} cannot have a filter`, details: { buildingType: building.type } } };
     }
 
-    building.filterMaterial = filterMaterial;
-    changes.filterMaterial = filterMaterial;
+    if (filterMaterial !== null && !hasOwn(MATERIAL_CATALOG, filterMaterial)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Unknown material: ${filterMaterial}`, details: { filterMaterial } } };
+    }
+  }
+
+  // All validations passed - apply mutations
+  const changes: Record<string, unknown> = {};
+
+  if (repair === true) {
+    const wasFaulted = building.faulted;
+    building.faulted = false;
+    building.load = 0;
+    building.blockedTicks = 0;
+    building.idleTicks = 0;
+    if (wasFaulted) {
+      changes.repaired = true;
+    }
+  }
+
+  if (recipeId !== undefined) {
+    if (building.recipeId !== recipeId) {
+      building.craftProgress = 0;
+      const newInputs = RECIPE_CATALOG[recipeId as RecipeId].inputs;
+      for (const matKey of Object.keys(building.inputBuffer)) {
+        if (!hasOwn(newInputs, matKey)) {
+          delete building.inputBuffer[matKey as MaterialId];
+        }
+      }
+    }
+    building.recipeId = recipeId;
+    changes.recipeId = recipeId;
+  }
+
+  if (filterMaterial !== undefined) {
+    if (filterMaterial === null) {
+      building.filterMaterial = undefined;
+      changes.filterMaterial = null;
+    } else {
+      building.filterMaterial = filterMaterial;
+      changes.filterMaterial = filterMaterial;
+    }
   }
 
   return { success: true, worldTick: world.tick, changes };
@@ -402,10 +452,59 @@ export function repairAllBuildings(world: WorldState): ActionResult {
     building.faulted = false;
     building.load = 0;
     building.blockedTicks = 0;
+    building.idleTicks = 0;
     repairedCount++;
   }
 
   return { success: true, worldTick: world.tick, changes: { repairedCount } };
+}
+
+// ============================================================================
+// rotateBuilding
+// ============================================================================
+
+export function rotateBuilding(
+  world: WorldState,
+  input: RotateBuildingInput
+): ActionResult {
+  const { x, y, direction } = input;
+
+  if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
+    return { success: false, error: { code: "INVALID_INPUT", message: `x and y must be integers`, details: { x, y } } };
+  }
+
+  if (!inBounds(world, x, y)) {
+    return { success: false, error: { code: "OUT_OF_BOUNDS", message: `Position (${x},${y}) is out of bounds`, details: { x, y } } };
+  }
+
+  if (isHubTile(world, x, y)) {
+    return { success: false, error: { code: "HUB_PROTECTED", message: `Cannot rotate hub tile`, details: { x, y } } };
+  }
+
+  const tile = getTile(world, x, y)!;
+  if (!tile.buildingId) {
+    return { success: false, error: { code: "NO_BUILDING", message: `No building at (${x},${y})`, details: { x, y } } };
+  }
+
+  const building = world.buildings[tile.buildingId];
+  if (!building) {
+    return { success: false, error: { code: "BUILDING_NOT_FOUND", message: `Building ${tile.buildingId} not found`, details: { buildingId: tile.buildingId } } };
+  }
+
+  if (building.type === "hub") {
+    return { success: false, error: { code: "HUB_PROTECTED", message: `Cannot rotate hub building`, details: { x, y } } };
+  }
+
+  if (direction !== undefined) {
+    if (!isValidDirection(direction)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Invalid direction: ${direction}`, details: { direction } } };
+    }
+    building.direction = direction;
+  } else {
+    building.direction = rotateClockwise(building.direction);
+  }
+
+  return { success: true, worldTick: world.tick, changes: { direction: building.direction } };
 }
 
 // ============================================================================
@@ -492,9 +591,14 @@ export function unlockTechAction(
   techId: TechId
 ): ActionResult {
   // Validate tech exists in TECH_CATALOG
-  const tech = TECH_CATALOG[techId];
+  const tech = hasOwn(TECH_CATALOG, techId) ? TECH_CATALOG[techId] : undefined;
   if (!tech) {
     return { success: false, error: { code: "INVALID_TECH", message: `Unknown tech ID: ${techId}`, details: { techId } } };
+  }
+
+  // Reject already-unlocked tech
+  if ((world.unlockedTechs || []).includes(techId)) {
+    return { success: false, error: { code: "ALREADY_UNLOCKED", message: `Tech ${techId} is already unlocked`, details: { techId } } };
   }
 
   // Check prerequisites

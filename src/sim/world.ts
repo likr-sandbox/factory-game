@@ -51,7 +51,7 @@ export function oppositeDirection(dir: Direction): Direction {
 }
 
 export function isHubTile(world: WorldState, x: number, y: number): boolean {
-  const ox = HUB_ORIGIN.x, oy = HUB_ORIGIN.y;
+  const ox = world.hubOrigin.x, oy = world.hubOrigin.y;
   return (x === ox || x === ox + 1) && (y === oy || y === oy + 1);
 }
 

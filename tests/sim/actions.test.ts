@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { createWorld } from "../../src/sim/world";
-import { placeBuilding, placeBeltLine, removeArea, setRecipe, batchActions, unlockTechAction, repairAllBuildings } from "../../src/sim/actions";
+import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, batchActions, unlockTechAction, repairAllBuildings } from "../../src/sim/actions";
 import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, type TechId } from "../../src/sim/progression";
 import type { WorldState, Direction, BatchActionItem, ActionResult, ActionResultSuccess, ActionResultFailure, BuildingState } from "../../src/sim/types";
 
@@ -129,6 +129,24 @@ describe("placeBuilding", () => {
     expect(getFailureResult(r).error.code).toBe("INVALID_INPUT");
     expect(getFailureResult(r).error.message).toContain("Unknown building type");
   });
+
+  it("should return INVALID_RECIPE without throwing for unknown or prototype-key recipeId", () => {
+    const r1 = placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "nonexistent_recipe" as any });
+    expect(r1.success).toBe(false);
+    expect(getFailureResult(r1).error.code).toBe("INVALID_RECIPE");
+
+    const r2 = placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "toString" as any });
+    expect(r2.success).toBe(false);
+    expect(getFailureResult(r2).error.code).toBe("INVALID_RECIPE");
+  });
+
+  it("should reject unknown filterMaterial with INVALID_INPUT", () => {
+    world.researchPoints = 100;
+    unlockTech(world, "filter_splitter");
+    const r = placeBuilding(world, { x: 10, y: 10, type: "filter_splitter", direction: "N", filterMaterial: "constructor" as any });
+    expect(r.success).toBe(false);
+    expect(getFailureResult(r).error.code).toBe("INVALID_INPUT");
+  });
 });
 
 describe("placeBeltLine", () => {
@@ -172,6 +190,16 @@ describe("placeBeltLine", () => {
     const r2 = placeBeltLine(world, { startX: 10, startY: 10, endX: 15.3, endY: 12 } as any);
     expect(r2.success).toBe(false);
     expect(getFailureResult(r2).error.code).toBe("INVALID_INPUT");
+  });
+
+  it("should respect explicit direction for 1-tile belt placement and default to E", () => {
+    const r1 = placeBeltLine(world, { startX: 10, startY: 10, endX: 10, endY: 10, direction: "N" });
+    expect(r1.success).toBe(true);
+    expect(world.buildings[getSuccessResult(r1).buildingId!]!.direction).toBe("N");
+
+    const r2 = placeBeltLine(world, { startX: 11, startY: 10, endX: 11, endY: 10 });
+    expect(r2.success).toBe(true);
+    expect(world.buildings[getSuccessResult(r2).buildingId!]!.direction).toBe("E");
   });
 });
 
@@ -310,6 +338,98 @@ describe("setRecipe", () => {
     const r2 = setRecipe(world, { x: 10, y: 10.3, recipeId: "copper_plate" } as any);
     expect(r2.success).toBe(false);
     expect(getFailureResult(r2).error.code).toBe("INVALID_INPUT");
+  });
+
+  it("should validate recipeId and filterMaterial atomically before applying repair", () => {
+    const p = placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" });
+    const s = getSuccessResult(p);
+    const building = world.buildings[s.buildingId!]!;
+    building.faulted = true;
+    building.load = 500;
+    building.idleTicks = 42;
+
+    // Attempting repair + locked recipeId must fail and leave faulted/load/idleTicks untouched
+    const r1 = setRecipe(world, { x: 10, y: 10, repair: true, recipeId: "steel_plate" });
+    expect(r1.success).toBe(false);
+    expect(getFailureResult(r1).error.code).toBe("TECH_LOCKED");
+    expect(building.faulted).toBe(true);
+    expect(building.load).toBe(500);
+    expect(building.idleTicks).toBe(42);
+
+    // Attempting repair + unknown recipeId must fail atomically
+    const r2 = setRecipe(world, { x: 10, y: 10, repair: true, recipeId: "unknown" as any });
+    expect(r2.success).toBe(false);
+    expect(getFailureResult(r2).error.code).toBe("INVALID_RECIPE");
+    expect(building.faulted).toBe(true);
+
+    // Attempting repair + invalid filterMaterial on smelter must fail atomically
+    const r3 = setRecipe(world, { x: 10, y: 10, repair: true, filterMaterial: "iron_plate" });
+    expect(r3.success).toBe(false);
+    expect(getFailureResult(r3).error.code).toBe("INCOMPATIBLE_BUILDING");
+    expect(building.faulted).toBe(true);
+  });
+
+  it("should clear filterMaterial when null is passed and reject invalid filterMaterial strings", () => {
+    world.researchPoints = 100;
+    unlockTech(world, "filter_splitter");
+    const p = placeBuilding(world, { x: 12, y: 12, type: "filter_splitter", direction: "N", filterMaterial: "slag" });
+    const s = getSuccessResult(p);
+    const fs = world.buildings[s.buildingId!]!;
+    expect(fs.filterMaterial).toBe("slag");
+
+    const clearRes = setRecipe(world, { x: 12, y: 12, filterMaterial: null });
+    expect(clearRes.success).toBe(true);
+    expect(fs.filterMaterial).toBeUndefined();
+    expect(getSuccessResult(clearRes).changes).toEqual({ filterMaterial: null });
+
+    const invalidRes = setRecipe(world, { x: 12, y: 12, filterMaterial: "toString" as any });
+    expect(invalidRes.success).toBe(false);
+    expect(getFailureResult(invalidRes).error.code).toBe("INVALID_INPUT");
+  });
+
+  it("should reset craftProgress and strip incompatible inputBuffer items on recipe change", () => {
+    world.researchPoints = 200;
+    unlockTech(world, "advanced_smelting");
+    const p = placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" });
+    const s = getSuccessResult(p);
+    const smelter = world.buildings[s.buildingId!]!;
+    smelter.craftProgress = 30;
+    smelter.inputBuffer = { iron_ore: 4 };
+
+    const r = setRecipe(world, { x: 10, y: 10, recipeId: "steel_plate" });
+    expect(r.success).toBe(true);
+    expect(smelter.craftProgress).toBe(0);
+    expect(smelter.inputBuffer.iron_ore).toBeUndefined();
+  });
+});
+
+describe("rotateBuilding", () => {
+  let world: WorldState;
+  beforeEach(() => { world = createWorld(42); });
+
+  it("rotates clockwise N -> E -> S -> W -> N and supports explicit direction", () => {
+    const p = placeBuilding(world, { x: 10, y: 10, type: "belt", direction: "N" });
+    const b = world.buildings[getSuccessResult(p).buildingId!]!;
+
+    expect(getSuccessResult(rotateBuilding(world, { x: 10, y: 10 })).changes).toEqual({ direction: "E" });
+    expect(b.direction).toBe("E");
+    expect(getSuccessResult(rotateBuilding(world, { x: 10, y: 10 })).changes).toEqual({ direction: "S" });
+    expect(getSuccessResult(rotateBuilding(world, { x: 10, y: 10 })).changes).toEqual({ direction: "W" });
+    expect(getSuccessResult(rotateBuilding(world, { x: 10, y: 10 })).changes).toEqual({ direction: "N" });
+
+    const explicit = rotateBuilding(world, { x: 10, y: 10, direction: "S" });
+    expect(explicit.success).toBe(true);
+    expect(b.direction).toBe("S");
+  });
+
+  it("rejects hub tiles, empty tiles, out-of-bounds, and invalid coordinates/direction", () => {
+    expect(getFailureResult(rotateBuilding(world, { x: world.hubOrigin.x, y: world.hubOrigin.y })).error.code).toBe("HUB_PROTECTED");
+    expect(getFailureResult(rotateBuilding(world, { x: 10, y: 10 })).error.code).toBe("NO_BUILDING");
+    expect(getFailureResult(rotateBuilding(world, { x: -1, y: 10 })).error.code).toBe("OUT_OF_BOUNDS");
+    expect(getFailureResult(rotateBuilding(world, { x: 10.5, y: 10 })).error.code).toBe("INVALID_INPUT");
+
+    placeBuilding(world, { x: 10, y: 10, type: "belt", direction: "N" });
+    expect(getFailureResult(rotateBuilding(world, { x: 10, y: 10, direction: "NE" as any })).error.code).toBe("INVALID_INPUT");
   });
 });
 
@@ -564,5 +684,24 @@ describe("unlockTechAction", () => {
     result = unlockTechAction(world, "filter_splitter");
     expect(result.success).toBe(true);
     expect(world.researchPoints).toBe(90);
+  });
+
+  it("should return ALREADY_UNLOCKED and not deduct RP when unlocking an already-unlocked tech", () => {
+    world.researchPoints = 200;
+    const first = unlockTechAction(world, "underground_belt");
+    expect(first.success).toBe(true);
+    expect(world.researchPoints).toBe(120);
+
+    const second = unlockTechAction(world, "underground_belt");
+    expect(second.success).toBe(false);
+    expect(getFailureResult(second).error.code).toBe("ALREADY_UNLOCKED");
+    expect(world.researchPoints).toBe(120);
+  });
+
+  it("should reject prototype keys like toString with INVALID_TECH", () => {
+    world.researchPoints = 500;
+    const r = unlockTechAction(world, "toString" as TechId);
+    expect(r.success).toBe(false);
+    expect(getFailureResult(r).error.code).toBe("INVALID_TECH");
   });
 });

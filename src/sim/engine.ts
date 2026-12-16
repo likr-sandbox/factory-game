@@ -11,18 +11,19 @@ import { updateSpmStats } from "./stats";
 import { TICKS_PER_MINUTE } from "./constants";
 import { canAcceptItem, canAcceptBeltItem, addItemToBuilding, addToBuffer, countBufferItems, transferItem } from "./buffers";
 
+const MAX_DELIVERY_HISTORY_TICKS = TICKS_PER_MINUTE * 10;
+
 /**
  * Process miners on tiles with deposits
  */
 function processMiners(world: WorldState): void {
   for (const building of Object.values(world.buildings)) {
     if (building.type !== "miner") continue;
-    if (building.faulted) continue; // Skip faulted buildings
 
     const tile = world.tiles[building.y]![building.x]!;
 
     // Drain accumulated output buffer to the forward building every tick,
-    // same as the output push phase in processCraftingBuildings
+    // even when faulted (consistent with processCraftingBuildings and processRecyclers)
     const { dx, dy } = directionDelta(building.direction);
     const targetX = building.x + dx;
     const targetY = building.y + dy;
@@ -30,24 +31,34 @@ function processMiners(world: WorldState): void {
     if (inBounds(world, targetX, targetY)) {
       const targetTile = world.tiles[targetY]![targetX]!;
       if (targetTile.buildingId) {
-        const targetBuilding = world.buildings[targetTile.buildingId]!;
-        for (const [material, amount] of Object.entries(building.outputBuffer)) {
-          if ((amount || 0) <= 0) continue;
-          const matKey = material as MaterialId;
-          if (canAcceptItem(targetBuilding, matKey)) {
-            transferItem(building.outputBuffer, targetBuilding, matKey, amount!, world.tick);
+        const targetBuilding = world.buildings[targetTile.buildingId];
+        if (targetBuilding) {
+          for (const [material, amount] of Object.entries(building.outputBuffer)) {
+            if ((amount || 0) <= 0) continue;
+            const matKey = material as MaterialId;
+            if (canAcceptItem(targetBuilding, matKey, building.direction)) {
+              transferItem(building.outputBuffer, targetBuilding, matKey, amount!, world.tick, building.direction);
+            }
           }
         }
       }
     }
 
-    if (!tile.deposit || tile.deposit.remaining <= 0) continue;
+    if (building.faulted) continue; // Skip faulted buildings
+
+    if (!tile.deposit || tile.deposit.remaining <= 0) {
+      if (countBufferItems(building.outputBuffer) < MAX_OUTPUT_BUFFER) {
+        building.idleTicks++;
+      }
+      continue;
+    }
 
     // Skip new mining while the output buffer is at capacity:
     // do not advance craftProgress, consume the deposit, or add to the buffer
     if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) continue;
 
     // Mine at fixed interval using craftProgress as a counter
+    building.idleTicks = 0;
     building.craftProgress++;
     if (building.craftProgress < MINING_INTERVAL) continue;
     building.craftProgress = 0;
@@ -59,16 +70,16 @@ function processMiners(world: WorldState): void {
     if (inBounds(world, targetX, targetY)) {
       const targetTile = world.tiles[targetY]![targetX]!;
       if (targetTile.buildingId) {
-        const targetBuilding = world.buildings[targetTile.buildingId]!;
+        const targetBuilding = world.buildings[targetTile.buildingId];
         // Check if target can accept items (belt, splitter, smelter, assembler, hub)
-        if (canAcceptItem(targetBuilding, material)) {
+        if (targetBuilding && canAcceptItem(targetBuilding, material, building.direction)) {
           addItemToBuilding(targetBuilding, material, world.tick);
         } else {
           // Add to output buffer
           addToBuffer(building.outputBuffer, material, 1);
         }
       } else {
-        // Empty space - add to belt if there's one (shouldn't happen for miner placement)
+        // Empty space - add to output buffer
         addToBuffer(building.outputBuffer, material, 1);
       }
     } else {
@@ -86,12 +97,15 @@ function processCraftingBuildings(world: WorldState): void {
     if (building.faulted) continue; // Skip faulted buildings
     if (!building.recipeId) continue;
 
-    const recipe = RECIPE_CATALOG[building.recipeId];
+    const recipe = Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, building.recipeId)
+      ? RECIPE_CATALOG[building.recipeId]
+      : undefined;
     if (!recipe) continue;
 
-    // Check if output buffer has space
+    // Check if output buffer has space for the recipe's outputs
     const outputCount = countBufferItems(building.outputBuffer);
-    if (outputCount >= MAX_OUTPUT_BUFFER) continue;
+    const baseOutputCount = Object.values(recipe.outputs).reduce((s, v) => s + (v || 0), 0);
+    if (outputCount >= MAX_OUTPUT_BUFFER || outputCount + baseOutputCount > MAX_OUTPUT_BUFFER) continue;
 
     // Check if we have all required inputs
     const inputs = recipe.inputs;
@@ -105,9 +119,15 @@ function processCraftingBuildings(world: WorldState): void {
       }
     }
 
-    if (!canCraft) continue;
+    if (!canCraft) {
+      if (outputCount < MAX_OUTPUT_BUFFER) {
+        building.idleTicks++;
+      }
+      continue;
+    }
 
     // Advance craft progress
+    building.idleTicks = 0;
     building.craftProgress++;
 
     // Check if craft is complete
@@ -124,11 +144,11 @@ function processCraftingBuildings(world: WorldState): void {
         addToBuffer(building.outputBuffer, matKey, amount!);
       }
 
-      // Emit slag probabilistically if recipe has slagChance
+      // Emit slag probabilistically if recipe has slagChance (never exceed MAX_OUTPUT_BUFFER)
       if (recipe.slagChance !== undefined && recipe.slagChance > 0) {
         const { value, nextState } = nextRandom(world.rngState);
         world.rngState = nextState;
-        if (value < recipe.slagChance) {
+        if (value < recipe.slagChance && countBufferItems(building.outputBuffer) < MAX_OUTPUT_BUFFER) {
           addToBuffer(building.outputBuffer, "slag", 1);
         }
       }
@@ -150,18 +170,16 @@ function processCraftingBuildings(world: WorldState): void {
     const targetTile = world.tiles[targetY]![targetX]!;
     if (!targetTile.buildingId) continue;
 
-    const targetBuilding = world.buildings[targetTile.buildingId]!;
+    const targetBuilding = world.buildings[targetTile.buildingId];
+    if (!targetBuilding) continue;
 
     // Try to push each item in output buffer
     for (const [material, amount] of Object.entries(building.outputBuffer)) {
       if ((amount || 0) <= 0) continue;
       const matKey = material as MaterialId;
 
-      if (canAcceptItem(targetBuilding, matKey)) {
-        const transferred = transferItem(building.outputBuffer, targetBuilding, matKey, amount!, world.tick);
-        if (transferred > 0) {
-          // Successfully transferred
-        }
+      if (canAcceptItem(targetBuilding, matKey, building.direction)) {
+        transferItem(building.outputBuffer, targetBuilding, matKey, amount!, world.tick, building.direction);
       }
     }
   }
@@ -189,7 +207,7 @@ function processSplitters(world: WorldState): void {
       let attempts = 0;
 
       while (remaining > 0 && attempts < maxAttempts) {
-        const dir = outputs[building.roundRobinIndex]!;
+        const dir = outputs[building.roundRobinIndex % outputs.length]!;
         if (trySendToDirection(world, building, matKey, 1, dir)) {
           remaining--;
           // Advance roundRobinIndex on successful send for true round-robin
@@ -231,10 +249,11 @@ function processBelts(world: WorldState): void {
     const targetTile = world.tiles[targetY]![targetX]!;
     if (!targetTile.buildingId) continue;
 
-    const targetBuilding = world.buildings[targetTile.buildingId]!;
+    const targetBuilding = world.buildings[targetTile.buildingId];
+    if (!targetBuilding) continue;
 
     // Check if target can accept the item
-    if (canAcceptBeltItem(targetBuilding, item.material)) {
+    if (canAcceptBeltItem(targetBuilding, item.material, building.direction)) {
       // Move item to target
       item.movedAtTick = world.tick;
       
@@ -302,7 +321,10 @@ function getValidSplitterOutputs(world: WorldState, building: BuildingState): Di
   if (inBounds(world, primaryTargetX, primaryTargetY)) {
     const targetTile = world.tiles[primaryTargetY]![primaryTargetX]!;
     if (targetTile.buildingId && targetTile.buildingId !== building.id) {
-      outputs.push(building.direction);
+      const targetBuilding = world.buildings[targetTile.buildingId];
+      if (targetBuilding && !(targetBuilding.type !== "hub" && targetBuilding.direction === oppositeDirection(building.direction))) {
+        outputs.push(building.direction);
+      }
     }
   }
 
@@ -319,7 +341,10 @@ function getValidSplitterOutputs(world: WorldState, building: BuildingState): Di
     if (inBounds(world, targetX, targetY)) {
       const targetTile = world.tiles[targetY]![targetX]!;
       if (targetTile.buildingId && targetTile.buildingId !== building.id) {
-        outputs.push(dir);
+        const targetBuilding = world.buildings[targetTile.buildingId];
+        if (targetBuilding && !(targetBuilding.type !== "hub" && targetBuilding.direction === oppositeDirection(dir))) {
+          outputs.push(dir);
+        }
       }
     }
   }
@@ -340,10 +365,11 @@ function trySendToDirection(world: WorldState, building: BuildingState, material
   const targetTile = world.tiles[targetY]![targetX]!;
   if (!targetTile.buildingId) return false;
 
-  const targetBuilding = world.buildings[targetTile.buildingId]!;
+  const targetBuilding = world.buildings[targetTile.buildingId];
+  if (!targetBuilding) return false;
   
-  if (canAcceptItem(targetBuilding, material)) {
-    const transferred = transferItem(building.inputBuffer, targetBuilding, material, amount, world.tick);
+  if (canAcceptItem(targetBuilding, material, dir)) {
+    const transferred = transferItem(building.inputBuffer, targetBuilding, material, amount, world.tick, dir);
     return transferred > 0;
   }
 
@@ -351,10 +377,10 @@ function trySendToDirection(world: WorldState, building: BuildingState, material
 }
 
 /**
- * Helper: prune delivery history entries older than one minute (TICKS_PER_MINUTE)
+ * Helper: prune delivery history entries older than MAX_DELIVERY_HISTORY_TICKS (10 minutes)
  */
 function pruneDeliveryHistory(world: WorldState): void {
-  const cutoff = world.tick - TICKS_PER_MINUTE;
+  const cutoff = world.tick - MAX_DELIVERY_HISTORY_TICKS;
   world.deliveryHistory = world.deliveryHistory.filter(entry => entry.tick >= cutoff);
 }
 

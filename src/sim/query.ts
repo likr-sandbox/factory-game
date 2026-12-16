@@ -339,7 +339,7 @@ export function getMetrics(
   // Also add faulted and depleted alerts from non-sensor buildings
   // Faulted buildings
   for (const building of Object.values(world.buildings)) {
-    if (building.faulted && !sensorAlerts.some(sa => sa.buildingId === building.id)) {
+    if (building.faulted && !sensorAlerts.some(sa => sa.buildingId === building.id && sa.alertType === "overload")) {
       alerts.push({
         type: "faulted",
         buildingId: building.id,
@@ -355,7 +355,7 @@ export function getMetrics(
     if (building.type === "miner") {
       const tile = world.tiles[building.y]?.[building.x];
       if (tile?.deposit && tile.deposit.remaining <= 0) {
-        if (!sensorAlerts.some(sa => sa.buildingId === building.id)) {
+        if (!sensorAlerts.some(sa => sa.buildingId === building.id && sa.alertType === "depleted")) {
           alerts.push({
             type: "depleted",
             buildingId: building.id,
