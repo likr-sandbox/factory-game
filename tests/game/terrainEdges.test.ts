@@ -87,12 +87,12 @@ describe("drawWaterEdgeOverlay", () => {
     drawWaterEdgeOverlay(c1, EDGE_N); drawWaterEdgeOverlay(c2, EDGE_S);
     expect(c1.fillRectCalls).not.toEqual(c2.fillRectCalls);
   });
-  it("uses rgb format and stays within bounds", () => {
+  it("uses rgb format and stays within 64×48 bounds", () => {
     const ctx = createMockContext(); drawWaterEdgeOverlay(ctx, EDGE_N | EDGE_E | EDGE_S | EDGE_W);
     for (const c of ctx.fillRectCalls) {
       expect(c.fillStyle).toMatch(/^rgb\(\d+,\s*\d+,\s*\d+\)$/);
       expect(c.x).toBeGreaterThanOrEqual(0); expect(c.y).toBeGreaterThanOrEqual(0);
-      expect(c.x + c.w).toBeLessThanOrEqual(32); expect(c.y + c.h).toBeLessThanOrEqual(32);
+      expect(c.x + c.w).toBeLessThanOrEqual(64); expect(c.y + c.h).toBeLessThanOrEqual(48);
     }
   });
   it("renders all masks 1-15 deterministically", () => {
@@ -121,12 +121,12 @@ describe("drawRockEdgeOverlay", () => {
     drawRockEdgeOverlay(c1, EDGE_N); drawRockEdgeOverlay(c2, EDGE_S);
     expect(c1.fillRectCalls).not.toEqual(c2.fillRectCalls);
   });
-  it("uses rgb format and stays within bounds", () => {
+  it("uses rgb format and stays within 64×48 bounds", () => {
     const ctx = createMockContext(); drawRockEdgeOverlay(ctx, EDGE_N | EDGE_E | EDGE_S | EDGE_W);
     for (const c of ctx.fillRectCalls) {
       expect(c.fillStyle).toMatch(/^rgb\(\d+,\s*\d+,\s*\d+\)$/);
       expect(c.x).toBeGreaterThanOrEqual(0); expect(c.y).toBeGreaterThanOrEqual(0);
-      expect(c.x + c.w).toBeLessThanOrEqual(32); expect(c.y + c.h).toBeLessThanOrEqual(32);
+      expect(c.x + c.w).toBeLessThanOrEqual(64); expect(c.y + c.h).toBeLessThanOrEqual(48);
     }
   });
   it("renders all masks 1-15 deterministically", () => {

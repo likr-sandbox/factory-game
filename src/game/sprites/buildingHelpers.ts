@@ -1,15 +1,26 @@
-// Common 32×32 (and 64×64 hub) pixel-art drawing primitives for buildings
-// Uses only Canvas2D API - no external images
+// Shared 2:1 isometric drawing helpers and SC2K shading utilities for buildings
+// Uses only Canvas2D API - zero Phaser runtime dependency
 
-import { UI_PALETTE } from "../palette";
 import type { Direction } from "../../sim/types";
+import { SC2K_PALETTE, UI_PALETTE } from "../palette";
+import {
+  drawIsoDiamond,
+  drawIsoDropShadow,
+  shadeHex,
+  type IsoShadingColors,
+} from "./isoPrimitives";
 
 // ============================================================================
-// Basic Drawing Primitives
+// Basic Pixel / Rect Primitives (backward-compatible exports)
 // ============================================================================
 
 /** Draw a single pixel at (x, y) */
-export function px(ctx: CanvasRenderingContext2D, x: number, y: number, color: string): void {
+export function px(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  color: string
+): void {
   if (!Number.isInteger(x) || !Number.isInteger(y)) {
     throw new Error(`px: non-integer coordinates (${x}, ${y})`);
   }
@@ -17,7 +28,7 @@ export function px(ctx: CanvasRenderingContext2D, x: number, y: number, color: s
   ctx.fillRect(x, y, 1, 1);
 }
 
-/** Fill a rectangle with color */
+/** Fill an integer-aligned rectangle with color */
 export function fill(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -26,7 +37,12 @@ export function fill(
   h: number,
   color: string
 ): void {
-  if (!Number.isInteger(x) || !Number.isInteger(y) || !Number.isInteger(w) || !Number.isInteger(h)) {
+  if (
+    !Number.isInteger(x) ||
+    !Number.isInteger(y) ||
+    !Number.isInteger(w) ||
+    !Number.isInteger(h)
+  ) {
     throw new Error(`fill: non-integer parameters (${x}, ${y}, ${w}, ${h})`);
   }
   if (w <= 0 || h <= 0) {
@@ -36,14 +52,6 @@ export function fill(
   ctx.fillRect(x, y, w, h);
 }
 
-// ============================================================================
-// Shadow & Frame Utilities
-// ============================================================================
-
-/**
- * Draw a 1px translucent black drop shadow beneath a rect.
- * Offset by +2px right and +2px down for natural grounding.
- */
 export function drawDropShadow(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -51,21 +59,10 @@ export function drawDropShadow(
   w: number,
   h: number
 ): void {
-  const shadowColor = "rgba(0, 0, 0, 0.35)";
-  const offsetX = 2;
-  const offsetY = 2;
-  fill(ctx, x + offsetX, y + offsetY, w, h, shadowColor);
+  ctx.fillStyle = SC2K_PALETTE.shadowRgba;
+  ctx.fillRect(x + 2, y + 2, w, h);
 }
 
-/**
- * Draw a framed building body with:
- * - 1px dark outline
- * - top face highlight
- * - bottom face bevel
- *
- * For 32×32: outer box at (x,y) with size w×h
- * For 64×64: same proportions scaled ×2
- */
 export function drawOutlinedFrame(
   ctx: CanvasRenderingContext2D,
   x: number,
@@ -80,167 +77,353 @@ export function drawOutlinedFrame(
   if (w < 4 || h < 4) {
     throw new Error(`drawOutlinedFrame: too small (${w}×${h}), minimum 4×4`);
   }
-
-  // Outer outline (1px on all sides)
   fill(ctx, x, y, w, h, outlineColor);
-
-  // Inner content area (shrunk by 1px)
-  const innerX = x + 1;
-  const innerY = y + 1;
-  const innerW = w - 2;
-  const innerH = h - 2;
-
-  // Base fill
-  fill(ctx, innerX, innerY, innerW, innerH, baseColor);
-
-  // Top highlight (1px strip along top edge of inner area)
-  fill(ctx, innerX, innerY, innerW, 1, highlightColor);
-
-  // Bottom bevel (1px strip along bottom edge of inner area)
-  fill(ctx, innerX, innerY + innerH - 1, innerW, 1, bevelColor);
+  fill(ctx, x + 1, y + 1, w - 2, h - 2, baseColor);
+  fill(ctx, x + 1, y + 1, w - 2, 1, highlightColor);
+  fill(ctx, x + 1, y + h - 2, w - 2, 1, bevelColor);
 }
 
 // ============================================================================
-// Direction Chevron / Shoot Marker
+// SC2K 315° NW 3-Face Shading & Isometric Projection Helpers
 // ============================================================================
 
 /**
- * Draw a clear output-direction chevron for 1×1 facilities.
- * Renders a V-shaped arrow pointing in the given direction.
- *
- * For 32×32 sprites: centered near the output edge.
- * For 64×64 sprites: scale ×2 and position accordingly.
+ * Derive 315° NW 3-face shading colors from a base hex color:
+ * - top: sunlit (+12%)
+ * - left: SW sunlit (-4%)
+ * - right: SE shadowed (-28%)
+ */
+export function makeShadingColors(
+  baseHex: string,
+  outline: string = SC2K_PALETTE.outline
+): IsoShadingColors {
+  return {
+    top: shadeHex(baseHex, SC2K_PALETTE.sunTopFactor),
+    left: shadeHex(baseHex, SC2K_PALETTE.sunWestFactor),
+    right: shadeHex(baseHex, SC2K_PALETTE.shadeEastFactor),
+    outline,
+  };
+}
+
+export function leftDirection(dir: Direction): Direction {
+  switch (dir) {
+    case "N":
+      return "W";
+    case "E":
+      return "N";
+    case "S":
+      return "E";
+    case "W":
+      return "S";
+  }
+}
+
+export function rightDirection(dir: Direction): Direction {
+  switch (dir) {
+    case "N":
+      return "E";
+    case "E":
+      return "S";
+    case "S":
+      return "W";
+    case "W":
+      return "N";
+  }
+}
+
+/**
+ * Project a direction-relative (forward, right, z) coordinate onto a 2:1 isometric canvas.
+ * `forward` & `right` are in tile units [-0.5, +0.5]; `z` is upward pixels.
+ * - N -> top-right (+32, -16)
+ * - E -> bottom-right (+32, +16)
+ * - S -> bottom-left (-32, +16)
+ * - W -> top-left (-32, -16)
+ */
+export function localToIso(
+  cx: number,
+  cy: number,
+  dir: Direction,
+  forward: number,
+  right: number,
+  z = 0,
+  tileW = 64,
+  tileH = 32
+): { x: number; y: number } {
+  let u: number;
+  let v: number;
+  switch (dir) {
+    case "N":
+      u = right;
+      v = -forward;
+      break;
+    case "E":
+      u = forward;
+      v = right;
+      break;
+    case "S":
+      u = -right;
+      v = forward;
+      break;
+    case "W":
+      u = -forward;
+      v = -right;
+      break;
+  }
+  return {
+    x: cx + (u - v) * (tileW * 0.5),
+    y: cy + (u + v) * (tileH * 0.5) - z,
+  };
+}
+
+/**
+ * Draw a polygon given an array of 2D points.
+ */
+export function drawIsoPolygon(
+  ctx: CanvasRenderingContext2D,
+  pts: ReadonlyArray<{ x: number; y: number }>,
+  fillStyle: string,
+  strokeStyle?: string
+): void {
+  if (pts.length === 0) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(pts[0]!.x, pts[0]!.y);
+  for (let i = 1; i < pts.length; i++) {
+    ctx.lineTo(pts[i]!.x, pts[i]!.y);
+  }
+  ctx.closePath();
+  ctx.fillStyle = fillStyle;
+  ctx.fill();
+  if (strokeStyle && strokeStyle !== "none") {
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth = 1;
+    ctx.lineJoin = "round";
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/**
+ * Draw a crisp isometric directional chevron on a horizontal surface at (cx, cy, z).
+ */
+export function drawIsoChevron(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  dir: Direction,
+  color: string,
+  z = 0,
+  forwardCenter = 0,
+  size = 0.16,
+  outlineColor?: string
+): void {
+  const tip = localToIso(cx, cy, dir, forwardCenter + size * 0.8, 0, z);
+  const leftWing = localToIso(
+    cx,
+    cy,
+    dir,
+    forwardCenter - size * 0.5,
+    -size * 0.9,
+    z
+  );
+  const rightWing = localToIso(
+    cx,
+    cy,
+    dir,
+    forwardCenter - size * 0.5,
+    size * 0.9,
+    z
+  );
+  const notch = localToIso(cx, cy, dir, forwardCenter - size * 0.05, 0, z);
+
+  drawIsoPolygon(ctx, [tip, rightWing, notch, leftWing], color, outlineColor);
+}
+
+/**
+ * Draw an isometric 3D output chute protruding from the building base in `dir`.
+ */
+export function drawIsoOutputChute(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  dir: Direction,
+  colors: IsoShadingColors,
+  accentColor: string,
+  baseZ = 0
+): void {
+  const f0 = 0.24;
+  const f1 = 0.46;
+  const w = 0.15;
+  const h = 5;
+
+  const pBL = localToIso(cx, cy, dir, f0, -w, baseZ);
+  const pBR = localToIso(cx, cy, dir, f0, w, baseZ);
+  const pFL = localToIso(cx, cy, dir, f1, -w, baseZ);
+  const pFR = localToIso(cx, cy, dir, f1, w, baseZ);
+
+  const tBL = localToIso(cx, cy, dir, f0, -w, baseZ + h);
+  const tBR = localToIso(cx, cy, dir, f0, w, baseZ + h);
+  const tFL = localToIso(cx, cy, dir, f1, -w, baseZ + h);
+  const tFR = localToIso(cx, cy, dir, f1, w, baseZ + h);
+
+  // Visible side skirts depending on direction orientation
+  if (dir === "N" || dir === "E") {
+    drawIsoPolygon(ctx, [tBR, tFR, pFR, pBR], colors.right, colors.outline);
+  }
+  if (dir === "E" || dir === "S") {
+    drawIsoPolygon(ctx, [tFL, tFR, pFR, pFL], colors.right, colors.outline);
+  }
+  if (dir === "S" || dir === "W") {
+    drawIsoPolygon(ctx, [tBL, tFL, pFL, pBL], colors.left, colors.outline);
+  }
+  if (dir === "W" || dir === "N") {
+    drawIsoPolygon(ctx, [tFL, tFR, pFR, pFL], colors.left, colors.outline);
+  }
+
+  // Top deck of chute
+  drawIsoPolygon(ctx, [tBL, tFL, tFR, tBR], colors.top, colors.outline);
+
+  // Directional arrow accent on chute deck
+  drawIsoChevron(ctx, cx, cy, dir, accentColor, baseZ + h + 0.5, 0.35, 0.11);
+}
+
+/**
+ * Draw grounded isometric foundation diamond + SE shadow for 1x1 buildings.
+ */
+export function drawIsoFoundation(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  halfW: number,
+  halfH: number,
+  height: number,
+  colors: IsoShadingColors
+): void {
+  drawIsoDropShadow(ctx, cx, cy, halfW, halfH, 3, 1.5);
+
+  const topCy = cy - height;
+  drawIsoPolygon(
+    ctx,
+    [
+      { x: cx - halfW, y: topCy },
+      { x: cx, y: topCy + halfH },
+      { x: cx, y: cy + halfH },
+      { x: cx - halfW, y: cy },
+    ],
+    colors.left,
+    colors.outline
+  );
+  drawIsoPolygon(
+    ctx,
+    [
+      { x: cx, y: topCy + halfH },
+      { x: cx + halfW, y: topCy },
+      { x: cx + halfW, y: cy },
+      { x: cx, y: cy + halfH },
+    ],
+    colors.right,
+    colors.outline
+  );
+  drawIsoDiamond(
+    ctx,
+    cx,
+    topCy,
+    halfW,
+    halfH,
+    colors.top,
+    colors.outline ?? SC2K_PALETTE.outline
+  );
+}
+
+/**
+ * Draw isometric roof/wall direction indicator arrow (backward-compatible name).
  */
 export function drawDirectionChevron(
   ctx: CanvasRenderingContext2D,
   dir: Direction,
   color: string,
-  accentColor: string
+  accentColor: string,
+  cx = 32,
+  cy = 48,
+  z = 0
 ): void {
-  const W = ctx.canvas.width;
-  const H = ctx.canvas.height;
-
-  // Determine center and arrow size based on canvas size
-  const isLarge = W >= 64 && H >= 64;
-  const scale = isLarge ? 2 : 1;
-  const cx = Math.floor(W / 2);
-  const cy = Math.floor(H / 2);
-
-  // Chevron leg length (~6px for 32×32, ~12px for 64×64)
-  const legLen = 6 * scale;
-  const strokeWidth = 2 * scale;
-
-  ctx.fillStyle = color;
-
-  switch (dir) {
-    case "N": {
-      // Up-pointing chevron at top
-      const yBase = 8 * scale;
-      // Left leg
-      fill(ctx, cx - legLen, yBase + legLen, strokeWidth, legLen, color);
-      fill(ctx, cx - legLen + strokeWidth, yBase + legLen - strokeWidth, strokeWidth, legLen - strokeWidth, color);
-      // Right leg
-      fill(ctx, cx + legLen - strokeWidth, yBase + legLen, strokeWidth, legLen, color);
-      fill(ctx, cx + legLen - 2 * strokeWidth, yBase + legLen - strokeWidth, strokeWidth, legLen - strokeWidth, color);
-      // Accent tip
-      fill(ctx, cx - strokeWidth, yBase, 2 * strokeWidth, strokeWidth, accentColor);
-      break;
-    }
-    case "E": {
-      // Right-pointing chevron at right
-      const xBase = W - 10 * scale;
-      // Top leg
-      fill(ctx, xBase - legLen, cy - legLen, legLen, strokeWidth, color);
-      fill(ctx, xBase - legLen + strokeWidth, cy - legLen + strokeWidth, legLen - strokeWidth, strokeWidth, color);
-      // Bottom leg
-      fill(ctx, xBase - legLen, cy + legLen - strokeWidth, legLen, strokeWidth, color);
-      fill(ctx, xBase - legLen + strokeWidth, cy + legLen - 2 * strokeWidth, legLen - strokeWidth, strokeWidth, color);
-      // Accent tip
-      fill(ctx, xBase - strokeWidth, cy - strokeWidth, 2 * strokeWidth, 2 * strokeWidth, accentColor);
-      break;
-    }
-    case "S": {
-      // Down-pointing chevron at bottom
-      const yBase = H - 10 * scale;
-      // Left leg
-      fill(ctx, cx - legLen, yBase - legLen, strokeWidth, legLen, color);
-      fill(ctx, cx - legLen + strokeWidth, yBase - legLen + strokeWidth, strokeWidth, legLen - strokeWidth, color);
-      // Right leg
-      fill(ctx, cx + legLen - strokeWidth, yBase - legLen, strokeWidth, legLen, color);
-      fill(ctx, cx + legLen - 2 * strokeWidth, yBase - legLen + strokeWidth, strokeWidth, legLen - strokeWidth, color);
-      // Accent tip
-      fill(ctx, cx - strokeWidth, yBase - 2 * strokeWidth, 2 * strokeWidth, strokeWidth, accentColor);
-      break;
-    }
-    case "W": {
-      // Left-pointing chevron at left
-      const xBase = 10 * scale;
-      // Top leg
-      fill(ctx, xBase + legLen, cy - legLen, legLen, strokeWidth, color);
-      fill(ctx, xBase + legLen - strokeWidth, cy - legLen + strokeWidth, legLen - strokeWidth, strokeWidth, color);
-      // Bottom leg
-      fill(ctx, xBase + legLen, cy + legLen - strokeWidth, legLen, strokeWidth, color);
-      fill(ctx, xBase + legLen - strokeWidth, cy + legLen - 2 * strokeWidth, legLen - strokeWidth, strokeWidth, color);
-      // Accent tip
-      fill(ctx, xBase, cy - strokeWidth, 2 * strokeWidth, 2 * strokeWidth, accentColor);
-      break;
-    }
-  }
+  drawIsoChevron(ctx, cx, cy, dir, color, z, 0.3, 0.14, SC2K_PALETTE.outline);
+  drawIsoChevron(ctx, cx, cy, dir, accentColor, z, 0.32, 0.08);
 }
 
 // ============================================================================
-// Fault Warning Badges
+// Isometric Fault Warning Badges
 // ============================================================================
 
 /**
- * Draw a 32×32-compatible fault warning badge.
- * Positioned at top-right corner: triangle with exclamation mark.
- * Uses UI_PALETTE.warning (orange border) and UI_PALETTE.fault (red fill).
+ * Draw a crisp warning triangle badge for 64×64 1x1 isometric building sprites.
  */
 export function drawFaultBadge(ctx: CanvasRenderingContext2D): void {
-  const warnColor = UI_PALETTE.warning.css;
-  const faultColor = UI_PALETTE.fault.css;
+  const tipX = 52;
+  const tipY = 4;
+  const halfBase = 8;
+  const height = 13;
 
-  // Triangle base (approximate triangle as stacked rects)
-  const x = 18;
-  const y = 2;
-  const size = 12;
+  // Outer warning triangle
+  drawIsoPolygon(
+    ctx,
+    [
+      { x: tipX, y: tipY },
+      { x: tipX + halfBase, y: tipY + height },
+      { x: tipX - halfBase, y: tipY + height },
+    ],
+    UI_PALETTE.warning.hex,
+    SC2K_PALETTE.outline
+  );
 
-  // Outer warning triangle (orange)
-  fill(ctx, x, y, size, 10, warnColor);
-  fill(ctx, x + 1, y + 1, size - 2, 8, warnColor);
+  // Inner fault triangle
+  drawIsoPolygon(
+    ctx,
+    [
+      { x: tipX, y: tipY + 3 },
+      { x: tipX + halfBase - 3, y: tipY + height - 2 },
+      { x: tipX - halfBase + 3, y: tipY + height - 2 },
+    ],
+    UI_PALETTE.fault.hex
+  );
 
-  // Inner fault triangle (red)
-  fill(ctx, x + 2, y + 2, size - 4, 6, faultColor);
-  fill(ctx, x + 3, y + 3, size - 6, 4, faultColor);
-
-  // Exclamation mark (white)
-  fill(ctx, x + 5, y + 4, 2, 3, "white");
-  fill(ctx, x + 5, y + 8, 2, 2, "white");
+  // Exclamation mark
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fillRect(tipX - 1, tipY + 5, 2, 4);
+  ctx.fillRect(tipX - 1, tipY + 10, 2, 2);
 }
 
 /**
- * Draw a 64×64 hub-compatible fault warning badge.
- * Scaled ×2 version of drawFaultBadge, positioned at top-right.
+ * Draw a scaled warning triangle badge for 128×128 2x2 Hub sprites.
  */
 export function drawFaultBadge64(ctx: CanvasRenderingContext2D): void {
-  const warnColor = UI_PALETTE.warning.css;
-  const faultColor = UI_PALETTE.fault.css;
+  const tipX = 104;
+  const tipY = 8;
+  const halfBase = 13;
+  const height = 22;
 
-  const x = 36;
-  const y = 4;
-  const scale = 2;
+  drawIsoPolygon(
+    ctx,
+    [
+      { x: tipX, y: tipY },
+      { x: tipX + halfBase, y: tipY + height },
+      { x: tipX - halfBase, y: tipY + height },
+    ],
+    UI_PALETTE.warning.hex,
+    SC2K_PALETTE.outline
+  );
 
-  // Outer warning triangle (orange) - scaled (12 * 2 = 24)
-  const size = 12 * scale;
-  fill(ctx, x, y, size, 20, warnColor);
-  fill(ctx, x + 2, y + 2, size - 4, 16, warnColor);
+  drawIsoPolygon(
+    ctx,
+    [
+      { x: tipX, y: tipY + 4 },
+      { x: tipX + halfBase - 4, y: tipY + height - 3 },
+      { x: tipX - halfBase + 4, y: tipY + height - 3 },
+    ],
+    UI_PALETTE.fault.hex
+  );
 
-  // Inner fault triangle (red) - scaled
-  fill(ctx, x + 4, y + 4, size - 8, 12, faultColor);
-  fill(ctx, x + 6, y + 6, size - 12, 8, faultColor);
-
-  // Exclamation mark (white) - scaled
-  fill(ctx, x + 9, y + 7, 4, 6, "white");
-  fill(ctx, x + 9, y + 15, 4, 4, "white");
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fillRect(tipX - 1.5, tipY + 8, 3, 7);
+  ctx.fillRect(tipX - 1.5, tipY + 17, 3, 3);
 }

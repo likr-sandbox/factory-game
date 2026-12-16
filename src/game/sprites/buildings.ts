@@ -1,15 +1,16 @@
 // Building sprite dispatcher - re-exports from specialized modules
-// Slim integration layer maintaining backward-compatible public API
+// Supports 64×64 1×1 isometric buildings, 128×128 2×2 hub, belt curves,
+// underground_belt "in"/"out" variants, and 32×32 scaled fallback for paletteBar.
 
-import type { BuildingType, Direction } from "../../sim/types";
-import { getBuildingColor } from "../palette";
+import type { BuildingType, Direction, UndergroundMode } from "../../sim/types";
 
-// Import draw* functions from logistics, machines, and hub modules
 import {
   drawBelt,
   drawSplitter,
   drawFilterSplitter,
   drawUndergroundBelt,
+  computeBeltCurve,
+  type BeltCurve,
 } from "./logistics";
 
 import {
@@ -23,12 +24,13 @@ import {
 
 import { drawHub } from "./hub";
 
-// Re-export draw* functions for backward compatibility
 export {
   drawBelt,
   drawSplitter,
   drawFilterSplitter,
   drawUndergroundBelt,
+  computeBeltCurve,
+  type BeltCurve,
 } from "./logistics";
 
 export {
@@ -42,40 +44,56 @@ export {
 
 export { drawHub } from "./hub";
 
+export type BuildingVariant = BeltCurve | UndergroundMode;
+
 /**
  * Get a unique texture key for a building variant.
- * Used for caching sprites in the game engine.
+ * Preserves `${type}_${direction}_${frame}` when `variant` is omitted or `"straight"`/`"in"`,
+ * and appends `_${variant}` for `"curve_left"`, `"curve_right"`, and `"out"`.
  */
 export function getBuildingTextureKey(
   type: BuildingType,
   direction: Direction,
-  frame: number
+  frame: number,
+  variant?: BuildingVariant
 ): string {
-  return `${type}_${direction}_${frame}`;
+  const base = `${type}_${direction}_${frame}`;
+  if (
+    variant === "curve_left" ||
+    variant === "curve_right" ||
+    variant === "out"
+  ) {
+    return `${base}_${variant}`;
+  }
+  return base;
 }
 
-/**
- * Generic building drawer dispatcher.
- * Routes to the appropriate draw* function based on building type.
- */
-export function drawBuilding(
+function dispatchBuildingDraw(
   ctx: CanvasRenderingContext2D,
   type: BuildingType,
   dir: Direction,
   frame: number,
-  faulted: boolean
+  faulted: boolean,
+  variant?: BuildingVariant
 ): void {
   switch (type) {
     case "miner":
       return drawMiner(ctx, dir, frame, faulted);
-    case "belt":
-      return drawBelt(ctx, dir, frame, faulted);
+    case "belt": {
+      const curve: BeltCurve =
+        variant === "curve_left" || variant === "curve_right"
+          ? variant
+          : "straight";
+      return drawBelt(ctx, dir, frame, faulted, curve);
+    }
     case "splitter":
       return drawSplitter(ctx, dir, frame, faulted);
     case "filter_splitter":
       return drawFilterSplitter(ctx, dir, frame, faulted);
-    case "underground_belt":
-      return drawUndergroundBelt(ctx, dir, frame, faulted);
+    case "underground_belt": {
+      const mode: UndergroundMode = variant === "out" ? "out" : "in";
+      return drawUndergroundBelt(ctx, dir, frame, faulted, mode);
+    }
     case "smelter":
       return drawSmelter(ctx, dir, frame, faulted);
     case "assembler":
@@ -89,4 +107,38 @@ export function drawBuilding(
     case "hub":
       return drawHub(ctx, dir, frame, faulted);
   }
+}
+
+/**
+ * Generic building drawer dispatcher.
+ * Automatically scales 0.5x (0.25x for 128x128 hub) when called on a 32x32 canvas
+ * for backward-compatible palette icon previews.
+ */
+export function drawBuilding(
+  ctx: CanvasRenderingContext2D,
+  type: BuildingType,
+  dir: Direction,
+  frame: number,
+  faulted: boolean,
+  variant?: BuildingVariant
+): void {
+  const isMiniPreview =
+    ctx.canvas?.width === 32 && ctx.canvas?.height === 32;
+
+  if (isMiniPreview) {
+    ctx.save();
+    ctx.clearRect(0, 0, 32, 32);
+    const scale = type === "hub" ? 0.25 : 0.5;
+    if (typeof ctx.scale === "function") {
+      ctx.scale(scale, scale);
+    }
+    try {
+      dispatchBuildingDraw(ctx, type, dir, frame, faulted, variant);
+    } finally {
+      ctx.restore();
+    }
+    return;
+  }
+
+  dispatchBuildingDraw(ctx, type, dir, frame, faulted, variant);
 }

@@ -156,20 +156,28 @@ describe("Texture Registration", () => {
     }
   });
 
-  it("should create 64×64 canvas for hub and 32×32 for other buildings", () => {
+  it("should create isometric canvases: 64×32 grass/deposit, 64×48 water/rock/edge, 64×64 1×1 building, 128×128 hub, 16×16 item", () => {
     const scene = createMockScene();
     registerAllTextures(scene);
 
     const canvases = getCreatedCanvases(scene);
 
-    // Hub textures should be 64×64
     for (const [key, canvas] of canvases.entries()) {
       if (key.includes("hub")) {
+        expect(canvas.width).toBe(128);
+        expect(canvas.height).toBe(128);
+      } else if (key.startsWith("item_")) {
+        expect(canvas.width).toBe(16);
+        expect(canvas.height).toBe(16);
+      } else if (key.startsWith("terrain:grass:") || key.startsWith("deposit:")) {
+        expect(canvas.width).toBe(64);
+        expect(canvas.height).toBe(32);
+      } else if (key.startsWith("terrain:") || key.startsWith("edge:")) {
+        expect(canvas.width).toBe(64);
+        expect(canvas.height).toBe(48);
+      } else {
         expect(canvas.width).toBe(64);
         expect(canvas.height).toBe(64);
-      } else {
-        expect(canvas.width).toBe(32);
-        expect(canvas.height).toBe(32);
       }
     }
   });
@@ -257,15 +265,15 @@ describe("Texture Registration", () => {
   });
 
   describe("Building textures", () => {
-    it("should register all building types × directions × frames × fault states", () => {
+    it("should register all building types × directions × frames × fault states including belt curves & underground modes", () => {
       const scene = createMockScene();
       registerAllTextures(scene);
 
       const canvases = getCreatedCanvases(scene);
       const buildingKeys = getExpectedBuildingKeys();
 
-      // 11 types × 4 directions × 2 frames × 2 fault states = 176
-      expect(buildingKeys).toHaveLength(176);
+      // belt (96) + underground_belt (32) + 9 buildings × 16 (144) = 272
+      expect(buildingKeys).toHaveLength(272);
 
       // Sample check: miner in all combinations
       for (const dir of ["N", "E", "S", "W"] as const) {
@@ -276,6 +284,12 @@ describe("Texture Registration", () => {
           }
         }
       }
+
+      // 4-frame belt scroll & curved variants + underground "out" variant
+      expect(canvases.has("belt_E_3_ok")).toBe(true);
+      expect(canvases.has("belt_E_0_curve_left_ok")).toBe(true);
+      expect(canvases.has("belt_E_0_curve_right_ok")).toBe(true);
+      expect(canvases.has("underground_belt_E_0_out_ok")).toBe(true);
     });
   });
 
@@ -317,15 +331,15 @@ describe("Texture Registration", () => {
   describe("Texture count helpers", () => {
     it("should calculate correct total count", () => {
       const count = getExpectedTextureCount();
-      // 12 terrain (5+4+3) + 30 edge (15+15) + 16 deposit (4×4) + 176 building + 14 item = 248
-      expect(count).toBe(248);
+      // 12 terrain (5+4+3) + 30 edge (15+15) + 16 deposit (4×4) + 272 building + 14 item = 344
+      expect(count).toBe(344);
     });
 
     it("should return correct counts per category", () => {
       expect(getExpectedTerrainKeys()).toHaveLength(12);
       expect(getExpectedEdgeKeys()).toHaveLength(30);
       expect(getExpectedDepositKeys()).toHaveLength(16);
-      expect(getExpectedBuildingKeys()).toHaveLength(176);
+      expect(getExpectedBuildingKeys()).toHaveLength(272);
       expect(getExpectedItemKeys()).toHaveLength(14);
     });
   });

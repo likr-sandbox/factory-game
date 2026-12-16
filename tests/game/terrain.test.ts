@@ -111,14 +111,14 @@ describe("DEPOSIT_STAGES", () => {
 });
 
 describe("drawGrassTile", () => {
-  it("should render a 32x32 grass tile deterministically", () => {
+  it("should render a 64x32 isometric grass tile deterministically", () => {
     const ctx = createMockContext();
     drawGrassTile(ctx, 42);
-    expect(ctx.fillRectCalls.length).toBeGreaterThanOrEqual(1024);
+    expect(ctx.fillRectCalls.length).toBeGreaterThan(50);
     for (const call of ctx.fillRectCalls) {
       expect(call.x).toBeGreaterThanOrEqual(0);
       expect(call.y).toBeGreaterThanOrEqual(0);
-      expect(call.x + call.w).toBeLessThanOrEqual(32);
+      expect(call.x + call.w).toBeLessThanOrEqual(64);
       expect(call.y + call.h).toBeLessThanOrEqual(32);
     }
   });
@@ -149,7 +149,7 @@ describe("drawIronOreDeposit", () => {
       for (const call of ctx.fillRectCalls) {
         expect(call.x).toBeGreaterThanOrEqual(0);
         expect(call.y).toBeGreaterThanOrEqual(0);
-        expect(call.x + call.w).toBeLessThanOrEqual(32);
+        expect(call.x + call.w).toBeLessThanOrEqual(64);
         expect(call.y + call.h).toBeLessThanOrEqual(32);
       }
     });

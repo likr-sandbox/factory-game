@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import type { TerrainType, BuildingType, MaterialId } from "../../src/sim/types";
 import type { PaletteEntry } from "../../src/game/palette";
 import {
+  SC2K_PALETTE,
   TERRAIN_PALETTE,
   DEPOSIT_PALETTE,
   BUILDING_PALETTE,
@@ -469,5 +470,15 @@ describe("Helper Functions", () => {
       expect(result.hex).toBeDefined();
       expect(result.css).toBeDefined();
     }
+  });
+});
+
+describe("SC2K_PALETTE", () => {
+  it("exports SC2K classic daylight constants and #1E222A outline", () => {
+    expect(SC2K_PALETTE.bg).toBe("#141923");
+    expect(SC2K_PALETTE.outline).toBe("#1E222A");
+    expect(SHADING_PALETTE.outline.hex).toBe("#1E222A");
+    expect(SC2K_PALETTE.sunTopFactor).toBeGreaterThan(SC2K_PALETTE.sunWestFactor);
+    expect(SC2K_PALETTE.sunWestFactor).toBeGreaterThan(SC2K_PALETTE.shadeEastFactor);
   });
 });
