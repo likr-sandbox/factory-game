@@ -48,7 +48,7 @@ describe("Building Sprites", () => {
     {type:"miner",name:"Miner"},{type:"belt",name:"Belt"},{type:"splitter",name:"Splitter"},
     {type:"filter_splitter",name:"Filter Splitter"},{type:"underground_belt",name:"Underground Belt"},
     {type:"smelter",name:"Smelter"},{type:"assembler",name:"Assembler"},{type:"recycler",name:"Recycler"},
-    {type:"sensor",name:"Sensor"},
+    {type:"sensor",name:"Sensor"},{type:"coal_generator",name:"Coal Generator"},
   ];
   const dirs: Direction[] = ["N","E","S","W"];
 
@@ -151,7 +151,7 @@ describe("Building Sprites", () => {
 
   describe("drawBuilding dispatcher", () => {
     it("routes all types correctly", () => {
-      const types: BuildingType[] = ["miner","belt","splitter","filter_splitter","underground_belt","smelter","assembler","recycler","sensor","hub"];
+      const types: BuildingType[] = ["miner","belt","splitter","filter_splitter","underground_belt","smelter","assembler","recycler","sensor","coal_generator","hub"];
       for (const t of types) {
         const ctx = new MockCtx(t==="hub"?64:32, t==="hub"?64:32);
         expect(() => drawBuilding(ctx as unknown as CanvasRenderingContext2D, t, "E", 0, false)).not.toThrow();

@@ -15,6 +15,9 @@ const SAFETY_YELLOW = "#FFD700", SAFETY_BLACK = "#2F2F2F";
 const SENSOR_BASE = "#00FFFF", SENSOR_HIGHLIGHT = "#E0FFFF", SENSOR_BEVEL = "#008B8B";
 const LENS_PURPLE = "#9370DB", LED_GREEN = "#00FF00", LED_RED = "#FF0000";
 const BEAM_COLOR = "rgba(0, 255, 255, 0.6)";
+const COAL_GEN_BASE = "#4F5864", COAL_GEN_HIGHLIGHT = "#768291", COAL_GEN_BEVEL = "#2F3640";
+const COAL_GEN_CHAMBER = "#1E232A", COAL_GEN_VENT = "#3A424D";
+const COAL_GEN_AMBER = "#FF9F1C", COAL_GEN_EMBER = "#FFD166";
 const OUTLINE = "#1a1a1a";
 
 // ============================================================================
@@ -390,6 +393,95 @@ export function drawSensor(ctx: CanvasRenderingContext2D, dir: Direction, frame:
 
   // Direction chevron
   drawDirectionChevron(ctx, dir, SENSOR_HIGHLIGHT, FLAME_YELLOW);
+
+  // Fault badge if needed
+  if (faulted) {
+    drawFaultBadge(ctx);
+  }
+}
+
+// ============================================================================
+// Coal Generator: charcoal/steel housing + twin exhaust vents + amber firebox
+// ============================================================================
+
+export function drawCoalGenerator(
+  ctx: CanvasRenderingContext2D,
+  dir: Direction,
+  frame: number,
+  faulted: boolean
+): void {
+  const W = ctx.canvas.width;
+  const H = ctx.canvas.height;
+
+  if (W !== 32 || H !== 32) {
+    throw new Error(`drawCoalGenerator: expected 32×32 canvas, got ${W}×${H}`);
+  }
+
+  void dir;
+
+  // Drop shadow
+  drawDropShadow(ctx, 0, 0, 32, 32);
+
+  // Main charcoal/steel housing with outline
+  drawOutlinedFrame(
+    ctx,
+    0,
+    0,
+    32,
+    32,
+    COAL_GEN_BASE,
+    COAL_GEN_HIGHLIGHT,
+    COAL_GEN_BEVEL,
+    OUTLINE
+  );
+
+  // Side steel structural ribs & highlights
+  fill(ctx, 2, 4, 3, 24, COAL_GEN_BEVEL);
+  fill(ctx, 27, 4, 3, 24, COAL_GEN_BEVEL);
+  fill(ctx, 3, 5, 1, 22, COAL_GEN_HIGHLIGHT);
+  fill(ctx, 28, 5, 1, 22, COAL_GEN_HIGHLIGHT);
+
+  // Horizontal steel boiler band
+  fill(ctx, 5, 12, 22, 2, COAL_GEN_BEVEL);
+  fill(ctx, 5, 11, 22, 1, COAL_GEN_HIGHLIGHT);
+
+  // Twin exhaust vents (upper section)
+  // Left vent stack
+  fill(ctx, 7, 2, 6, 9, COAL_GEN_CHAMBER);
+  fill(ctx, 8, 3, 4, 7, COAL_GEN_VENT);
+  fill(ctx, 8, 2, 4, 1, COAL_GEN_HIGHLIGHT);
+  // Right vent stack
+  fill(ctx, 19, 2, 6, 9, COAL_GEN_CHAMBER);
+  fill(ctx, 20, 3, 4, 7, COAL_GEN_VENT);
+  fill(ctx, 20, 2, 4, 1, COAL_GEN_HIGHLIGHT);
+
+  // Exhaust puffs toggled by frame
+  if (frame === 0) {
+    fill(ctx, 9, 1, 2, 1, "#9BA4B0");
+    fill(ctx, 21, 1, 2, 1, "#9BA4B0");
+  } else {
+    fill(ctx, 10, 0, 3, 2, "rgba(180, 190, 200, 0.7)");
+    fill(ctx, 22, 0, 3, 2, "rgba(180, 190, 200, 0.7)");
+  }
+
+  // Glowing amber firebox (lower/center section)
+  fill(ctx, 8, 15, 16, 12, COAL_GEN_CHAMBER);
+  fill(ctx, 9, 16, 14, 10, "#2B1810");
+
+  if (frame === 0) {
+    fill(ctx, 10, 18, 12, 7, "#B85D00");
+    fill(ctx, 11, 19, 10, 5, COAL_GEN_AMBER);
+    fill(ctx, 13, 21, 6, 3, COAL_GEN_EMBER);
+  } else {
+    fill(ctx, 10, 17, 12, 8, FIRE_ORANGE);
+    fill(ctx, 11, 18, 10, 6, COAL_GEN_AMBER);
+    fill(ctx, 12, 19, 8, 4, COAL_GEN_EMBER);
+    fill(ctx, 14, 18, 4, 3, FLAME_YELLOW);
+  }
+
+  // Firebox grate slats
+  fill(ctx, 13, 17, 1, 9, COAL_GEN_CHAMBER);
+  fill(ctx, 18, 17, 1, 9, COAL_GEN_CHAMBER);
 
   // Fault badge if needed
   if (faulted) {

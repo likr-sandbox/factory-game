@@ -226,26 +226,28 @@ describe("createBuildToolHandlers", () => {
 
   it("should succeed after unlocking prerequisites first via WebMCP handler", () => {
     const world = createWorld(42);
-    world.researchPoints = 200;
+    world.researchPoints = 250;
     let mutated = false;
     const handlers = createBuildToolHandlers(() => world, () => { mutated = true; });
 
-    // First unlock filter_splitter (no prerequisites)
+    // First unlock filter_splitter (no prerequisites, cost 80)
     const prereqResult = handlers.unlock_tech({ techId: "filter_splitter" });
     expect(prereqResult.success).toBe(true);
     expect(mutated).toBe(true);
-    expect(world.researchPoints).toBe(140); // 200 - 60
+    expect(world.researchPoints).toBe(170); // 250 - 80
+    expect(world.webmcpActionCount).toBe(1);
     
     mutated = false;
-    // Now recycler should work
+    // Now recycler should work (cost 140)
     const result = handlers.unlock_tech({ techId: "recycler" });
     expect(result.success).toBe(true);
     expect(mutated).toBe(true);
     if (result.success) {
       expect(result.changes).toEqual({ unlockedTech: "recycler" });
     }
-    expect(world.researchPoints).toBe(40); // 140 - 100
+    expect(world.researchPoints).toBe(30); // 170 - 140
     expect(world.unlockedTechs).toContain("recycler");
+    expect(world.webmcpActionCount).toBe(2);
   });
 
   it("should return PREREQUISITE_NOT_MET for multi-level dependencies", () => {
@@ -262,32 +264,74 @@ describe("createBuildToolHandlers", () => {
     }
   });
 
-  it("should succeed after unlocking full prerequisite chain via WebMCP handler", () => {
+  it("should succeed after unlocking full prerequisite chain and delivery gates via WebMCP handler", () => {
     const world = createWorld(42);
-    world.researchPoints = 1000;
+    world.researchPoints = 2000;
+    world.delivered = { iron_gear: 20, steel_plate: 10, silicon_wafer: 10, microchip: 10 };
     let mutated = false;
     const handlers = createBuildToolHandlers(() => world, () => { mutated = true; });
 
-    // Unlock advanced_smelting first (no prerequisites)
+    // Unlock filter_splitter first (80 RP)
+    const r0 = handlers.unlock_tech({ techId: "filter_splitter" });
+    expect(r0.success).toBe(true);
+    expect(world.researchPoints).toBe(1920);
+
+    // Unlock advanced_smelting (requires filter_splitter + iron_gear: 20, cost 240)
+    mutated = false;
     const r1 = handlers.unlock_tech({ techId: "advanced_smelting" });
     expect(r1.success).toBe(true);
     expect(mutated).toBe(true);
-    expect(world.researchPoints).toBe(850); // 1000 - 150
+    expect(world.researchPoints).toBe(1680); // 1920 - 240
     
     mutated = false;
-    // Then unlock electronics (requires advanced_smelting)
+    // Then unlock electronics (requires advanced_smelting + steel_plate: 10 + silicon_wafer: 10, cost 460)
     const r2 = handlers.unlock_tech({ techId: "electronics" });
     expect(r2.success).toBe(true);
     expect(mutated).toBe(true);
-    expect(world.researchPoints).toBe(630); // 850 - 220
+    expect(world.researchPoints).toBe(1220); // 1680 - 460
     
     mutated = false;
-    // Finally unlock automation (requires electronics)
+    // Finally unlock automation (requires electronics + microchip: 10, cost 900)
     const r3 = handlers.unlock_tech({ techId: "automation" });
     expect(r3.success).toBe(true);
     expect(mutated).toBe(true);
-    expect(world.researchPoints).toBe(230); // 630 - 400
+    expect(world.researchPoints).toBe(320); // 1220 - 900
     expect(world.unlockedTechs).toContain("automation");
+  });
+
+  it("supports coal_generator placement, endless_mining unlock, DELIVERY_GATE_NOT_MET, and INSUFFICIENT_RESOURCES", () => {
+    const world = createWorld(42);
+    world.researchPoints = 1000;
+    const handlers = createBuildToolHandlers(() => world);
+
+    // Place coal_generator (1 iron_plate + 2 iron_gear)
+    const genRes = handlers.place_building({ x: 50, y: 50, type: "coal_generator", direction: "E" });
+    expect(genRes.success).toBe(true);
+    expect(world.webmcpActionCount).toBe(1);
+
+    // DELIVERY_GATE_NOT_MET when filter_splitter unlocked but iron_gear < 20
+    handlers.unlock_tech({ techId: "filter_splitter" });
+    const gateRes = handlers.unlock_tech({ techId: "advanced_smelting" });
+    expect(gateRes.success).toBe(false);
+    if (!gateRes.success) {
+      expect(gateRes.error.code).toBe("DELIVERY_GATE_NOT_MET");
+    }
+
+    // Endless mining unlock requires automation prereq, then succeeds via unlock_tech
+    const lockedEndless = handlers.unlock_tech({ techId: "endless_mining" });
+    expect(lockedEndless.success).toBe(false);
+    world.unlockedTechs.push("automation");
+    const endlessRes = handlers.unlock_tech({ techId: "endless_mining" });
+    expect(endlessRes.success).toBe(true);
+    expect(world.endlessResearch?.miningLevel).toBe(1);
+
+    // INSUFFICIENT_RESOURCES when stockpile is empty
+    world.stockpile = {};
+    const emptyRes = handlers.place_building({ x: 51, y: 50, type: "smelter", direction: "E", recipeId: "iron_plate" });
+    expect(emptyRes.success).toBe(false);
+    if (!emptyRes.success) {
+      expect(emptyRes.error.code).toBe("INSUFFICIENT_RESOURCES");
+    }
   });
 
   it("should not call onWorldMutated when unlock_tech fails", () => {

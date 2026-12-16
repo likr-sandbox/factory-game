@@ -146,7 +146,7 @@ describe("mountHud", () => {
     const w1 = makeWorld(); w1.deliveryHistory = [{ tick: 50, material: "circuit_board", amount: 10 }];
     handle.update(w1);
     const first = spmEl.textContent;
-    const w2 = makeWorld(); w2.tick = 999; w2.deliveryHistory = [{ tick: 950, material: "microchip", amount: 20 }];
+    const w2 = makeWorld(); w2.tick = 999; w2.deliveryHistory = [{ tick: 950, material: "automation_module", amount: 20 }];
     handle.update(w2);
     expect(spmEl.textContent).not.toBe(first);
     expect(spmEl.textContent).toBe("SPM:20");
@@ -324,7 +324,7 @@ describe("mountHud", () => {
     expect(badge1!.style.display).toBe("none");
     expect(techToggleBtn1.className.includes("has-unlockable")).toBe(false);
     
-    // Test 2: RP = 1000, 4 techs affordable (no prereqs) - badge should show "4"
+    // Test 2: RP = 1000, 3 techs affordable (no prereqs & no unmet delivery gates: filter_splitter 80RP, underground_belt 80RP, sensor 100RP) - badge should show "3"
     const world2 = makeWorld();
     world2.researchPoints = 1000;
     world2.unlockedTechs = [];
@@ -334,12 +334,12 @@ describe("mountHud", () => {
     const badge2 = Array.from(techToggleBtn2.children).find((c: any) => c.className?.includes("tech-badge"));
     expect(badge2).toBeDefined();
     expect(badge2!.style.display).not.toBe("none");
-    expect(badge2!.textContent).toBe("4");
+    expect(badge2!.textContent).toBe("3");
     expect(techToggleBtn2.className.includes("has-unlockable")).toBe(true);
     
-    // Test 3: RP = 100, 3 techs affordable (filter_splitter 60RP, underground_belt 80RP, sensor 80RP) - badge should show "3"
+    // Test 3: RP = 90, 2 techs affordable (filter_splitter 80RP, underground_belt 80RP; sensor costs 100RP) - badge should show "2"
     const world3 = makeWorld();
-    world3.researchPoints = 100;
+    world3.researchPoints = 90;
     world3.unlockedTechs = [];
     handle.update(world3);
     
@@ -347,7 +347,7 @@ describe("mountHud", () => {
     const badge3 = Array.from(techToggleBtn3.children).find((c: any) => c.className?.includes("tech-badge"));
     expect(badge3).toBeDefined();
     expect(badge3!.style.display).not.toBe("none");
-    expect(badge3!.textContent).toBe("3");
+    expect(badge3!.textContent).toBe("2");
     expect(techToggleBtn3.className.includes("has-unlockable")).toBe(true);
     
     // Test 4: Some techs unlocked, remaining not affordable - badge should be hidden
@@ -379,7 +379,7 @@ describe("mountHud", () => {
     
     // Check expected tech labels exist (with RP cost from TECH_CATALOG)
     const texts = buttons.map(b => b.textContent);
-    expect(texts[0]).toBe("フィルター分配機 (60RP)");
+    expect(texts[0]).toBe("フィルター分配機 (80RP)");
     expect(texts.length).toBe(8);
     
     handle.destroy();
@@ -692,7 +692,7 @@ describe("mountHud", () => {
     // Techs without prereqs should be enabled with RP cost
     expect(filterSplitterBtn).toBeDefined();
     expect(filterSplitterBtn!.disabled).toBe(false);
-    expect(filterSplitterBtn!.textContent).toBe("フィルター分配機 (60RP)");
+    expect(filterSplitterBtn!.textContent).toBe("フィルター分配機 (80RP)");
     
     expect(undergroundBeltBtn).toBeDefined();
     expect(undergroundBeltBtn!.disabled).toBe(false);
@@ -750,18 +750,18 @@ describe("mountHud", () => {
   it("should enable tech button when prerequisites are met but not yet unlocked", () => {
     const handle = mountHud(container as unknown as HTMLElement);
     const world = makeWorld();
-    world.unlockedTechs = ["filter_splitter"]; // Prereq for high_efficiency and recycler
+    world.unlockedTechs = ["filter_splitter", "recycler"]; // Prereqs for high_efficiency
     world.researchPoints = 1000;
     handle.update(world);
     
     const techDrawer = container.children[1]!;  // tech-drawer popover
     const buttons = techDrawer.querySelectorAll(".tech-btn");
     
-    // high_efficiency should now be enabled (prereq satisfied)
+    // high_efficiency should now be enabled (prereqs satisfied)
     const highEffBtn = Array.from(buttons).find((b: any) => b.textContent?.includes("高効率製錬"));
     expect(highEffBtn).toBeDefined();
     expect(highEffBtn!.disabled).toBe(false);
-    expect(highEffBtn!.textContent).toContain("120RP)");
+    expect(highEffBtn!.textContent).toContain("200RP)");
     
     handle.destroy();
   });
@@ -794,9 +794,9 @@ describe("mountHud", () => {
     const buttons = techDrawer.querySelectorAll(".tech-btn");
     const texts = buttons.map(b => b.textContent);
     
-    expect(texts).toContain("フィルター分配機 (60RP)");
+    expect(texts).toContain("フィルター分配機 (80RP)");
     expect(texts).toContain("交差ブリッジ (80RP)");
-    expect(texts).toContain("高度精錬技術 (150RP)");
+    expect(texts).toContain("流量・異常センサー (100RP)");
     
     handle.destroy();
   });
@@ -989,6 +989,37 @@ describe("mountHud", () => {
     expect(repairAllBtn.style.display).not.toBe("none");
     repairAllBtn.dispatchEvent("click");
     expect(onRepairAll).toHaveBeenCalledTimes(1);
+
+    handle.destroy();
+  });
+
+  it("disables delivery-gated tech buttons and excludes them from badge until delivery requirement is met", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    const world = makeWorld();
+    world.unlockedTechs = ["filter_splitter", "underground_belt", "sensor", "recycler", "high_efficiency"];
+    world.researchPoints = 2000;
+    world.delivered = { iron_gear: 5 }; // Need 20 for advanced_smelting
+    handle.update(world);
+
+    const techToggleBtn = container.children[0]!.children[6]!;
+    const badge = Array.from(techToggleBtn.children).find((c: any) => c.className?.includes("tech-badge"));
+    expect(badge!.style.display).toBe("none");
+
+    const techDrawer = container.children[1]!;
+    const buttons = techDrawer.querySelectorAll(".tech-btn");
+    const advBtn = Array.from(buttons).find((b: any) => b.textContent?.includes("高度精錬技術"));
+    expect(advBtn).toBeDefined();
+    expect(advBtn!.disabled).toBe(true);
+    expect(advBtn!.textContent).toContain("要納品:");
+    expect(advBtn!.textContent).toContain("5/20");
+
+    // Once delivery threshold is reached, advanced_smelting becomes enabled and badge shows 1
+    world.delivered.iron_gear = 20;
+    handle.update(world);
+    expect(advBtn!.disabled).toBe(false);
+    expect(advBtn!.textContent).toBe("高度精錬技術 (240RP)");
+    expect(badge!.style.display).not.toBe("none");
+    expect(badge!.textContent).toBe("1");
 
     handle.destroy();
   });

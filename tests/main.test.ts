@@ -792,7 +792,7 @@ describe("formatActionErrorJa", () => {
     expect(formatActionErrorJa("INSUFFICIENT_POINTS")).toBe("研究ポイントが不足しています");
   });
 
-  it("should return localized Japanese messages for all Phase 0 error codes", () => {
+  it("should return localized Japanese messages for all Phase 0 and Phase 2 error codes", () => {
     const expectedCodes = [
       "INVALID_INPUT",
       "MISSING_RECIPE",
@@ -804,12 +804,18 @@ describe("formatActionErrorJa", () => {
       "INVALID_TECH",
       "ROTATE_FAILED",
       "ALREADY_UNLOCKED",
+      "INSUFFICIENT_RESOURCES",
+      "DELIVERY_GATE_NOT_MET",
+      "INVALID_STATE",
     ] as const;
     for (const code of expectedCodes) {
       const msg = formatActionErrorJa(code);
       expect(msg).toBeTruthy();
       expect(msg).not.toBe("操作に失敗しました");
     }
+    expect(formatActionErrorJa("INSUFFICIENT_RESOURCES")).toBe("資材備蓄が不足しています");
+    expect(formatActionErrorJa("DELIVERY_GATE_NOT_MET")).toBe("必要な納品条件を満たしていません");
+    expect(formatActionErrorJa("INVALID_STATE")).toBe("現在の状態では操作できません");
   });
 });
 

@@ -80,6 +80,7 @@ export const BUILDING_PALETTE: BuildingPalette = {
   assembler: { hex: "#228B22", css: "rgb(34, 139, 34)" },        // Forest green assembler
   recycler: { hex: "#556B2F", css: "rgb(85, 107, 47)" },         // Dark olive green recycler
   sensor: { hex: "#483D8B", css: "rgb(72, 61, 139)" },           // Dark slate blue sensor
+  coal_generator: { hex: "#4F5864", css: "rgb(79, 88, 100)" },   // Charcoal steel coal generator
   hub: { hex: "#8B0000", css: "rgb(139, 0, 0)" },                // Dark red hub
 };
 

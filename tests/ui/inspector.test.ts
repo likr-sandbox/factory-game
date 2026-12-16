@@ -237,6 +237,13 @@ describe("createInspector", () => {
     const infoDiv = panel.children[1]!;
     expect(infoDiv.textContent).toContain("custom_machine");
 
+    // coal_generator displays remaining fuel ticks and seconds
+    addBuilding(world, 9, 9, "coal_generator", { fuelTicksRemaining: 120 });
+    handle.update(world, { x: 9, y: 9 });
+    expect(infoDiv.textContent).toContain("石炭火力");
+    expect(infoDiv.textContent).toContain("120t");
+    expect(infoDiv.textContent).toContain("2.0秒");
+
     handle.destroy();
   });
 });

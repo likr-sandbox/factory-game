@@ -6,7 +6,7 @@ import { isBuildingUnlocked } from "../sim/progression";
 import { drawBuilding } from "../game/sprites/buildings";
 
 export interface PaletteBarOptions {
-  onBuildingSelect: (building: "miner" | "belt" | "splitter" | "filter_splitter" | "underground_belt" | "smelter" | "assembler" | "recycler" | "sensor") => void;
+  onBuildingSelect: (building: Exclude<BuildingType, "hub">) => void;
   onRotate: () => void;
   onDemolish: () => void;
   onInspectToggle: () => void;
@@ -23,6 +23,7 @@ const BUILDING_LABELS: Record<string, string> = {
   miner: "採掘機", belt: "コンベア", splitter: "分配器",
   filter_splitter: "フィルター分配機", underground_belt: "交差ブリッジ",
   smelter: "溶鉱炉", assembler: "組立機", recycler: "不純物処理炉", sensor: "センサー",
+  coal_generator: "石炭火力",
 };
 
 const ACTION_LABELS = {
@@ -44,7 +45,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   wrapper.appendChild(buildingGroup);
 
   const buildingButtons: Record<string, HTMLButtonElement> = {};
-  const buildingTypes: Array<"miner" | "belt" | "splitter" | "filter_splitter" | "underground_belt" | "smelter" | "assembler" | "recycler" | "sensor"> = ["miner", "belt", "splitter", "filter_splitter", "underground_belt", "smelter", "assembler", "recycler", "sensor"];
+  const buildingTypes: Array<Exclude<BuildingType, "hub">> = ["miner", "belt", "splitter", "filter_splitter", "underground_belt", "smelter", "assembler", "recycler", "sensor", "coal_generator"];
 
   for (const type of buildingTypes) {
     const btn = doc.createElement("button");

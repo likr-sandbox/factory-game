@@ -29,6 +29,7 @@ const BUILDING_TYPES: BuildingType[] = [
   "assembler",
   "recycler",
   "sensor",
+  "coal_generator",
   "hub",
 ];
 const MATERIAL_IDS: MaterialId[] = [
@@ -273,8 +274,8 @@ describe("DEPOSIT_PALETTE", () => {
 // ============================================================================
 
 describe("BUILDING_PALETTE", () => {
-  it("should have exactly 10 building entries", () => {
-    expect(Object.keys(BUILDING_PALETTE)).toHaveLength(10);
+  it("should have exactly 11 building entries", () => {
+    expect(Object.keys(BUILDING_PALETTE)).toHaveLength(11);
   });
 
   it("should cover all BuildingType keys", () => {
@@ -289,7 +290,7 @@ describe("BUILDING_PALETTE", () => {
   it("should have distinct colors for each building type", () => {
     const hexColors = Object.values(BUILDING_PALETTE).map((p: PaletteEntry) => p.hex.toLowerCase());
     const uniqueColors = new Set(hexColors);
-    expect(uniqueColors.size).toBe(10);
+    expect(uniqueColors.size).toBe(11);
   });
 
   it("should not contain any forbidden neon colors", () => {

@@ -3,7 +3,7 @@
 
 import type { WorldState, MaterialId } from "../sim/types";
 import { getFactorySummary } from "../sim/query";
-import { getTutorialProgress, getTechTreeStatus, getMissingPrerequisites, type TechId } from "../sim/progression";
+import { getTutorialProgress, getTechTreeStatus, getMissingPrerequisites, getMissingDeliveries, type TechId } from "../sim/progression";
 import { QUEST_DURATION_TICKS, getActiveQuests, getQuestProgress } from "../sim/quests";
 import { MATERIAL_CATALOG, TECH_CATALOG } from "../sim/catalog";
 import { TICKS_PER_MINUTE } from "../sim/constants";
@@ -300,9 +300,10 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     let count = 0;
     for (const [techId, tech] of Object.entries(TECH_CATALOG)) {
       if (!unlockedTechs.has(techId) && (world.researchPoints ?? 0) >= tech.cost) {
-        // Check prerequisites - only count if all prereqs are met
+        // Check prerequisites and delivery gates - only count if all are met
         const missingPrereqs = getMissingPrerequisites(world, techId as TechId);
-        if (missingPrereqs.length === 0) {
+        const missingDeliveries = getMissingDeliveries(world, techId as TechId);
+        if (missingPrereqs.length === 0 && missingDeliveries.length === 0) {
           count++;
         }
       }
@@ -486,8 +487,9 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
           if (!tech) return; // Guard against missing catalog entry
           const cost = tech.cost;
           
-          // Check for missing prerequisites
+          // Check for missing prerequisites and delivery gates
           const missingPrereqs = getMissingPrerequisites(world, techId as TechId);
+          const missingDeliveries = getMissingDeliveries(world, techId as TechId);
           
           if (unlockedTechs.has(techId)) {
             // Already unlocked - hide button
@@ -500,6 +502,15 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
             const prereqLabels = missingPrereqs.map(p => TECH_CATALOG[p]?.nameJa ?? p).join(", ");
             btn.textContent = `${tech.nameJa} (要:${prereqLabels})`;
             btn.title = `${tech.nameJa} - 前提技術：${prereqLabels}（未解放）`;
+          } else if (missingDeliveries.length > 0) {
+            // Delivery gates not met - disable with delivery requirement message
+            btn.disabled = true;
+            btn.style.display = "";
+            const deliveryLabels = missingDeliveries
+              .map(d => `${MATERIAL_CATALOG[d.material]?.nameJa ?? d.material} ${d.delivered}/${d.required}`)
+              .join(", ");
+            btn.textContent = `${tech.nameJa} (要納品:${deliveryLabels})`;
+            btn.title = `${tech.nameJa} - 納品条件未達成：${deliveryLabels}`;
           } else if ((world.researchPoints ?? 0) < cost) {
             // RP 不足で無効化
             btn.disabled = true;

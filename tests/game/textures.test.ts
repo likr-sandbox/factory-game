@@ -264,8 +264,8 @@ describe("Texture Registration", () => {
       const canvases = getCreatedCanvases(scene);
       const buildingKeys = getExpectedBuildingKeys();
 
-      // 10 types × 4 directions × 2 frames × 2 fault states = 160
-      expect(buildingKeys).toHaveLength(160);
+      // 11 types × 4 directions × 2 frames × 2 fault states = 176
+      expect(buildingKeys).toHaveLength(176);
 
       // Sample check: miner in all combinations
       for (const dir of ["N", "E", "S", "W"] as const) {
@@ -317,15 +317,15 @@ describe("Texture Registration", () => {
   describe("Texture count helpers", () => {
     it("should calculate correct total count", () => {
       const count = getExpectedTextureCount();
-      // 12 terrain (5+4+3) + 30 edge (15+15) + 16 deposit (4×4) + 160 building + 14 item = 232
-      expect(count).toBe(232);
+      // 12 terrain (5+4+3) + 30 edge (15+15) + 16 deposit (4×4) + 176 building + 14 item = 248
+      expect(count).toBe(248);
     });
 
     it("should return correct counts per category", () => {
       expect(getExpectedTerrainKeys()).toHaveLength(12);
       expect(getExpectedEdgeKeys()).toHaveLength(30);
       expect(getExpectedDepositKeys()).toHaveLength(16);
-      expect(getExpectedBuildingKeys()).toHaveLength(160);
+      expect(getExpectedBuildingKeys()).toHaveLength(176);
       expect(getExpectedItemKeys()).toHaveLength(14);
     });
   });

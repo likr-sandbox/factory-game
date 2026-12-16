@@ -146,6 +146,7 @@ function registerBuildingTextures(textures: Phaser.Textures.TextureManager): voi
     "assembler",
     "recycler",
     "sensor",
+    "coal_generator",
     "hub",
   ];
   const directions: Direction[] = ["N", "E", "S", "W"];
@@ -261,6 +262,7 @@ export function getExpectedBuildingKeys(): string[] {
     "assembler",
     "recycler",
     "sensor",
+    "coal_generator",
     "hub",
   ];
   const directions: Direction[] = ["N", "E", "S", "W"];

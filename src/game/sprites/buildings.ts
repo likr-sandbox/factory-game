@@ -18,6 +18,7 @@ import {
   drawAssembler,
   drawRecycler,
   drawSensor,
+  drawCoalGenerator,
 } from "./machines";
 
 import { drawHub } from "./hub";
@@ -36,6 +37,7 @@ export {
   drawAssembler,
   drawRecycler,
   drawSensor,
+  drawCoalGenerator,
 } from "./machines";
 
 export { drawHub } from "./hub";
@@ -82,6 +84,8 @@ export function drawBuilding(
       return drawRecycler(ctx, dir, frame, faulted);
     case "sensor":
       return drawSensor(ctx, dir, frame, faulted);
+    case "coal_generator":
+      return drawCoalGenerator(ctx, dir, frame, faulted);
     case "hub":
       return drawHub(ctx, dir, frame, faulted);
   }

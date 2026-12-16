@@ -129,6 +129,7 @@ describe("Mutate Tool Schemas", () => {
     expect(typeEnum).toContain("belt");
     expect(typeEnum).toContain("smelter");
     expect(typeEnum).toContain("assembler");
+    expect(typeEnum).toContain("coal_generator");
     expect(typeEnum).toContain("hub");
   });
 
@@ -173,7 +174,7 @@ describe("Mutate Tool Schemas", () => {
     expect(props.required).toEqual(["techId"]);
   });
 
-  it("unlock_tech techId should have all 8 valid TechId enum values", () => {
+  it("unlock_tech techId should have all 8 standard and 2 endless TechId enum values", () => {
     const schema = TOOL_SCHEMAS.unlock_tech;
     const props = schema.inputSchema as Record<string, unknown>;
     const techIdEnum = ((props.properties as Record<string, unknown>)?.techId as Record<string, unknown>)
@@ -187,6 +188,8 @@ describe("Mutate Tool Schemas", () => {
       "advanced_smelting",
       "electronics",
       "automation",
+      "endless_mining",
+      "endless_crafting",
     ]);
   });
 });

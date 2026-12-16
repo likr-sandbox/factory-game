@@ -1,6 +1,7 @@
 // Japanese building inspector panel with repair button and recipe selector
 import type { WorldState, BuildingState, RecipeId, MaterialId } from "../sim/types";
 import { RECIPE_CATALOG, MATERIAL_CATALOG } from "../sim/catalog";
+import { TICKS_PER_SECOND } from "../sim/constants";
 import { isRecipeUnlocked } from "../sim/progression";
 
 export interface InspectorCallbacks {
@@ -27,7 +28,7 @@ const BUILDING_NAMES: Record<string, string> = {
   smelter: "溶鉱炉", assembler: "組立機", miner: "採掘ドリル",
   belt: "コンベアベルト", splitter: "分配機", hub: "中枢納品ハブ",
   filter_splitter: "フィルター分配機", underground_belt: "交差ブリッジ",
-  recycler: "不純物処理炉", sensor: "センサー",
+  recycler: "不純物処理炉", sensor: "センサー", coal_generator: "石炭火力発電所",
 };
 
 export function createInspector(container: HTMLElement, callbacks: InspectorCallbacks): InspectorHandle {
@@ -185,7 +186,13 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
       return;
     }
     const coordText = coord ? ` (${coord.x}, ${coord.y})` : "";
-    infoDiv.textContent = (BUILDING_NAMES[building.type] ?? building.type) + coordText + (building.faulted ? ` ${LABELS.faulted}` : "");
+    let infoText = (BUILDING_NAMES[building.type] ?? building.type) + coordText + (building.faulted ? ` ${LABELS.faulted}` : "");
+    if (building.type === "coal_generator") {
+      const fuelTicks = Math.max(0, Math.round(building.fuelTicksRemaining ?? 0));
+      const fuelSeconds = (fuelTicks / TICKS_PER_SECOND).toFixed(1);
+      infoText += ` | 残り燃料: ${fuelTicks}t (${fuelSeconds}秒)`;
+    }
+    infoDiv.textContent = infoText;
     repairBtn.style.display = building.faulted ? "block" : "none";
 
     if (building.type === "smelter" || building.type === "assembler") {

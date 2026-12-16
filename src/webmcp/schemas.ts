@@ -116,7 +116,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       properties: {
         x: { type: "number", description: "X coordinate where to place the building" },
         y: { type: "number", description: "Y coordinate where to place the building" },
-        type: { type: "string", enum: ["miner", "belt", "splitter", "filter_splitter", "underground_belt", "smelter", "assembler", "recycler", "sensor", "hub"], description: "Type of building to place" },
+        type: { type: "string", enum: ["miner", "belt", "splitter", "filter_splitter", "underground_belt", "smelter", "assembler", "recycler", "sensor", "coal_generator", "hub"], description: "Type of building to place" },
         direction: { type: "string", enum: ["N", "E", "S", "W"], description: "Direction the building faces" },
         recipeId: { type: "string", enum: ["iron_plate", "copper_plate", "iron_plate_high", "copper_plate_high", "iron_gear", "copper_wire", "steel_plate", "silicon_wafer", "circuit_board", "microchip", "automation_module"], description: "Recipe ID for buildings that support recipes" },
         filterMaterial: { type: "string", enum: ["iron_ore", "copper_ore", "coal", "silica_sand", "iron_plate", "copper_plate", "iron_gear", "copper_wire", "steel_plate", "silicon_wafer", "circuit_board", "microchip", "automation_module", "slag"], description: "Filter material for filter-capable buildings" },
@@ -209,7 +209,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       properties: {
         techId: {
           type: "string",
-          enum: ["underground_belt", "filter_splitter", "high_efficiency", "sensor", "recycler", "advanced_smelting", "electronics", "automation"],
+          enum: ["underground_belt", "filter_splitter", "high_efficiency", "sensor", "recycler", "advanced_smelting", "electronics", "automation", "endless_mining", "endless_crafting"],
           description: "The technology ID to unlock",
         },
       },

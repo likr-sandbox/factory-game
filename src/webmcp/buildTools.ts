@@ -1,9 +1,10 @@
 // WebMCP mutate tool handlers wrapping src/sim/actions.ts
 // Pure TypeScript - ZERO Phaser dependencies
 
-import type { WorldState, ActionResult } from "../sim/types";
+import type { WorldState, ActionResult, AnyTechId } from "../sim/types";
 import type { MutateToolName } from "./types";
 import { TECH_CATALOG } from "../sim/catalog";
+import { isEndlessTechId } from "../sim/progression";
 import { placeBuilding, placeBeltLine, removeArea, setRecipe, batchActions, unlockTechAction } from "../sim/actions";
 
 /**
@@ -30,17 +31,19 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "type must be a string" } };
     }
     // Validate type exists in BUILDING_CATALOG
-    if (!type || !["miner", "belt", "splitter", "filter_splitter", "underground_belt", "smelter", "assembler", "recycler", "sensor", "hub"].includes(type)) {
+    if (!type || !["miner", "belt", "splitter", "filter_splitter", "underground_belt", "smelter", "assembler", "recycler", "sensor", "coal_generator", "hub"].includes(type)) {
       return { success: false, error: { code: "INVALID_INPUT", message: `Unknown building type: ${type}` } };
     }
     if (typeof direction !== "string" || !["N", "E", "S", "W"].includes(direction)) {
       return { success: false, error: { code: "INVALID_INPUT", message: "direction must be N, E, S, or W" } };
     }
 
-    const result = placeBuilding(getWorld(), { x, y, type: type as any, direction: direction as any, recipeId: recipeId as any, filterMaterial: filterMaterial as any });
+    const world = getWorld();
+    const result = placeBuilding(world, { x, y, type: type as any, direction: direction as any, recipeId: recipeId as any, filterMaterial: filterMaterial as any });
     
-    if (result.success && onWorldMutated) {
-      onWorldMutated();
+    if (result.success) {
+      world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
+      onWorldMutated?.();
     }
     return result;
   };
@@ -61,10 +64,12 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "cornerFirst must be 'x' or 'y'" } };
     }
 
-    const result = placeBeltLine(getWorld(), { startX, startY, endX, endY, cornerFirst });
+    const world = getWorld();
+    const result = placeBeltLine(world, { startX, startY, endX, endY, cornerFirst });
     
-    if (result.success && onWorldMutated) {
-      onWorldMutated();
+    if (result.success) {
+      world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
+      onWorldMutated?.();
     }
     return result;
   };
@@ -84,10 +89,12 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "width and height must be >= 0" } };
     }
 
-    const result = removeArea(getWorld(), { x, y, width, height });
+    const world = getWorld();
+    const result = removeArea(world, { x, y, width, height });
     
-    if (result.success && onWorldMutated) {
-      onWorldMutated();
+    if (result.success) {
+      world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
+      onWorldMutated?.();
     }
     return result;
   };
@@ -103,10 +110,12 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "x and y must be integers" } };
     }
 
-    const result = setRecipe(getWorld(), { x, y, recipeId: recipeId as any, filterMaterial: filterMaterial as any, repair });
+    const world = getWorld();
+    const result = setRecipe(world, { x, y, recipeId: recipeId as any, filterMaterial: filterMaterial as any, repair });
     
-    if (result.success && onWorldMutated) {
-      onWorldMutated();
+    if (result.success) {
+      world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
+      onWorldMutated?.();
     }
     return result;
   };
@@ -118,15 +127,17 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "techId must be a string" } };
     }
 
-    // Validate tech exists in TECH_CATALOG
-    if (!TECH_CATALOG[techId]) {
+    // Validate tech exists in TECH_CATALOG or is an endless tech
+    if (!Object.prototype.hasOwnProperty.call(TECH_CATALOG, techId) && !isEndlessTechId(techId)) {
       return { success: false, error: { code: "INVALID_TECH", message: `Unknown tech ID: ${techId}`, details: { techId } } };
     }
 
-    const result = unlockTechAction(getWorld(), techId as any);
+    const world = getWorld();
+    const result = unlockTechAction(world, techId as AnyTechId);
     
-    if (result.success && onWorldMutated) {
-      onWorldMutated();
+    if (result.success) {
+      world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
+      onWorldMutated?.();
     }
     return result;
   };
@@ -140,7 +151,7 @@ export function createBuildToolHandlers(
     }
 
     // Valid building types and recipe/material IDs
-    const validBuildingTypes = ["miner", "belt", "splitter", "filter_splitter", "underground_belt", "smelter", "assembler", "recycler", "sensor", "hub"];
+    const validBuildingTypes = ["miner", "belt", "splitter", "filter_splitter", "underground_belt", "smelter", "assembler", "recycler", "sensor", "coal_generator", "hub"];
     const validDirections = ["N", "E", "S", "W"];
     const validRecipeIds = ["iron_plate", "copper_plate", "iron_plate_high", "copper_plate_high", "iron_gear", "copper_wire", "steel_plate", "silicon_wafer", "circuit_board", "microchip", "automation_module"];
     const validMaterials = ["iron_ore", "copper_ore", "coal", "silica_sand", "iron_plate", "copper_plate", "iron_gear", "copper_wire", "steel_plate", "silicon_wafer", "circuit_board", "microchip", "automation_module", "slag"];
@@ -244,10 +255,12 @@ export function createBuildToolHandlers(
       }
     }
 
-    const result = batchActions(getWorld(), { actions: actions as any, atomic });
+    const world = getWorld();
+    const result = batchActions(world, { actions: actions as any, atomic });
     
-    if (result.success && onWorldMutated) {
-      onWorldMutated();
+    if (result.success) {
+      world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
+      onWorldMutated?.();
     }
     return result;
   };

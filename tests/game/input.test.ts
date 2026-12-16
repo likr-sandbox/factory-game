@@ -103,6 +103,11 @@ describe("Input Controller", () => {
       const r3 = handleTileClick(world, s3, 14, 14);
       expect(r3.success).toBe(true);
       expect(world.buildings[world.tiles[14]![14]!.buildingId!]!.type).toBe("sensor");
+
+      const s4 = createInputState(); s4.mode = "place"; s4.selectedBuilding = "coal_generator";
+      const r4 = handleTileClick(world, s4, 15, 14);
+      expect(r4.success).toBe(true);
+      expect(world.buildings[world.tiles[14]![15]!.buildingId!]!.type).toBe("coal_generator");
     });
 
     it("should auto-infer undergroundMode for manual underground_belt placement", () => {

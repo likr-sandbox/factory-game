@@ -79,6 +79,9 @@ export function computeBuildingAnimFrame(
     case "hub":
       return frameFromTick;
 
+    case "coal_generator":
+      return (building.fuelTicksRemaining ?? 0) > 0 ? frameFromTick : 0;
+
     default:
       return 0;
   }

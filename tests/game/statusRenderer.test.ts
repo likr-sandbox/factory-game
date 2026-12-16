@@ -56,10 +56,12 @@ describe("computeBuildingAnimFrame", () => {
     expect(computeBuildingAnimFrame(createBuilding({ type: "smelter", inputBuffer: { iron_ore: 5 } }), createTestWorld(105, null, null, null))).toBe(1);
   });
 
-  it("should animate recycler/sensor/hub with tick-based frame", () => {
+  it("should animate recycler/sensor/hub with tick-based frame and coal_generator only when fueled", () => {
     expect(computeBuildingAnimFrame(createBuilding({ type: "recycler" }), createTestWorld(5, null, null, null))).toBe(1);
     expect(computeBuildingAnimFrame(createBuilding({ type: "sensor" }), createTestWorld(5, null, null, null))).toBe(1);
     expect(computeBuildingAnimFrame(createBuilding({ type: "hub" }), createTestWorld(5, null, null, null))).toBe(1);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "coal_generator", fuelTicksRemaining: 0 }), createTestWorld(5, null, null, null))).toBe(0);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "coal_generator", fuelTicksRemaining: 120 }), createTestWorld(5, null, null, null))).toBe(1);
   });
 });
 

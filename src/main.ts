@@ -4,7 +4,7 @@ import * as Phaser from "phaser";
 import { createWorld } from "./sim/world";
 import { unlockTechAction, repairAllBuildings } from "./sim/actions";
 import { isBuildingUnlocked } from "./sim/progression";
-import type { WorldState, ActionResult } from "./sim/types";
+import type { WorldState, ActionResult, AnyTechId } from "./sim/types";
 import { stepTick } from "./sim/engine";
 import { createPhaserConfig } from "./game/config";
 import { FactoryScene } from "./game/FactoryScene";
@@ -156,7 +156,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     onSpeedChange: (speed) => setSimulationSpeed(speed),
     onPausedToggle: (paused) => setSimulationSpeed(paused ? 0 : 1),
     onUnlockTech: (techId) => {
-      const result = unlockTechAction(activeWorld, techId as "underground_belt" | "filter_splitter" | "high_efficiency" | "sensor" | "recycler" | "advanced_smelting" | "electronics" | "automation");
+      const result = unlockTechAction(activeWorld, techId as AnyTechId);
       if (result.success) {
         scene?.syncWorld(activeWorld);
         hud?.update(activeWorld);
@@ -478,6 +478,12 @@ export function formatActionErrorJa(code?: string): string {
       return "前提技術が未解放です";
     case "INSUFFICIENT_POINTS":
       return "研究ポイントが不足しています";
+    case "INSUFFICIENT_RESOURCES":
+      return "資材備蓄が不足しています";
+    case "DELIVERY_GATE_NOT_MET":
+      return "必要な納品条件を満たしていません";
+    case "INVALID_STATE":
+      return "現在の状態では操作できません";
     case "INVALID_INPUT":
       return "入力が不正です";
     case "MISSING_RECIPE":

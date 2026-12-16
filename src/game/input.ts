@@ -1,5 +1,5 @@
 // Manual input controller for gameplay tool state and action dispatchers
-import type { WorldState, Direction, BuildingState, RecipeId, MaterialId, ActionResult } from "../sim/types";
+import type { WorldState, Direction, BuildingState, RecipeId, MaterialId, ActionResult, BuildingType } from "../sim/types";
 import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, inferUndergroundMode } from "../sim/actions";
 import { isHubTile, getTile, inBounds } from "../sim/world";
 import { RECIPE_CATALOG } from "../sim/catalog";
@@ -9,7 +9,7 @@ export type InputMode = "place" | "pan" | "demolish" | "inspect";
 
 export interface InputState {
   mode: InputMode;
-  selectedBuilding: BuildingType | null;
+  selectedBuilding: Exclude<BuildingType, "hub"> | null;
   direction: Direction;
   selectedRecipe: RecipeId | null;
   selectedFilter: MaterialId | null;
@@ -18,8 +18,6 @@ export interface InputState {
   dragStartX: number | null;
   dragStartY: number | null;
 }
-
-type BuildingType = "miner" | "belt" | "splitter" | "filter_splitter" | "underground_belt" | "smelter" | "assembler" | "recycler" | "sensor";
 
 const initialState: InputState = {
   mode: "place",

@@ -89,11 +89,11 @@ describe("mountPaletteBar", () => {
   let container: MockElement; let doc: MockDocument;
   beforeEach(() => { doc = new MockDocument(); container = doc.createElement("div"); });
 
-  it("renders Japanese building buttons including filter_splitter, underground_belt, recycler, and sensor", () => {
+  it("renders Japanese building buttons including filter_splitter, underground_belt, recycler, sensor, and coal_generator", () => {
     const onBuildingSelect = vi.fn();
     const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect, onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
     const btns = container.querySelectorAll("button");
-    expect(btns.length).toBe(13); // 9 building + 4 action (including 移動)
+    expect(btns.length).toBe(14); // 10 building + 4 action (including 移動)
     expect(btns[0]!.textContent).toBe("採掘機");
     expect(btns[1]!.textContent).toBe("コンベア");
     expect(btns[2]!.textContent).toBe("分配器");
@@ -103,6 +103,9 @@ describe("mountPaletteBar", () => {
     expect(btns[6]!.textContent).toBe("組立機");
     expect(btns[7]!.textContent).toBe("不純物処理炉");
     expect(btns[8]!.textContent).toBe("センサー");
+    expect(btns[9]!.textContent).toBe("石炭火力");
+    btns[9]!.dispatchEvent("click");
+    expect(onBuildingSelect).toHaveBeenCalledWith("coal_generator");
     handle.destroy();
   });
 
@@ -257,11 +260,11 @@ describe("mountPaletteBar", () => {
     const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect, onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
     
     const allBtns = container.querySelectorAll("button");
-    expect(allBtns.length).toBe(13); // 9 building + 4 action (including 移動)
+    expect(allBtns.length).toBe(14); // 10 building + 4 action (including 移動)
     
-    // Verify building buttons have canvas icons and labels (first 9 buttons)
-    const buildingBtns = Array.from(allBtns).slice(0, 9);
-    expect(buildingBtns.length).toBe(9);
+    // Verify building buttons have canvas icons and labels (first 10 buttons)
+    const buildingBtns = Array.from(allBtns).slice(0, 10);
+    expect(buildingBtns.length).toBe(10);
     
     for (const btn of buildingBtns) {
       // Each building button should have at least 2 children: canvas and span
