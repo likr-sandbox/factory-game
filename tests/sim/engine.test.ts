@@ -2,7 +2,7 @@
 import { describe, it, expect } from "vitest";
 import { stepTick, stepTicks } from "../../src/sim/engine";
 import { createWorld } from "../../src/sim/world";
-import { OVERLOAD_THRESHOLD } from "../../src/sim/reliability";
+import { OVERLOAD_THRESHOLD, FAULT_PROB_START_RATIO } from "../../src/sim/reliability";
 import { MINING_INTERVAL, BELT_MOVE_INTERVAL, MAX_OUTPUT_BUFFER } from "../../src/sim/catalog";
 import type { WorldState, BuildingState } from "../../src/sim/types";
 
@@ -586,9 +586,10 @@ describe("Overload and faulting integration", () => {
     // Run enough ticks to exceed OVERLOAD_THRESHOLD (1800)
     stepTicks(world, OVERLOAD_THRESHOLD + 100);
 
-    // Smelter should become faulted
+    // Smelter should become faulted within [80%, 100%] of OVERLOAD_THRESHOLD
     expect(smelter.faulted).toBe(true);
-    expect(smelter.load).toBeGreaterThanOrEqual(OVERLOAD_THRESHOLD);
+    expect(smelter.load).toBeGreaterThanOrEqual(OVERLOAD_THRESHOLD * FAULT_PROB_START_RATIO);
+    expect(smelter.load).toBeLessThanOrEqual(OVERLOAD_THRESHOLD);
 
     // Repair via clearing faulted, load, blockedTicks
     smelter.faulted = false;
@@ -703,7 +704,8 @@ describe("Overload and faulting integration", () => {
     stepTicks(world, OVERLOAD_THRESHOLD + 100);
     
     expect(miner.faulted).toBe(true);
-    expect(miner.load).toBeGreaterThanOrEqual(OVERLOAD_THRESHOLD);
+    expect(miner.load).toBeGreaterThanOrEqual(OVERLOAD_THRESHOLD * FAULT_PROB_START_RATIO);
+    expect(miner.load).toBeLessThanOrEqual(OVERLOAD_THRESHOLD);
   });
 });
 
@@ -1383,5 +1385,27 @@ describe("Phase 1 D2 Belt 6.0/s Physics & §4.2 Ratios", () => {
     expect(steelSmelter.faulted).toBe(false);
     expect(ironHighSmelter.faulted).toBe(false);
     void gearAsm;
+  });
+
+  it("populates world.sensorEvents during stepTicks when a powered sensor monitors a jammed machine", () => {
+    const world = createWorld(42);
+    world.unlockedTechs.push("sensor");
+
+    placeBuilding(world, 10, 10, "sensor", "N");
+    const beltId = placeBuilding(world, 10, 9, "belt", "E");
+    const belt = world.buildings[beltId]!;
+    belt.blockedTicks = 200; // Above JAM_ALERT_THRESHOLD (180), triggers "jam" on stepTick
+    // Keep belt jammed so blockedTicks stays >= 180
+    belt.beltItems.push(
+      { material: "iron_ore", movedAtTick: 0 },
+      { material: "iron_ore", movedAtTick: 0 },
+      { material: "iron_ore", movedAtTick: 0 },
+    );
+    placeBuilding(world, 11, 9, "smelter", "E", "iron_plate"); // Full/incompatible blocks iron_ore? Let's use copper_plate smelter:
+    world.buildings[world.tiles[9]![11]!.buildingId!]!.recipeId = "copper_plate";
+
+    stepTicks(world, 5);
+    expect(world.sensorEvents).toBeDefined();
+    expect(world.sensorEvents!.some((e) => e.buildingId === beltId && e.eventType === "jam")).toBe(true);
   });
 });

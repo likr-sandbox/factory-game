@@ -9,7 +9,16 @@ import {
   processSensors,
   collectSensorAlerts,
   updateReliabilityAndOverload,
+  isSensorProtected,
   OVERLOAD_THRESHOLD,
+  HIGH_LOAD_WARNING_RATIO,
+  SENSOR_HIGH_LOAD_ALERT_RATIO,
+  SENSOR_NORMAL_CLAMP_RATIO,
+  FAULT_PROB_START_RATIO,
+  SENSOR_EVENT_HISTORY_LIMIT,
+  SENSOR_EVENT_COOLDOWN_TICKS,
+  SENSOR_LOW_DEPOSIT_RATIO,
+  HIGH_LOAD_RECIPES,
   JAM_ALERT_THRESHOLD,
   RECYCLER_CRAFT_TICKS,
 } from "../../src/sim/reliability";
@@ -586,7 +595,7 @@ describe("updateReliabilityAndOverload", () => {
       expect(miner.load).toBe(1);
     });
 
-    it(`faults at OVERLOAD_THRESHOLD (${OVERLOAD_THRESHOLD})`, () => {
+    it(`faults within probabilistic/deterministic band [${OVERLOAD_THRESHOLD * FAULT_PROB_START_RATIO}, ${OVERLOAD_THRESHOLD}]`, () => {
       const world = createTestWorld(5, 5);
       const smelter = addBuilding(world, "smelter", 2, 2, "N");
       addBuilding(world, "belt", 2, 1, "S"); // Connected output in front
@@ -599,7 +608,8 @@ describe("updateReliabilityAndOverload", () => {
       }
 
       expect(smelter.faulted).toBe(true);
-      expect(smelter.load).toBe(OVERLOAD_THRESHOLD);
+      expect(smelter.load).toBeGreaterThanOrEqual(OVERLOAD_THRESHOLD * FAULT_PROB_START_RATIO);
+      expect(smelter.load).toBeLessThanOrEqual(OVERLOAD_THRESHOLD);
     });
 
     it("cools down load at 4x rate when unblocked and not faulted", () => {
@@ -1009,5 +1019,294 @@ describe("Phase 0 reliability & logistics P0 regressions", () => {
 
     expect(assembler.blockedTicks).toBe(1);
     expect(assembler.load).toBe(1);
+  });
+});
+
+// ============================================================================
+// Phase 3: Thermal Load Physics, Probabilistic Faults & 3x3 Sensors
+// ============================================================================
+
+describe("Phase 3 Thermal Reliability & 3x3 Sensors", () => {
+  it("exports exact Phase 3 thermal and sensor constants", () => {
+    expect(OVERLOAD_THRESHOLD).toBe(7200);
+    expect(HIGH_LOAD_WARNING_RATIO).toBe(0.6);
+    expect(SENSOR_HIGH_LOAD_ALERT_RATIO).toBe(0.65);
+    expect(SENSOR_NORMAL_CLAMP_RATIO).toBe(0.55);
+    expect(FAULT_PROB_START_RATIO).toBe(0.8);
+    expect(SENSOR_EVENT_HISTORY_LIMIT).toBe(64);
+    expect(SENSOR_EVENT_COOLDOWN_TICKS).toBe(300);
+    expect(SENSOR_LOW_DEPOSIT_RATIO).toBe(0.15);
+    expect(Array.from(HIGH_LOAD_RECIPES).sort()).toEqual([
+      "automation_module",
+      "circuit_board",
+      "copper_plate_high",
+      "iron_plate_high",
+      "microchip",
+      "silicon_wafer",
+      "steel_plate",
+    ]);
+  });
+
+  it("accumulates 0 heat for basic recipes and cools at -3.0/t connected vs -4.0/t unconnected", () => {
+    const world = createTestWorld(6, 6);
+    const sConnected = addBuilding(world, "smelter", 1, 2, "E");
+    sConnected.recipeId = "iron_plate";
+    sConnected.inputBuffer = { iron_ore: 10 };
+    sConnected.load = 100;
+    addBuilding(world, "belt", 2, 2, "E");
+
+    const sUnconnected = addBuilding(world, "smelter", 4, 2, "E");
+    sUnconnected.recipeId = "copper_plate";
+    sUnconnected.inputBuffer = { copper_ore: 10 };
+    sUnconnected.load = 100;
+
+    updateReliabilityAndOverload(world);
+    expect(sConnected.load).toBe(97); // -3.0/t when connected & unblocked
+    expect(sUnconnected.load).toBe(96); // -4.0/t when unconnected
+
+    // Normal operation from load = 0 accumulates 0 heat across all 4 basic recipes
+    for (const [type, recipeId, inputMat] of [
+      ["smelter", "iron_plate", "iron_ore"],
+      ["smelter", "copper_plate", "copper_ore"],
+      ["assembler", "iron_gear", "iron_plate"],
+      ["assembler", "copper_wire", "copper_plate"],
+    ] as const) {
+      const w = createTestWorld(5, 5);
+      const b = addBuilding(w, type, 2, 2, "E");
+      b.recipeId = recipeId;
+      b.inputBuffer = { [inputMat]: 20 };
+      addBuilding(w, "belt", 3, 2, "E");
+      for (let t = 1; t <= 120; t++) {
+        w.tick = t;
+        updateReliabilityAndOverload(w);
+      }
+      expect(b.load).toBe(0);
+    }
+  });
+
+  it("heats high-load recipes at +0.25/t unprotected vs +0.125/t clamped at 3960 under 3x3 sensor (incl. diagonal), and cools down to 3960", () => {
+    const world = createTestWorld(8, 8);
+    // Unprotected smelter running steel_plate
+    const unprot = addBuilding(world, "smelter", 1, 1, "E");
+    unprot.recipeId = "steel_plate";
+    unprot.inputBuffer = { iron_plate: 20, coal: 20 };
+    addBuilding(world, "belt", 2, 1, "E");
+
+    // Diagonally sensor-protected smelter at (5,5) with sensor at (4,4)
+    const prot = addBuilding(world, "smelter", 5, 5, "E");
+    prot.recipeId = "iron_plate_high";
+    prot.inputBuffer = { iron_ore: 20 };
+    addBuilding(world, "belt", 6, 5, "E");
+    addBuilding(world, "sensor", 4, 4, "N");
+
+    // Pre-heated protected smelter (> 3960) cools down toward 3960
+    const coolingProt = addBuilding(world, "assembler", 3, 5, "E");
+    coolingProt.recipeId = "circuit_board";
+    coolingProt.inputBuffer = { iron_plate: 20, copper_wire: 20 };
+    coolingProt.load = 4500;
+    addBuilding(world, "belt", 4, 5, "E");
+
+    expect(isSensorProtected(world, unprot)).toBe(false);
+    expect(isSensorProtected(world, prot)).toBe(true);
+    expect(isSensorProtected(world, coolingProt)).toBe(true);
+
+    updateReliabilityAndOverload(world);
+    expect(unprot.load).toBeCloseTo(0.25, 6);
+    expect(prot.load).toBeCloseTo(0.125, 6);
+    expect(coolingProt.load).toBe(4497); // 4500 - 3.0
+
+    for (let i = 0; i < 300; i++) {
+      world.tick++;
+      updateReliabilityAndOverload(world);
+    }
+    expect(coolingProt.load).toBe(OVERLOAD_THRESHOLD * SENSOR_NORMAL_CLAMP_RATIO); // 3960
+  });
+
+  it("single unprotected 100%-duty high-load crosses 80% and faults across seeds, while 2 parallel machines at 50% duty stay cool", () => {
+    for (const seed of [1, 42, 123, 999]) {
+      const w = createTestWorld(6, 6);
+      w.rngState = seed;
+      const single = addBuilding(w, "assembler", 1, 2, "E");
+      single.recipeId = "microchip";
+      single.inputBuffer = { circuit_board: 99, silicon_wafer: 99, copper_wire: 99 };
+      addBuilding(w, "belt", 2, 2, "E");
+
+      for (let t = 1; t <= 30000; t++) {
+        w.tick = t;
+        updateReliabilityAndOverload(w);
+        if (single.faulted) break;
+      }
+      expect(single.faulted).toBe(true);
+      expect(single.load).toBeGreaterThanOrEqual(OVERLOAD_THRESHOLD * FAULT_PROB_START_RATIO);
+    }
+
+    // 2 parallel machines alternating 50% active / 50% idle stay at 0 load with zero faults
+    const pw = createTestWorld(6, 6);
+    const m1 = addBuilding(pw, "assembler", 1, 1, "E");
+    const m2 = addBuilding(pw, "assembler", 1, 3, "E");
+    m1.recipeId = "microchip";
+    m2.recipeId = "microchip";
+    addBuilding(pw, "belt", 2, 1, "E");
+    addBuilding(pw, "belt", 2, 3, "E");
+
+    for (let t = 1; t <= 30000; t++) {
+      pw.tick = t;
+      const firstActive = Math.floor((t - 1) / 60) % 2 === 0;
+      if (firstActive) {
+        m1.idleTicks = 0;
+        m1.craftProgress = 1;
+        m2.idleTicks = 1;
+        m2.craftProgress = 0;
+      } else {
+        m1.idleTicks = 1;
+        m1.craftProgress = 0;
+        m2.idleTicks = 0;
+        m2.craftProgress = 1;
+      }
+      updateReliabilityAndOverload(pw);
+    }
+    expect(m1.faulted).toBe(false);
+    expect(m2.faulted).toBe(false);
+    expect(m1.load).toBeLessThan(20);
+    expect(m2.load).toBeLessThan(20);
+  });
+
+  it("protected 100%-duty high-load clamps at 3960 with 0 alerts/faults over 35,000 ticks, unless sensor loses power or faults", () => {
+    const world = createTestWorld(6, 6);
+    const machine = addBuilding(world, "assembler", 2, 2, "E");
+    machine.recipeId = "automation_module";
+    machine.inputBuffer = { steel_plate: 99, iron_gear: 99, microchip: 99 };
+    addBuilding(world, "belt", 3, 2, "E");
+    const sensor = addBuilding(world, "sensor", 2, 1, "S");
+
+    for (let t = 1; t <= 35000; t++) {
+      world.tick = t;
+      updateReliabilityAndOverload(world);
+    }
+    expect(machine.load).toBe(OVERLOAD_THRESHOLD * SENSOR_NORMAL_CLAMP_RATIO);
+    expect(machine.load).toBeCloseTo(3960, 10);
+    expect(machine.faulted).toBe(false);
+    expect(collectSensorAlerts(world)).toHaveLength(0);
+
+    // Unpowered sensor (powerRatio < 0.5) loses clamp protection -> heats at +0.25/t * powerRatio
+    world.power = { supplyKw: 10, demandKw: 100, powerRatio: 0.4, generatorCount: 0, activeGeneratorCount: 0 };
+    expect(isSensorProtected(world, machine)).toBe(false);
+    world.tick++;
+    updateReliabilityAndOverload(world);
+    expect(machine.load).toBeGreaterThan(3960);
+
+    // Restoring power but faulting sensor also disables protection
+    world.power = { supplyKw: 100, demandKw: 50, powerRatio: 1.0, generatorCount: 0, activeGeneratorCount: 0 };
+    sensor.faulted = true;
+    expect(isSensorProtected(world, machine)).toBe(false);
+  });
+
+  it("connected jam under sensor protection still heats at +0.5/t, bypasses 55% clamp, and faults", () => {
+    const world = createTestWorld(6, 6);
+    const smelter = addBuilding(world, "smelter", 2, 2, "E");
+    smelter.recipeId = "steel_plate";
+    smelter.load = 3960;
+    smelter.outputBuffer = { steel_plate: MAX_OUTPUT_BUFFER };
+    addBuilding(world, "belt", 3, 2, "E");
+    addBuilding(world, "sensor", 2, 1, "S");
+
+    world.tick = 1;
+    updateReliabilityAndOverload(world);
+    expect(smelter.load).toBeCloseTo(3960.5, 6);
+
+    for (let t = 2; t <= 7000; t++) {
+      world.tick = t;
+      updateReliabilityAndOverload(world);
+      if (smelter.faulted) break;
+    }
+    expect(smelter.faulted).toBe(true);
+    expect(smelter.load).toBeGreaterThanOrEqual(OVERLOAD_THRESHOLD * FAULT_PROB_START_RATIO);
+  });
+
+  it("processSensors records all 5 SensorEventTypes, respects 300t cooldown when >= 64 events exist, and caps ring buffer at 64", () => {
+    const world = createTestWorld(12, 12);
+    addBuilding(world, "sensor", 2, 2, "N");
+
+    // 1) high_load (>= 4680, !faulted)
+    const highLoadSmelter = addBuilding(world, "smelter", 1, 1, "E");
+    highLoadSmelter.load = OVERLOAD_THRESHOLD * SENSOR_HIGH_LOAD_ALERT_RATIO;
+
+    // 2) jam (blockedTicks >= 180)
+    const jamBelt = addBuilding(world, "belt", 2, 1, "E");
+    jamBelt.blockedTicks = JAM_ALERT_THRESHOLD;
+
+    // 3) low_deposit (< 15% remaining)
+    const lowMiner = addBuilding(world, "miner", 3, 1, "E");
+    world.tiles[1]![3]!.deposit = { material: "iron_ore", remaining: 10, initialAmount: 100 };
+
+    // 4) depleted (remaining <= 0)
+    const depMiner = addBuilding(world, "miner", 1, 2, "E");
+    world.tiles[2]![1]!.deposit = { material: "copper_ore", remaining: 0, initialAmount: 100 };
+
+    // 5) overload (faulted)
+    const faultAsm = addBuilding(world, "assembler", 3, 2, "E");
+    faultAsm.faulted = true;
+
+    world.tick = 100;
+    processSensors(world);
+    const types = new Set((world.sensorEvents ?? []).map((e) => e.eventType));
+    expect(types).toEqual(new Set(["high_load", "jam", "low_deposit", "depleted", "overload"]));
+
+    // Fill ring buffer to > 64 distinct events via extra temporary buildings, then verify cap=64 and cooldown still blocks re-logging
+    for (let i = 0; i < 65; i++) {
+      const x = 4 + (i % 7);
+      const y = 4 + Math.floor(i / 7);
+      if (y >= world.height) continue;
+      if (!world.tiles[y]![x]!.buildingId && (x !== 7 || y !== 7)) {
+        const b = addBuilding(world, "belt", x, y, "E");
+        b.blockedTicks = JAM_ALERT_THRESHOLD;
+      }
+    }
+    addBuilding(world, "sensor", 6, 5, "N");
+    addBuilding(world, "sensor", 8, 5, "N");
+    addBuilding(world, "sensor", 6, 8, "N");
+    addBuilding(world, "sensor", 8, 8, "N");
+    addBuilding(world, "sensor", 10, 6, "N");
+    addBuilding(world, "sensor", 10, 8, "N");
+
+    // Generate batches across ticks so > 64 unique buildingId:eventType entries get pushed
+    for (let batch = 0; batch < 12; batch++) {
+      const s = addBuilding(world, "sensor", batch % 10, 10, "N");
+      void s;
+      const b = addBuilding(world, "assembler", batch % 10, 11, "E");
+      b.id = `extra_overload_${batch}`;
+      b.faulted = true;
+      world.tick = 100 + batch + 1;
+      processSensors(world);
+    }
+
+    // Even when earlier events were evicted from the 64-item ring buffer, cooldown map keeps preventing duplicate spam before tick 400
+    const countBefore = world.sensorEvents!.length;
+    expect(countBefore).toBeLessThanOrEqual(SENSOR_EVENT_HISTORY_LIMIT);
+
+    // Create 64 distinct events at tick 1500 cleanly using one sensor and rotating coordinates, verifying exact length = 64
+    const w64 = createTestWorld(10, 10);
+    addBuilding(w64, "sensor", 5, 5, "N");
+    for (let idx = 0; idx < 70; idx++) {
+      const target = w64.buildings["monitored"] ?? addBuilding(w64, "smelter", 5, 4, "E");
+      target.id = `m_${idx}`;
+      w64.buildings[target.id] = target;
+      w64.tiles[4]![5]!.buildingId = target.id;
+      target.faulted = true;
+      w64.tick = 10 + idx;
+      processSensors(w64);
+    }
+    expect(w64.sensorEvents).toHaveLength(SENSOR_EVENT_HISTORY_LIMIT);
+    // Keep same faulted machine (m_0 evicted from sensorEvents) and re-run within 300t cooldown -> NOT re-emitted
+    w64.tiles[4]![5]!.buildingId = "m_0";
+    const lastBefore = w64.sensorEvents![w64.sensorEvents!.length - 1]!;
+    w64.tick = 200; // 200 - 10 = 190 < 300
+    processSensors(w64);
+    expect(w64.sensorEvents![w64.sensorEvents!.length - 1]).toEqual(lastBefore);
+    // Once >= 300t elapsed (10 + 300 = 310), m_0 re-emits
+    w64.tick = 310;
+    processSensors(w64);
+    expect(w64.sensorEvents![w64.sensorEvents!.length - 1]!.buildingId).toBe("m_0");
+    expect(w64.sensorEvents).toHaveLength(SENSOR_EVENT_HISTORY_LIMIT);
   });
 });

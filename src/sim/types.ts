@@ -151,6 +151,24 @@ export interface DeliveryRecord {
   amount: number;
 }
 
+export type SensorEventType =
+  | "high_load"
+  | "jam"
+  | "low_deposit"
+  | "depleted"
+  | "overload";
+
+export interface SensorEvent {
+  tick: number;
+  sensorId: string;
+  buildingId: string;
+  buildingType: BuildingType;
+  x: number;
+  y: number;
+  eventType: SensorEventType;
+  message: string;
+}
+
 export interface WorldState {
   seed: number;
   width: number;
@@ -182,6 +200,9 @@ export interface WorldState {
   webmcpActionCount?: number;
   undergroundMovedTotal?: number;
   recycledSlagTotal?: number;
+  // Phase 3 sensor events & cooldown tracking
+  sensorEvents?: SensorEvent[];
+  sensorEventCooldowns?: Record<string, number>;
 }
 
 // ============================================================================

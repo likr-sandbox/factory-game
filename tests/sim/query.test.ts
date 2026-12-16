@@ -3,6 +3,7 @@ import { describe, it, expect } from "vitest";
 import { createWorld } from "../../src/sim/world";
 import { stepTicks } from "../../src/sim/engine";
 import { placeBuilding } from "../../src/sim/actions";
+import { grantTestStockpile } from "../helpers";
 import { getFactorySummary, inspectRegion, findResources, listRecipes, getMetrics, type TileEntry, type ResourceInfo, type RecipeInfo } from "../../src/sim/query";
 import { TICKS_PER_MINUTE } from "../../src/sim/constants";
 
@@ -710,8 +711,90 @@ describe("Query Functions", () => {
       // Sensor emits: jam, overload, depleted (3 alerts).
       // Non-sensor faulted & depleted loops must NOT duplicate overload or depleted.
       expect(minerAlerts).toHaveLength(3);
+      expect(minerAlerts.some((a) => a.type === "jam")).toBe(true);
+      expect(minerAlerts.some((a) => a.type === "overload")).toBe(true);
       expect(minerAlerts.filter((a) => a.type === "depleted")).toHaveLength(1);
-      expect(minerAlerts.filter((a) => a.type === "faulted")).toHaveLength(2);
+    });
+
+    it("inspectRegion exposes full Phase 3 telemetry and depleted deposits, and getMetrics filters bottlenecks & deduplicates alerts", () => {
+      const world = createWorld(42);
+      grantTestStockpile(world);
+      world.unlockedTechs.push("sensor", "underground_belt");
+      world.tiles[10]![10]!.deposit = { material: "iron_ore", remaining: 100, initialAmount: 500 };
+
+      // 1) Monitored high-load smelter + depleted deposit miner + underground_belt + coal_generator
+      placeBuilding(world, { x: 10, y: 12, type: "sensor", direction: "N" });
+      const smelterRes = placeBuilding(world, { x: 10, y: 11, type: "smelter", direction: "E", recipeId: "iron_plate" });
+      const smelter = world.buildings[smelterRes.success ? smelterRes.buildingId! : ""]!;
+      smelter.load = 3600;
+      smelter.blockedTicks = 15; // Below 30 -> excluded from bottlenecks
+      smelter.idleTicks = 45;    // Below 60 -> excluded from bottlenecks
+      smelter.inputBuffer.iron_ore = 3;
+      smelter.outputBuffer.iron_plate = 2;
+
+      const minerRes = placeBuilding(world, { x: 10, y: 10, type: "miner", direction: "E" });
+      expect(minerRes.success).toBe(true);
+      const minerId = minerRes.success ? minerRes.buildingId! : "";
+      world.tiles[10]![10]!.deposit!.remaining = 0;
+
+      const beltRes = placeBuilding(world, { x: 11, y: 11, type: "belt", direction: "E" });
+      const belt = world.buildings[beltRes.success ? beltRes.buildingId! : ""]!;
+      belt.beltItems.push({ material: "iron_plate", movedAtTick: 12 });
+      belt.blockedTicks = 30; // >= 30 -> included in bottlenecks
+
+      const ubRes = placeBuilding(world, { x: 12, y: 11, type: "underground_belt", direction: "E", undergroundMode: "in" });
+      expect(ubRes.success).toBe(true);
+
+      const genRes = placeBuilding(world, { x: 13, y: 11, type: "coal_generator", direction: "E" });
+      const gen = world.buildings[genRes.success ? genRes.buildingId! : ""]!;
+      gen.fuelTicksRemaining = 120;
+
+      // Unmonitored faulted building -> emits "faulted" (not "overload")
+      const faultRes = placeBuilding(world, { x: 20, y: 20, type: "smelter", direction: "E", recipeId: "iron_plate" });
+      const faultB = world.buildings[faultRes.success ? faultRes.buildingId! : ""]!;
+      faultB.faulted = true;
+      faultB.idleTicks = 60; // >= 60 -> included in bottlenecks
+
+      world.sensorEvents = [{
+        tick: 50,
+        sensorId: "sensor_10_12",
+        buildingId: smelter.id,
+        buildingType: "smelter",
+        x: 10,
+        y: 11,
+        eventType: "high_load",
+        message: "高負荷",
+      }];
+
+      const region = inspectRegion(world, { x: 10, y: 10, width: 4, height: 3 });
+      const depTile = region.find((t) => t.x === 10 && t.y === 10)!;
+      expect(depTile.deposit).toEqual({ material: "iron_ore", remaining: 0, initialAmount: 500 });
+
+      const smTile = region.find((t) => t.x === 10 && t.y === 11)!;
+      expect(smTile.building).toMatchObject({
+        load: 3600,
+        loadRatio: 0.5,
+        blockedTicks: 15,
+        idleTicks: 45,
+        sensorProtected: true,
+        inputBuffer: { iron_ore: 3 },
+        outputBuffer: { iron_plate: 2 },
+      });
+      expect(region.find((t) => t.x === 11 && t.y === 11)!.building!.beltItems).toEqual([
+        { material: "iron_plate", movedAtTick: 12 },
+      ]);
+      expect(region.find((t) => t.x === 12 && t.y === 11)!.building!.undergroundMode).toBe("in");
+      expect(region.find((t) => t.x === 13 && t.y === 11)!.building!.fuelTicksRemaining).toBe(120);
+
+      const metrics = getMetrics(world);
+      expect(metrics.sensorEvents).toHaveLength(1);
+      expect(metrics.bottlenecks.map((b) => b.buildingId)).toContain(belt.id);
+      expect(metrics.bottlenecks.map((b) => b.buildingId)).toContain(faultB.id);
+      expect(metrics.bottlenecks.map((b) => b.buildingId)).not.toContain(smelter.id);
+
+      // Deduplicated alerts: monitored miner has 1 depleted, unmonitored faultB has 1 faulted
+      expect(metrics.alerts.filter((a) => a.buildingId === minerId && a.type === "depleted")).toHaveLength(1);
+      expect(metrics.alerts.filter((a) => a.buildingId === faultB.id && a.type === "faulted")).toHaveLength(1);
     });
   });
 });

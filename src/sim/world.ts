@@ -267,5 +267,8 @@ export function createWorld(seed: number = 12345): WorldState {
     webmcpActionCount: 0,
     undergroundMovedTotal: 0,
     recycledSlagTotal: 0,
+    // Phase 3 sensor events & cooldown tracking
+    sensorEvents: [],
+    sensorEventCooldowns: {},
   };
 }

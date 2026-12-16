@@ -8,10 +8,17 @@ import type {
   PowerGridState,
   EndlessResearchState,
   EndgameRank,
+  BeltItem,
+  UndergroundMode,
+  SensorEvent,
 } from "./types";
 import { RECIPE_CATALOG } from "./catalog";
 import { HUB_ORIGIN } from "./world";
-import { collectSensorAlerts } from "./reliability";
+import {
+  collectSensorAlerts,
+  OVERLOAD_THRESHOLD,
+  isSensorProtected,
+} from "./reliability";
 import { calculatePowerGrid } from "./power";
 import { isRecipeUnlocked, getTechTreeStatus, getTutorialProgress } from "./progression";
 import { getActiveQuests } from "./quests";
@@ -51,16 +58,26 @@ export interface TileEntry {
   x: number;
   y: number;
   terrain: string;
-  deposit?: { material: MaterialId; remaining: number };
+  deposit?: { material: MaterialId; remaining: number; initialAmount?: number };
   building?: {
     id: string;
     type: string;
     direction: string;
     recipeId?: RecipeId;
     faulted: boolean;
+    load: number;
+    loadRatio: number;
+    blockedTicks: number;
+    idleTicks: number;
     inputCount: number;
     outputCount: number;
+    beltItems: BeltItem[];
+    inputBuffer: Partial<Record<MaterialId, number>>;
+    outputBuffer: Partial<Record<MaterialId, number>>;
+    sensorProtected: boolean;
     filterMaterial?: MaterialId;
+    undergroundMode?: UndergroundMode;
+    fuelTicksRemaining?: number;
   };
 }
 
@@ -93,7 +110,7 @@ export interface BottleneckCandidate {
 }
 
 export interface Alert {
-  type: "faulted" | "depleted";
+  type: "jam" | "high_load" | "low_deposit" | "overload" | "faulted" | "depleted";
   buildingId?: string;
   x: number;
   y: number;
@@ -109,6 +126,7 @@ export interface Metrics {
   deliveriesPerMinute: Partial<Record<MaterialId, number>>;
   bottlenecks: BottleneckCandidate[];
   alerts: Alert[];
+  sensorEvents: SensorEvent[];
   researchPoints: number;
 }
 
@@ -208,10 +226,13 @@ export function inspectRegion(
         terrain: tile.terrain,
       };
 
-      if (tile.deposit && tile.deposit.remaining > 0) {
+      if (tile.deposit) {
         entry.deposit = {
           material: tile.deposit.material,
           remaining: tile.deposit.remaining,
+          ...(tile.deposit.initialAmount !== undefined && {
+            initialAmount: tile.deposit.initialAmount,
+          }),
         };
       }
 
@@ -226,9 +247,23 @@ export function inspectRegion(
             direction: building.direction,
             recipeId: building.recipeId,
             faulted: building.faulted,
+            load: building.load,
+            loadRatio: building.load / OVERLOAD_THRESHOLD,
+            blockedTicks: building.blockedTicks,
+            idleTicks: building.idleTicks,
             inputCount,
             outputCount,
+            beltItems: building.beltItems.map((item) => ({ ...item })),
+            inputBuffer: { ...building.inputBuffer },
+            outputBuffer: { ...building.outputBuffer },
+            sensorProtected: isSensorProtected(world, building),
             ...(building.filterMaterial && { filterMaterial: building.filterMaterial }),
+            ...(building.undergroundMode !== undefined && {
+              undergroundMode: building.undergroundMode,
+            }),
+            ...(building.fuelTicksRemaining !== undefined && {
+              fuelTicksRemaining: building.fuelTicksRemaining,
+            }),
           };
         }
       }
@@ -334,7 +369,7 @@ export function getMetrics(
   // Find bottleneck candidates
   const bottlenecks: BottleneckCandidate[] = [];
   for (const building of Object.values(world.buildings)) {
-    if (building.blockedTicks > 0 || building.idleTicks > 0) {
+    if (building.blockedTicks >= 30 || building.idleTicks >= 60) {
       bottlenecks.push({
         buildingId: building.id,
         type: building.type,
@@ -352,11 +387,12 @@ export function getMetrics(
   // Collect sensor alerts from reliability module
   const sensorAlerts = collectSensorAlerts(world);
   for (const sensorAlert of sensorAlerts) {
+    const targetBuilding = world.buildings[sensorAlert.buildingId];
     alerts.push({
-      type: sensorAlert.alertType === "jam" ? "faulted" : sensorAlert.alertType === "depleted" ? "depleted" : "faulted",
+      type: sensorAlert.alertType,
       buildingId: sensorAlert.buildingId,
-      x: world.buildings[sensorAlert.buildingId]?.x || 0,
-      y: world.buildings[sensorAlert.buildingId]?.y || 0,
+      x: targetBuilding?.x ?? 0,
+      y: targetBuilding?.y ?? 0,
       message: sensorAlert.message,
     });
   }
@@ -402,6 +438,7 @@ export function getMetrics(
     deliveriesPerMinute: deliveriesByMaterial,
     bottlenecks,
     alerts,
+    sensorEvents: [...(world.sensorEvents ?? [])],
     researchPoints: world.researchPoints ?? 0,
   };
 }

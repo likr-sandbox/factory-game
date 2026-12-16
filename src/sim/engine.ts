@@ -11,6 +11,7 @@ import {
   stepUndergroundIn,
   stepUndergroundOut,
   updateReliabilityAndOverload,
+  processSensors,
   type UndergroundPair,
 } from "./reliability";
 import {
@@ -571,13 +572,16 @@ export function stepTick(world: WorldState): void {
   // 9. Update reliability and overload
   updateReliabilityAndOverload(world);
 
-  // 10. Process quests (check for completion/expiry and generate new ones)
+  // 10. Process 3x3 sensors and record sensor events
+  processSensors(world);
+
+  // 11. Process quests (check for completion/expiry and generate new ones)
   processQuests(world);
 
-  // 11. Update SPM stats
+  // 12. Update SPM stats
   updateSpmStats(world);
 
-  // 12. Auto-advance completed tutorial steps when tutorialPhase > 0
+  // 13. Auto-advance completed tutorial steps when tutorialPhase > 0
   if ((world.tutorialPhase ?? 0) > 0) {
     const phase = world.tutorialPhase as TutorialPhase;
     const completedSet = new Set(world.completedTutorialSteps || []);

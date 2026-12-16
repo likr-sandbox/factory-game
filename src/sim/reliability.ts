@@ -1,17 +1,43 @@
 // Reliability and specialized logistics mechanics
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
-import type { WorldState, BuildingState, Direction, MaterialId, BuildingType } from "./types";
-import { directionDelta, inBounds, getTile } from "./world";
+import type {
+  WorldState,
+  BuildingState,
+  Direction,
+  MaterialId,
+  BuildingType,
+  RecipeId,
+  SensorEventType,
+} from "./types";
+import { directionDelta, inBounds, getTile, nextRandom } from "./world";
 import { MAX_OUTPUT_BUFFER, BELT_MOVE_INTERVAL, BELT_CAPACITY, UNDERGROUND_RANGE, RECIPE_CATALOG } from "./catalog";
 import { canAcceptItem, canAcceptBeltItem, canAcceptFromDirection, addItemToBuilding, addToBuffer, countBufferItems, transferItem } from "./buffers";
 import { SENSOR_MIN_POWER_RATIO } from "./power";
 import { getCraftingSpeedMultiplier } from "./progression";
+import { TICKS_PER_SECOND } from "./constants";
 
-export const OVERLOAD_THRESHOLD = 10800; // 3 minutes at 60 TPS (45s at 4x)
+export const OVERLOAD_THRESHOLD = 7200; // 120s at 60 TPS
+export const HIGH_LOAD_WARNING_RATIO = 0.6;
+export const SENSOR_HIGH_LOAD_ALERT_RATIO = 0.65;
+export const SENSOR_NORMAL_CLAMP_RATIO = 0.55;
+export const FAULT_PROB_START_RATIO = 0.8;
+export const SENSOR_EVENT_HISTORY_LIMIT = 64;
+export const SENSOR_EVENT_COOLDOWN_TICKS = 300;
+export const SENSOR_LOW_DEPOSIT_RATIO = 0.15;
+export const HIGH_LOAD_RECIPES: ReadonlySet<RecipeId> = new Set([
+  "iron_plate_high",
+  "copper_plate_high",
+  "steel_plate",
+  "silicon_wafer",
+  "circuit_board",
+  "microchip",
+  "automation_module",
+]);
 export const JAM_ALERT_THRESHOLD = 180; // 3s at 60 TPS
 export const RECYCLER_CRAFT_TICKS = 30;
 export const MAX_UNDERGROUND_TRANSIT = 4;
+export { SENSOR_MIN_POWER_RATIO } from "./power";
 const RECYCLABLE_MATERIALS: MaterialId[] = ["slag"];
 const HARMLESS_DISPOSAL_MATERIALS: MaterialId[] = ["slag"];
 
@@ -19,7 +45,14 @@ const HARMLESS_DISPOSAL_MATERIALS: MaterialId[] = ["slag"];
 const ACTIVE_MACHINES: BuildingType[] = ["miner", "smelter", "assembler", "recycler"];
 
 // Passive logistics types that track blockedTicks but never accumulate load
-const PASSIVE_LOGISTICS: BuildingType[] = ["belt", "splitter", "filter_splitter", "underground_belt", "sensor"];
+const PASSIVE_LOGISTICS: BuildingType[] = [
+  "belt",
+  "splitter",
+  "filter_splitter",
+  "underground_belt",
+  "sensor",
+  "coal_generator",
+];
 
 function isActiveMachine(type: BuildingType): boolean {
   return ACTIVE_MACHINES.includes(type);
@@ -345,54 +378,205 @@ export function processRecyclers(world: WorldState): void {
   }
 }
 
+function hasRecipeInputs(building: BuildingState, recipeId: RecipeId): boolean {
+  const recipe = Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, recipeId)
+    ? RECIPE_CATALOG[recipeId]
+    : undefined;
+  if (!recipe || recipe.building !== building.type) {
+    return false;
+  }
+  for (const [mat, amount] of Object.entries(recipe.inputs)) {
+    const available = building.inputBuffer[mat as MaterialId] || 0;
+    if (available < (amount || 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isActiveHighLoadCraft(world: WorldState, building: BuildingState): boolean {
+  return (
+    (building.type === "smelter" || building.type === "assembler") &&
+    building.recipeId !== undefined &&
+    HIGH_LOAD_RECIPES.has(building.recipeId) &&
+    (world.power?.powerRatio ?? 1) > 0 &&
+    building.idleTicks === 0 &&
+    (building.craftProgress > 0 || hasRecipeInputs(building, building.recipeId))
+  );
+}
+
+/** Check if a building is within the 3x3 Chebyshev neighborhood of a powered, non-faulted sensor. */
+export function isSensorProtected(world: WorldState, building: BuildingState): boolean {
+  if ((world.power?.powerRatio ?? 1) < SENSOR_MIN_POWER_RATIO) {
+    return false;
+  }
+  for (const candidate of Object.values(world.buildings)) {
+    if (
+      candidate.type === "sensor" &&
+      !candidate.faulted &&
+      Math.max(Math.abs(candidate.x - building.x), Math.abs(candidate.y - building.y)) <= 1
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export interface SensorAlert {
+  sensorId?: string;
   buildingId: string;
-  alertType: "jam" | "overload" | "depleted";
+  alertType: SensorEventType;
   message: string;
 }
 
-/** Process sensors: monitor adjacent tiles for jams, overload faults, and ore depletion. */
+/** Process sensors: record 3x3 neighborhood alerts into world.sensorEvents ring buffer with cooldowns. */
 export function processSensors(world: WorldState): void {
-  // Sensor monitoring is handled by collectSensorAlerts
-  // This function exists for API consistency but has no active processing
+  if ((world.power?.powerRatio ?? 1) < SENSOR_MIN_POWER_RATIO) {
+    return;
+  }
+
+  world.sensorEvents ??= [];
+  world.sensorEventCooldowns ??= {};
+
+  for (const [key, lastTick] of Object.entries(world.sensorEventCooldowns)) {
+    if (world.tick - lastTick >= SENSOR_EVENT_COOLDOWN_TICKS) {
+      delete world.sensorEventCooldowns[key];
+    }
+  }
+
+  const alerts = collectSensorAlerts(world);
+  for (const alert of alerts) {
+    const key = `${alert.buildingId}:${alert.alertType}`;
+    let lastTick = world.sensorEventCooldowns[key];
+    if (lastTick === undefined) {
+      for (let i = world.sensorEvents.length - 1; i >= 0; i--) {
+        const existing = world.sensorEvents[i]!;
+        if (existing.buildingId === alert.buildingId && existing.eventType === alert.alertType) {
+          lastTick = existing.tick;
+          break;
+        }
+      }
+    }
+
+    if (lastTick === undefined || world.tick - lastTick >= SENSOR_EVENT_COOLDOWN_TICKS) {
+      const building = world.buildings[alert.buildingId];
+      if (!building) continue;
+      world.sensorEvents.push({
+        tick: world.tick,
+        sensorId: alert.sensorId ?? "",
+        buildingId: alert.buildingId,
+        buildingType: building.type,
+        x: building.x,
+        y: building.y,
+        eventType: alert.alertType,
+        message: alert.message,
+      });
+      world.sensorEventCooldowns[key] = world.tick;
+    }
+  }
+
+  if (world.sensorEvents.length > SENSOR_EVENT_HISTORY_LIMIT) {
+    world.sensorEvents = world.sensorEvents.slice(-SENSOR_EVENT_HISTORY_LIMIT);
+  }
 }
 
-/** Collect sensor alerts from all sensors in the world. */
+/** Collect sensor alerts from all powered, non-faulted sensors across their 3x3 Chebyshev neighborhood. */
 export function collectSensorAlerts(world: WorldState): SensorAlert[] {
   if ((world.power?.powerRatio ?? 1) < SENSOR_MIN_POWER_RATIO) {
     return [];
   }
+
+  const sensors = Object.values(world.buildings)
+    .filter((b) => b.type === "sensor" && !b.faulted)
+    .sort((a, b) => a.y * world.width + a.x - (b.y * world.width + b.x));
+
   const alerts: SensorAlert[] = [];
-  for (const building of Object.values(world.buildings)) {
-    if (building.type !== "sensor") continue;
-    for (const dir of ["N", "E", "S", "W"] as Direction[]) {
-      const { dx, dy } = directionDelta(dir);
-      const adjX = building.x + dx, adjY = building.y + dy;
-      if (!inBounds(world, adjX, adjY)) continue;
+  const seen = new Set<string>();
 
-      const adjTile = getTile(world, adjX, adjY);
-      if (!adjTile?.buildingId) continue;
-      const adjBuilding = world.buildings[adjTile.buildingId];
-      if (!adjBuilding) continue;
+  const emitAlert = (
+    sensorId: string,
+    buildingId: string,
+    alertType: SensorEventType,
+    message: string
+  ): void => {
+    const key = `${buildingId}:${alertType}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    alerts.push({ sensorId, buildingId, alertType, message });
+  };
 
-      if (adjBuilding.blockedTicks >= JAM_ALERT_THRESHOLD) {
-        alerts.push({ buildingId: adjBuilding.id, alertType: "jam", message: `Building ${adjBuilding.id} is jammed` });
-      }
-      if (adjBuilding.faulted) {
-        alerts.push({ buildingId: adjBuilding.id, alertType: "overload", message: `Building ${adjBuilding.id} is faulted` });
-      }
-      if (adjBuilding.type === "miner") {
-        const tile = getTile(world, adjBuilding.x, adjBuilding.y);
-        if (tile?.deposit && tile.deposit.remaining <= 0) {
-          alerts.push({ buildingId: adjBuilding.id, alertType: "depleted", message: `Miner ${adjBuilding.id} depleted` });
+  for (const sensor of sensors) {
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const adjX = sensor.x + dx;
+        const adjY = sensor.y + dy;
+        if (!inBounds(world, adjX, adjY)) continue;
+
+        const adjTile = getTile(world, adjX, adjY);
+        if (!adjTile?.buildingId) continue;
+        const adjBuilding = world.buildings[adjTile.buildingId];
+        if (!adjBuilding) continue;
+
+        if (adjBuilding.blockedTicks >= JAM_ALERT_THRESHOLD) {
+          emitAlert(
+            sensor.id,
+            adjBuilding.id,
+            "jam",
+            `Building ${adjBuilding.id} is jammed`
+          );
+        }
+        if (
+          !adjBuilding.faulted &&
+          adjBuilding.load >= OVERLOAD_THRESHOLD * SENSOR_HIGH_LOAD_ALERT_RATIO
+        ) {
+          emitAlert(
+            sensor.id,
+            adjBuilding.id,
+            "high_load",
+            `Building ${adjBuilding.id} is at high thermal load`
+          );
+        }
+        if (adjBuilding.faulted) {
+          emitAlert(
+            sensor.id,
+            adjBuilding.id,
+            "overload",
+            `Building ${adjBuilding.id} is faulted`
+          );
+        }
+        if (adjBuilding.type === "miner") {
+          const tile = getTile(world, adjBuilding.x, adjBuilding.y);
+          const deposit = tile?.deposit;
+          if (deposit) {
+            if (deposit.remaining <= 0) {
+              emitAlert(
+                sensor.id,
+                adjBuilding.id,
+                "depleted",
+                `Miner ${adjBuilding.id} depleted`
+              );
+            } else if (
+              deposit.initialAmount > 0 &&
+              deposit.remaining / deposit.initialAmount < SENSOR_LOW_DEPOSIT_RATIO
+            ) {
+              emitAlert(
+                sensor.id,
+                adjBuilding.id,
+                "low_deposit",
+                `Miner ${adjBuilding.id} deposit is low`
+              );
+            }
+          }
         }
       }
     }
   }
+
   return alerts;
 }
 
-/** Update reliability metrics: increment blockedTicks/load, set faulted when threshold exceeded. */
+/** Update reliability metrics: increment blockedTicks/load, set faulted via deterministic or probabilistic rules. */
 export function updateReliabilityAndOverload(world: WorldState): void {
   for (const building of Object.values(world.buildings)) {
     if (building.type === "hub") continue;
@@ -453,25 +637,59 @@ export function updateReliabilityAndOverload(world: WorldState): void {
 
     // Only active machines accumulate load and can become faulted
     if (isActiveMachine(building.type)) {
-      const connected = hasConnectedOutput(world, building);
+      if (!building.faulted) {
+        const connected = hasConnectedOutput(world, building);
+        const sensorProtected = isSensorProtected(world, building);
 
-      if (isBlocked && connected) {
-        building.load++;
-      } else {
-        // Unblocked or unconnected output (idle/under-construction):
-        // cool down load at 4x rate when not faulted
-        if (!building.faulted && building.load > 0) {
-          building.load = Math.max(0, building.load - 4);
+        if (isBlocked && connected) {
+          // Priority 1 — Jammed & Connected (no 55% clamp)
+          building.load += sensorProtected ? 0.5 : 1.0;
+        } else if (!isBlocked && isActiveHighLoadCraft(world, building)) {
+          // Priority 2 — Actively Operating a High-Load Recipe
+          if (sensorProtected) {
+            const clampLimit = OVERLOAD_THRESHOLD * SENSOR_NORMAL_CLAMP_RATIO;
+            if (building.load < clampLimit) {
+              building.load = Math.min(clampLimit, building.load + 0.125);
+            } else if (building.load > clampLimit) {
+              building.load = Math.max(clampLimit, building.load - 3.0);
+            }
+          } else {
+            building.load += 0.25;
+          }
+        } else {
+          // Priority 3 — Cooling (Basic recipe, idle/missing inputs, or unconnected output)
+          const coolRate = connected && !isBlocked ? 3.0 : 4.0;
+          if (building.load > 0) {
+            building.load = Math.max(0, building.load - coolRate);
+          }
         }
-      }
 
-      // Set faulted when load exceeds threshold
-      if (building.load >= OVERLOAD_THRESHOLD) {
-        building.faulted = true;
+        // Snap IEEE-754 near-zero residue
+        if (building.load <= 1e-9) {
+          building.load = 0;
+        }
+
+        // Fault evaluation: deterministic at >= OVERLOAD_THRESHOLD, probabilistic every 60 ticks in [0.80, 1.00)
+        if (building.load >= OVERLOAD_THRESHOLD) {
+          building.faulted = true;
+        } else if (
+          building.load >= OVERLOAD_THRESHOLD * FAULT_PROB_START_RATIO &&
+          world.tick > 0 &&
+          world.tick % TICKS_PER_SECOND === 0
+        ) {
+          const r = building.load / OVERLOAD_THRESHOLD;
+          const t = (r - FAULT_PROB_START_RATIO) / (1 - FAULT_PROB_START_RATIO);
+          const p = 0.01 + 0.09 * t * t;
+          const { value, nextState } = nextRandom(world.rngState);
+          world.rngState = nextState;
+          if (value < p) {
+            building.faulted = true;
+          }
+        }
       }
       // Note: faulted is ONLY cleared by repair action, not by low load
     }
-    // Passive logistics (belt, splitter, filter_splitter, underground_belt, sensor) NEVER accumulate load or become faulted
+    // Passive logistics (belt, splitter, filter_splitter, underground_belt, sensor, coal_generator) NEVER accumulate load or become faulted
   }
 }
 
