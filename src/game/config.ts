@@ -24,7 +24,7 @@ export function createPhaserConfig(
     pixelArt: true,
     roundPixels: true,
     antialias: false,
-    backgroundColor: "#1a1a2e",
+    backgroundColor: "#141923",
     scene: sceneInstance ?? [FactoryScene],
     render: {
       powerPreference: "high-performance",

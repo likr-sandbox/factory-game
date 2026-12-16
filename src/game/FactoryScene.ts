@@ -1,71 +1,153 @@
-// FactoryScene: Main Phaser scene for the factory game
+// FactoryScene: Main Phaser scene for 2:1 isometric SC2K-style factory rendering and interaction
 import { Scene, GameObjects } from "phaser";
-import type { WorldState, Direction } from "../sim/types";
+import type { WorldState, BuildingType } from "../sim/types";
 import type { InputState } from "./input";
+import { RECIPE_CATALOG } from "../sim/catalog";
+import { inBounds } from "../sim/world";
 import { registerAllTextures } from "./textures";
-import { getTerrainTextureKey, getDepositTextureKey, getTerrainVariant, getDepositStage, type DepositStage } from "./sprites/terrain";
-import { getBuildingTextureKey } from "./sprites/buildings";
+import {
+  getTerrainTextureKey,
+  getDepositTextureKey,
+  getTerrainVariant,
+  getDepositStage,
+  type DepositStage,
+} from "./sprites/terrain";
+import { getBuildingTextureKey, computeBeltCurve, type BuildingVariant } from "./sprites/buildings";
 import { getItemTextureKey } from "./sprites/items";
 import {
   computeBuildingAnimFrame,
   computeBeltItemPosition,
+  getBuildingDisplayAlpha,
+  ParticlePool,
   syncFaultOverlay,
   syncDepletedOverlay,
   syncBuildingStatusOverlay,
   syncItemShadow,
 } from "./statusRenderer";
-import { computeExposedEdgeMask, getWaterEdgeTextureKey, getRockEdgeTextureKey } from "./sprites/terrainEdges";
+import {
+  computeExposedEdgeMask,
+  getWaterEdgeTextureKey,
+  getRockEdgeTextureKey,
+} from "./sprites/terrainEdges";
 import {
   handleTileClick,
   startBeltDrag,
   endBeltDrag,
   rotateDirection,
-  createInputState,
   computeBeltPreviewPath,
   canPlaceBuildingAt,
   cancelBeltDrag,
+  flipCornerFirst,
+  eyedropAt,
+  demolishDragStart,
+  demolishDragEnd,
+  cancelDemolishDrag,
+  computeDemolishRect,
 } from "./input";
-import { UI_PALETTE } from "./palette";
+import {
+  ISO_HALF_W,
+  ISO_HALF_H,
+  ISO_WORLD_WIDTH,
+  ISO_WORLD_HEIGHT,
+  DIORAMA_DEPTH,
+  tileToScreen,
+  screenToTile,
+  getTerrainDepth,
+  getTerrainEdgeDepth,
+  getDepositDepth,
+  getFloorLogisticsDepth,
+  getItemShadowDepth,
+  getItemDepth,
+  getBuildingDepth,
+  getHubDepth,
+  type Point,
+} from "./iso";
+import { SC2K_PALETTE } from "./palette";
 import { PlacementGhost, BeltDragPreview, ModeOverlay } from "./overlays";
 import { TouchControls } from "./touchControls";
+import { playSfx } from "./audio";
 
 export const TILE_SIZE = 32;
 
 // Re-export zoom constants for external use
-export const ZOOM_MIN = 0.5;
+export const ZOOM_MIN = 0.35;
 export const ZOOM_MAX = 2.5;
 export const ZOOM_SENSITIVITY = 0.1;
 
 // Touch input thresholds
-const TAP_THRESHOLD = 10;    // Max pixels moved to be considered a tap
-const DRAG_THRESHOLD = 12;   // Min pixels moved to be considered a drag (for touch placement)
+const TAP_THRESHOLD = 10;  // Max pixels moved to be considered a tap
+const DRAG_THRESHOLD = 12; // Min pixels moved to be considered a drag (for touch placement)
 
 const CAMERA_SPEED = 5;
+
+const HOTKEY_BUILDINGS: ReadonlyArray<Exclude<BuildingType, "hub">> = [
+  "miner",
+  "belt",
+  "splitter",
+  "filter_splitter",
+  "underground_belt",
+  "smelter",
+  "assembler",
+  "recycler",
+  "sensor",
+  "coal_generator",
+];
+
+function parseHexColor(hex: string): number {
+  return parseInt(hex.substring(1), 16);
+}
+
+export interface CameraViewportBounds {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+  width: number;
+  height: number;
+  corners?: [Point, Point, Point, Point];
+}
 
 export class FactoryScene extends Scene {
   private cameraPanStart: { x: number; y: number } | null = null;
   private lastMousePos: { x: number; y: number } | null = null;
   private lastHoveredTile: { x: number; y: number } | null = null;
+  private dragStartTile: { x: number; y: number } | null = null;
   private world: WorldState | null = null;
   private inputState: InputState | null = null;
+  private xRayEnabled = false;
+  private onWorldMutatedCallback: (() => void) | null = null;
+
   // Explicit sprite tracking to prevent leaks
   private buildingSprites: Map<string, GameObjects.Sprite> = new Map();
   private itemSprites: Map<string, GameObjects.Sprite> = new Map();
-  // Terrain/edge/deposit tracking for tilemap rendering
+
+  // Terrain/edge/deposit/diorama tracking for tilemap rendering
+  private dioramaGraphics: GameObjects.Graphics | null = null;
   private terrainObjects: GameObjects.Image[] = [];
   private edgeObjects: Map<string, GameObjects.Image> = new Map();
   private depositSprites: Map<string, GameObjects.Sprite> = new Map();
   private depositStageCache: Map<string, DepositStage> = new Map();
+
   // Status overlay tracking for faulted buildings and depleted deposits
   private faultOverlays: Map<string, GameObjects.Graphics> = new Map();
   private depletedOverlays: Map<string, GameObjects.Graphics> = new Map();
   private itemShadows: Map<string, GameObjects.Graphics> = new Map();
   private statusOverlays: Map<string, GameObjects.Graphics> = new Map();
+
+  // Pooled particle emitter (smelter smoke, coal_generator steam, hub delivery sparkles)
+  private particlePool: ParticlePool | null = null;
+
+  // Audio edge-trigger caches (reset on setContext to prevent reset SFX misfires)
+  private audioCacheInitialized = false;
+  private lastDeliveredTotal = 0;
+  private lastUnlockedTechCount = 0;
+  private lastFaultedIds: Set<string> = new Set();
+
   // Placement ghost preview
   private placementGhost: PlacementGhost | null = null;
-  // Belt drag preview
+  // Belt drag & demolish rect preview
   private beltDragPreview: BeltDragPreview | null = null;
-  // Mode overlay (grid, hover, selection frames)
+  // Mode overlay (grid, hover, selection frames, WebMCP AI highlight)
   private modeOverlay: ModeOverlay | null = null;
   // Touch controls for multi-touch gestures
   private touchControls: TouchControls | null = null;
@@ -81,39 +163,115 @@ export class FactoryScene extends Scene {
   }
 
   /**
-   * Bind the active world state and input state for this scene
-   * Called from src/main.ts initGame() to connect scene to live simulation
+   * Bind the active world state and input state for this scene.
+   * Resets particle & audio edge-trigger caches so world resets never misfire SFX or stale particles.
    */
   setContext(world: WorldState, inputState: InputState): void {
     this.world = world;
     this.inputState = inputState;
+    this.particlePool?.reset();
+    this.syncAudioEdgeCache(world);
+  }
+
+  private syncAudioEdgeCache(world: WorldState): void {
+    this.lastDeliveredTotal = Object.values(world.delivered).reduce(
+      (sum, count) => sum + (count ?? 0),
+      0
+    );
+    this.lastUnlockedTechCount = world.unlockedTechs.length;
+    this.lastFaultedIds = new Set(
+      Object.values(world.buildings)
+        .filter((b) => b.faulted)
+        .map((b) => b.id)
+    );
+    this.audioCacheInitialized = true;
   }
 
   /**
-   * Center camera on hub origin
-   * Moves camera to (hubOrigin.x + 1) * TILE_SIZE, (hubOrigin.y + 1) * TILE_SIZE
+   * Toggle X-Ray mode (semi-transparent tall buildings so hidden belts/ports are visible).
+   */
+  toggleXRay(): boolean {
+    this.xRayEnabled = !this.xRayEnabled;
+    if (this.world) {
+      this.syncWorld(this.world);
+    }
+    this.events?.emit?.("xRayChanged", this.xRayEnabled);
+    return this.xRayEnabled;
+  }
+
+  /**
+   * Explicitly set X-Ray mode on or off.
+   */
+  setXRayMode(enabled: boolean): void {
+    if (this.xRayEnabled === enabled) return;
+    this.xRayEnabled = enabled;
+    if (this.world) {
+      this.syncWorld(this.world);
+    }
+    this.events?.emit?.("xRayChanged", this.xRayEnabled);
+  }
+
+  /**
+   * Return whether X-Ray transparency mode is currently active.
+   */
+  isXRayEnabled(): boolean {
+    return this.xRayEnabled;
+  }
+
+  /**
+   * Highlight a tile or rectangular region for WebMCP AI target feedback.
+   */
+  highlightWebMcpTarget(
+    x: number,
+    y: number,
+    width: number = 1,
+    height: number = 1
+  ): void {
+    this.modeOverlay?.highlightRect(x, y, width, height);
+  }
+
+  /**
+   * Return the scene's ModeOverlay controller if initialized.
+   */
+  getModeOverlay(): ModeOverlay | null {
+    return this.modeOverlay;
+  }
+
+  /**
+   * Register an optional callback invoked whenever scene input mutates the world.
+   */
+  setOnWorldMutatedCallback(callback: (() => void) | null): void {
+    this.onWorldMutatedCallback = callback;
+  }
+
+  private emitWorldMutated(): void {
+    this.events?.emit?.("worldMutated");
+    this.onWorldMutatedCallback?.();
+  }
+
+  /**
+   * Center camera on hub center in 2:1 isometric world coordinates.
    */
   centerCameraOnHub(): void {
     if (!this.cameras?.main) return;
     const camera = this.cameras.main;
     const hubOrigin = this.world?.hubOrigin ?? { x: 31, y: 31 };
-    camera.centerOn((hubOrigin.x + 1) * TILE_SIZE, (hubOrigin.y + 1) * TILE_SIZE);
+    const pos = tileToScreen(hubOrigin.x + 0.5, hubOrigin.y + 0.5);
+    camera.centerOn(pos.x, pos.y);
   }
 
   /**
-   * Center camera on a specific tile
-   * @param tx - Tile X coordinate
-   * @param ty - Tile Y coordinate
+   * Center camera on a specific tile in 2:1 isometric world coordinates.
    */
   centerCameraOnTile(tx: number, ty: number): void {
     if (!this.cameras?.main) return;
     const camera = this.cameras.main;
-    camera.centerOn(tx * TILE_SIZE + TILE_SIZE / 2, ty * TILE_SIZE + TILE_SIZE / 2);
+    const pos = tileToScreen(tx, ty);
+    camera.centerOn(pos.x, pos.y);
   }
 
   /**
-   * Zoom camera by a delta factor
-   * @param delta - Zoom delta (positive for zoom in, negative for zoom out)
+   * Zoom camera by a delta factor, clamped to [ZOOM_MIN, ZOOM_MAX].
    */
   zoomBy(delta: number): void {
     if (!this.cameras?.main) return;
@@ -123,10 +281,11 @@ export class FactoryScene extends Scene {
   }
 
   /**
-   * Get the current camera viewport bounds in world coordinates
-   * @returns Object with left, right, top, bottom, width, height in tiles
+   * Get the current camera viewport bounds in tile coordinates.
+   * Projects camera.worldView 4 corners [TL, TR, BR, BL] via screenToTile,
+   * preserving scrollX/scrollY/width/height/zoom fallback when worldView is absent.
    */
-  getCameraViewport(): { left: number; right: number; top: number; bottom: number; width: number; height: number } {
+  getCameraViewport(): CameraViewportBounds {
     if (!this.cameras?.main) {
       return { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 };
     }
@@ -136,9 +295,22 @@ export class FactoryScene extends Scene {
       width?: number;
       height?: number;
       zoom?: number;
-      worldView?: { x: number; y: number; right: number; bottom: number; width: number; height: number };
+      worldView?: {
+        x: number;
+        y: number;
+        right: number;
+        bottom: number;
+        width: number;
+        height: number;
+      };
     };
+
     const wv = camera.worldView;
+    let minWx: number;
+    let minWy: number;
+    let maxWx: number;
+    let maxWy: number;
+
     if (
       wv &&
       Number.isFinite(wv.width) &&
@@ -146,24 +318,29 @@ export class FactoryScene extends Scene {
       wv.width > 0 &&
       wv.height > 0
     ) {
-      const left = Math.floor(wv.x / TILE_SIZE);
-      const top = Math.floor(wv.y / TILE_SIZE);
-      const right = Math.ceil(wv.right / TILE_SIZE);
-      const bottom = Math.ceil(wv.bottom / TILE_SIZE);
-      return {
-        left,
-        right,
-        top,
-        bottom,
-        width: right - left,
-        height: bottom - top,
-      };
+      minWx = wv.x;
+      minWy = wv.y;
+      maxWx = wv.right;
+      maxWy = wv.bottom;
+    } else {
+      const zoom = camera.zoom || 1;
+      minWx = camera.scrollX;
+      minWy = camera.scrollY;
+      maxWx = camera.scrollX + (camera.width || 0) / zoom;
+      maxWy = camera.scrollY + (camera.height || 0) / zoom;
     }
-    const zoom = camera.zoom || 1;
-    const left = Math.floor(camera.scrollX / TILE_SIZE);
-    const top = Math.floor(camera.scrollY / TILE_SIZE);
-    const right = Math.ceil((camera.scrollX + (camera.width || 0) / zoom) / TILE_SIZE);
-    const bottom = Math.ceil((camera.scrollY + (camera.height || 0) / zoom) / TILE_SIZE);
+
+    const tl = screenToTile(minWx, minWy);
+    const tr = screenToTile(maxWx, minWy);
+    const br = screenToTile(maxWx, maxWy);
+    const bl = screenToTile(minWx, maxWy);
+    const corners: [Point, Point, Point, Point] = [tl, tr, br, bl];
+
+    const left = Math.min(tl.x, tr.x, br.x, bl.x);
+    const right = Math.max(tl.x, tr.x, br.x, bl.x) + 1;
+    const top = Math.min(tl.y, tr.y, br.y, bl.y);
+    const bottom = Math.max(tl.y, tr.y, br.y, bl.y) + 1;
+
     return {
       left,
       right,
@@ -171,12 +348,12 @@ export class FactoryScene extends Scene {
       bottom,
       width: right - left,
       height: bottom - top,
+      corners,
     };
   }
 
   /**
-   * Check if keyboard shortcuts should be blocked due to input focus
-   * Returns true if activeElement is INPUT/TEXTAREA/SELECT
+   * Check if keyboard shortcuts should be blocked due to input focus.
    */
   private isInputFocused(): boolean {
     const activeEl = globalThis.document?.activeElement;
@@ -186,10 +363,10 @@ export class FactoryScene extends Scene {
   }
 
   create(): void {
-    // Register all procedural textures
+    // Register all procedural isometric textures
     registerAllTextures(this);
 
-    // Create a 64x64 terrain tilemap (placeholder - actual world data comes from syncWorld)
+    // Render 64x64 isometric terrain tilemap & SW/SE diorama rim
     this.renderTerrainTilemap();
 
     // Setup camera controls
@@ -200,10 +377,12 @@ export class FactoryScene extends Scene {
 
     // Initialize placement ghost
     this.placementGhost = new PlacementGhost(this);
-    // Initialize belt drag preview
+    // Initialize belt drag & demolish rect preview
     this.beltDragPreview = new BeltDragPreview(this);
     // Initialize mode overlay
     this.modeOverlay = new ModeOverlay(this);
+    // Initialize particle pool
+    this.particlePool = new ParticlePool(this);
     // Initialize touch controls
     this.touchControls = new TouchControls(this);
     this.touchControls.enable(this);
@@ -213,32 +392,165 @@ export class FactoryScene extends Scene {
       if (type === "zoom") {
         this.cameras.main.zoom = value;
       } else if (type === "pan") {
-        // Pan with value 0 indicates a tap was detected
         if (value === 0) {
-          // Tap detected - could trigger inspect or placement confirmation
-          // This is handled by the pointerup event in setupCameraControls
+          // Tap handled by pointerup in setupCameraControls
         }
       }
     });
     this.touchControls.setOnCancelInteractionCallback(() => {
-      // Cancel any ongoing belt drag when multi-touch is detected
       if (this.inputState?.isDraggingBelt) {
         cancelBeltDrag(this.inputState);
       }
+      if (this.inputState?.isDraggingDemolish) {
+        cancelDemolishDrag(this.inputState);
+      }
+      this.dragStartTile = null;
+      this.beltDragPreview?.hide();
     });
 
     // Sync the initial world state now that Phaser is ready
     if (this.world) {
+      this.syncAudioEdgeCache(this.world);
       this.syncWorld(this.world);
     }
   }
 
   /**
-   * Render the 64x64 terrain tilemap using texture keys from sprites/terrain
-   * Renders actual terrain and ore deposits from this.world.tiles when bound
+   * Render SW (y = height - 1) and SE (x = width - 1) SC2K diorama cut-away topsoil + bedrock rim.
+   */
+  private renderDioramaRim(width: number, height: number): void {
+    if (typeof this.add?.graphics !== "function" || width <= 0 || height <= 0) return;
+
+    const g = this.add.graphics();
+    g.setDepth?.(DIORAMA_DEPTH);
+    this.dioramaGraphics = g;
+
+    const topsoilColor = parseHexColor(SC2K_PALETTE.topsoil);
+    const topsoilShadeColor = parseHexColor(SC2K_PALETTE.topsoilShade);
+    const bedrockColor = parseHexColor(SC2K_PALETTE.bedrock);
+    const bedrockShadeColor = parseHexColor(SC2K_PALETTE.bedrockShade);
+    const outlineColor = parseHexColor(SC2K_PALETTE.outline);
+
+    const topsoilHeight = 10;
+    const totalDepth = 28;
+
+    const drawQuad = (
+      x0: number,
+      y0: number,
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+      x3: number,
+      y3: number,
+      fillColor: number
+    ) => {
+      g.fillStyle(fillColor, 1);
+      g.beginPath();
+      g.moveTo(x0, y0);
+      g.lineTo(x1, y1);
+      g.lineTo(x2, y2);
+      g.lineTo(x3, y3);
+      g.closePath();
+      g.fillPath?.();
+    };
+
+    // SW outer cut-away face (y = height - 1, Left -> Bottom vertex)
+    const swY = height - 1;
+    for (let x = 0; x < width; x++) {
+      const { x: cx, y: cy } = tileToScreen(x, swY);
+      const lx = cx - ISO_HALF_W;
+      const ly = cy;
+      const bx = cx;
+      const by = cy + ISO_HALF_H;
+
+      drawQuad(
+        lx, ly,
+        bx, by,
+        bx, by + topsoilHeight,
+        lx, ly + topsoilHeight,
+        topsoilColor
+      );
+      drawQuad(
+        lx, ly + topsoilHeight,
+        bx, by + topsoilHeight,
+        bx, by + totalDepth,
+        lx, ly + totalDepth,
+        bedrockColor
+      );
+
+      g.lineStyle(1, outlineColor, 0.9);
+      g.beginPath();
+      g.moveTo(lx, ly);
+      g.lineTo(bx, by);
+      g.moveTo(lx, ly + topsoilHeight);
+      g.lineTo(bx, by + topsoilHeight);
+      g.moveTo(lx, ly + totalDepth);
+      g.lineTo(bx, by + totalDepth);
+      if (x === 0) {
+        g.moveTo(lx, ly);
+        g.lineTo(lx, ly + totalDepth);
+      }
+      g.strokePath?.();
+    }
+
+    // SE outer cut-away face (x = width - 1, Bottom -> Right vertex)
+    const seX = width - 1;
+    for (let y = 0; y < height; y++) {
+      const { x: cx, y: cy } = tileToScreen(seX, y);
+      const bx = cx;
+      const by = cy + ISO_HALF_H;
+      const rx = cx + ISO_HALF_W;
+      const ry = cy;
+
+      drawQuad(
+        bx, by,
+        rx, ry,
+        rx, ry + topsoilHeight,
+        bx, by + topsoilHeight,
+        topsoilShadeColor
+      );
+      drawQuad(
+        bx, by + topsoilHeight,
+        rx, ry + topsoilHeight,
+        rx, ry + totalDepth,
+        bx, by + totalDepth,
+        bedrockShadeColor
+      );
+
+      g.lineStyle(1, outlineColor, 0.9);
+      g.beginPath();
+      g.moveTo(bx, by);
+      g.lineTo(rx, ry);
+      g.moveTo(bx, by + topsoilHeight);
+      g.lineTo(rx, ry + topsoilHeight);
+      g.moveTo(bx, by + totalDepth);
+      g.lineTo(rx, ry + totalDepth);
+      if (y === height - 1) {
+        g.moveTo(bx, by);
+        g.lineTo(bx, by + totalDepth);
+      }
+      if (y === 0) {
+        g.moveTo(rx, ry);
+        g.lineTo(rx, ry + totalDepth);
+      }
+      g.strokePath?.();
+    }
+  }
+
+  /**
+   * Render the 64x64 isometric terrain tilemap, edge overlays, ore deposits, and diorama rim.
    */
   renderTerrainTilemap(): void {
-    // Destroy previous terrain/edge/deposit objects to prevent leaks
+    if (!this.add) {
+      return;
+    }
+
+    // Destroy previous diorama/terrain/edge/deposit objects to prevent leaks
+    if (this.dioramaGraphics) {
+      this.dioramaGraphics.destroy();
+      this.dioramaGraphics = null;
+    }
     for (const obj of this.terrainObjects) {
       obj.destroy();
     }
@@ -256,52 +568,55 @@ export class FactoryScene extends Scene {
     const worldWidth = 64;
     const worldHeight = 64;
 
-    // If world is bound, render actual terrain and deposits from world.tiles
     if (this.world && this.world.tiles.length > 0) {
-      // Build terrain grid for edge computation (hoisted outside loops to avoid O(N^4) churn)
-      const terrainGrid = this.world.tiles;
-      const terrainTypesGrid = terrainGrid.map(row => row.map(t => t.terrain));
+      this.renderDioramaRim(this.world.width, this.world.height);
+
+      const terrainTypesGrid = this.world.tiles.map((row) =>
+        row.map((t) => t.terrain)
+      );
 
       for (let y = 0; y < this.world.height; y++) {
         for (let x = 0; x < this.world.width; x++) {
           const tile = this.world.tiles[y]?.[x];
           if (!tile) continue;
 
+          const screenPos = tileToScreen(x, y);
+
           // Render base terrain with variant
           const variant = getTerrainVariant(x, y, this.world.seed, tile.terrain);
           const terrainKey = getTerrainTextureKey(tile.terrain, variant);
-          const terrainObj = this.add.image(x * TILE_SIZE + TILE_SIZE / 2, y * TILE_SIZE + TILE_SIZE / 2, terrainKey);
+          const terrainObj = this.add.image(screenPos.x, screenPos.y, terrainKey);
+          terrainObj.setOrigin?.(0.5, 0.5);
+          terrainObj.setDepth?.(getTerrainDepth(x, y));
           this.terrainObjects.push(terrainObj);
 
           // Compute and render edge overlays for water and rock
           const mask = computeExposedEdgeMask(terrainTypesGrid, x, y, tile.terrain);
           if (mask > 0) {
-            let edgeKey: string;
+            let edgeKey = "";
             if (tile.terrain === "water") {
               edgeKey = getWaterEdgeTextureKey(mask);
             } else if (tile.terrain === "rock") {
               edgeKey = getRockEdgeTextureKey(mask);
-            } else {
-              edgeKey = "";
             }
             if (edgeKey) {
-              const edgeObj = this.add.image(x * TILE_SIZE + TILE_SIZE / 2, y * TILE_SIZE + TILE_SIZE / 2, edgeKey);
-              edgeObj.setDepth?.(0.2); // Edge overlays terrain but below deposits
-              const edgeKeyWithPos = `${edgeKey}_${x}_${y}`;
-              this.edgeObjects.set(edgeKeyWithPos, edgeObj);
+              const edgeObj = this.add.image(screenPos.x, screenPos.y, edgeKey);
+              edgeObj.setOrigin?.(0.5, 0.5);
+              edgeObj.setDepth?.(getTerrainEdgeDepth(x, y));
+              this.edgeObjects.set(`${edgeKey}_${x}_${y}`, edgeObj);
             }
           }
 
           // Render ore deposit with stage
           if (tile.deposit) {
-            const stage = getDepositStage(tile.deposit.remaining, tile.deposit.initialAmount);
-            const depositKey = getDepositTextureKey(tile.deposit.material, 0, stage);
-            const depositSprite = this.add.sprite(
-              x * TILE_SIZE + TILE_SIZE / 2,
-              y * TILE_SIZE + TILE_SIZE / 2,
-              depositKey
+            const stage = getDepositStage(
+              tile.deposit.remaining,
+              tile.deposit.initialAmount
             );
-            depositSprite.setDepth(0.5); // Deposit overlays terrain and edges
+            const depositKey = getDepositTextureKey(tile.deposit.material, 0, stage);
+            const depositSprite = this.add.sprite(screenPos.x, screenPos.y, depositKey);
+            depositSprite.setOrigin?.(0.5, 0.5);
+            depositSprite.setDepth?.(getDepositDepth(x, y));
             const depositKeyWithPos = `${tile.deposit.material}_${x}_${y}`;
             this.depositSprites.set(depositKeyWithPos, depositSprite);
             this.depositStageCache.set(depositKeyWithPos, stage);
@@ -309,19 +624,23 @@ export class FactoryScene extends Scene {
         }
       }
     } else {
+      this.renderDioramaRim(worldWidth, worldHeight);
       // Fallback: render placeholder grass grid when world not yet bound
       for (let y = 0; y < worldHeight; y++) {
         for (let x = 0; x < worldWidth; x++) {
+          const screenPos = tileToScreen(x, y);
           const terrainKey = getTerrainTextureKey("grass", 0);
-          this.terrainObjects.push(this.add.image(x * TILE_SIZE + TILE_SIZE / 2, y * TILE_SIZE + TILE_SIZE / 2, terrainKey));
+          const img = this.add.image(screenPos.x, screenPos.y, terrainKey);
+          img.setOrigin?.(0.5, 0.5);
+          img.setDepth?.(getTerrainDepth(x, y));
+          this.terrainObjects.push(img);
         }
       }
     }
   }
 
   /**
-   * Sync world state to game objects using ID-based differential updates
-   * Reuses existing sprites/overlays where possible, destroys only orphaned entries
+   * Sync world state to isometric game objects using ID-based differential updates.
    */
   syncWorld(world: WorldState): void {
     // Guard: if Phaser has not yet booted create(), this.add will be undefined
@@ -329,53 +648,137 @@ export class FactoryScene extends Scene {
       return;
     }
 
+    // Audio edge-trigger detection (deliver, unlock, fault)
+    const totalDelivered = Object.values(world.delivered).reduce(
+      (sum, count) => sum + (count ?? 0),
+      0
+    );
+    const unlockedTechCount = world.unlockedTechs.length;
+    const currentFaultedIds = new Set<string>();
+    let newlyFaulted = false;
+    for (const building of Object.values(world.buildings)) {
+      if (building.faulted) {
+        currentFaultedIds.add(building.id);
+        if (this.audioCacheInitialized && !this.lastFaultedIds.has(building.id)) {
+          newlyFaulted = true;
+        }
+      }
+    }
+
+    if (!this.audioCacheInitialized) {
+      this.lastDeliveredTotal = totalDelivered;
+      this.lastUnlockedTechCount = unlockedTechCount;
+      this.lastFaultedIds = currentFaultedIds;
+      this.audioCacheInitialized = true;
+    } else {
+      if (totalDelivered > this.lastDeliveredTotal) {
+        playSfx("deliver");
+      }
+      if (unlockedTechCount > this.lastUnlockedTechCount) {
+        playSfx("unlock");
+      }
+      if (newlyFaulted) {
+        playSfx("fault");
+      }
+      this.lastDeliveredTotal = totalDelivered;
+      this.lastUnlockedTechCount = unlockedTechCount;
+      this.lastFaultedIds = currentFaultedIds;
+    }
+
     const activeBuildingIds = new Set<string>();
     const activeItemKeys = new Set<string>();
     const activeShadowKeys = new Set<string>();
     const activeDepletedKeys = new Set<string>();
 
-    // Factory function for creating graphics (used by sync* helpers only when needed)
     const createGraphics = () => this.add.graphics();
 
-    // Sync buildings with differential updates
     for (const building of Object.values(world.buildings)) {
       activeBuildingIds.add(building.id);
 
-      // Compute animation frame and texture key
+      const isHub = building.type === "hub";
       const frame = computeBuildingAnimFrame(building, world);
-      const baseKey = getBuildingTextureKey(building.type, building.direction, frame);
+      const beltCurve =
+        building.type === "belt" ? computeBeltCurve(world, building) : "straight";
+
+      let variant: BuildingVariant | undefined;
+      if (building.type === "belt") {
+        variant = beltCurve;
+      } else if (building.type === "underground_belt") {
+        variant = building.undergroundMode ?? "in";
+      }
+
+      const baseKey = getBuildingTextureKey(
+        building.type,
+        building.direction,
+        frame,
+        variant
+      );
       const key = `${baseKey}_${building.faulted ? "faulted" : "ok"}`;
 
-      // Compute position
-      const isHub = building.type === "hub";
-      const posX = isHub ? (building.x + 1) * TILE_SIZE : building.x * TILE_SIZE + TILE_SIZE / 2;
-      const posY = isHub ? (building.y + 1) * TILE_SIZE : building.y * TILE_SIZE + TILE_SIZE / 2;
+      const screenPos = isHub
+        ? tileToScreen(building.x + 0.5, building.y + 0.5)
+        : tileToScreen(building.x, building.y);
+      const posX = screenPos.x;
+      const posY = screenPos.y;
 
-      // Reuse or create building sprite
+      const depth = isHub
+        ? getHubDepth(building.x, building.y)
+        : building.type === "belt" || building.type === "underground_belt"
+          ? getFloorLogisticsDepth(building.x, building.y)
+          : getBuildingDepth(building.x, building.y);
+
+      const alpha = getBuildingDisplayAlpha(building.type, this.xRayEnabled);
+
       const existingSprite = this.buildingSprites.get(building.id);
       if (existingSprite) {
         existingSprite.setTexture(key);
+        existingSprite.setOrigin?.(0.5, 0.75);
         existingSprite.setPosition(posX, posY);
-        existingSprite.setDepth(building.y);
+        existingSprite.setDepth(depth);
+        existingSprite.setAlpha?.(alpha);
       } else {
         const sprite = this.add.sprite(posX, posY, key);
-        sprite.setDepth(building.y);
+        sprite.setOrigin?.(0.5, 0.75);
+        sprite.setDepth(depth);
+        sprite.setAlpha?.(alpha);
         this.buildingSprites.set(building.id, sprite);
       }
 
-      // Sync fault overlay
-      syncFaultOverlay(createGraphics, this.faultOverlays, building, posX, posY, isHub, world.tick);
+      // Sync fault & status overlays
+      syncFaultOverlay(
+        createGraphics,
+        this.faultOverlays,
+        building,
+        posX,
+        posY,
+        isHub,
+        world.tick
+      );
+      syncBuildingStatusOverlay(
+        createGraphics,
+        this.statusOverlays,
+        building,
+        posX,
+        posY
+      );
 
-      // Sync status overlay
-      syncBuildingStatusOverlay(createGraphics, this.statusOverlays, building, posX, posY);
+      // Sync belt items and shadows
+      const itemDepth = getItemDepth(building.x, building.y);
+      const itemShadowDepth = getItemShadowDepth(building.x, building.y);
 
-      // Sync belt items
       for (let i = 0; i < building.beltItems.length; i++) {
         const item = building.beltItems[i]!;
         const spriteKey = `${building.id}_item_${i}`;
         activeItemKeys.add(spriteKey);
 
-        const itemPos = computeBeltItemPosition(building, item, i, building.beltItems.length, world.tick);
+        const itemPos = computeBeltItemPosition(
+          building,
+          item,
+          i,
+          building.beltItems.length,
+          world.tick,
+          beltCurve
+        );
         const itemKey = getItemTextureKey(item.material);
 
         const existingItemSprite = this.itemSprites.get(spriteKey);
@@ -383,16 +786,25 @@ export class FactoryScene extends Scene {
           existingItemSprite.setPosition(itemPos.x, itemPos.y);
           existingItemSprite.setTexture(itemKey);
           existingItemSprite.setScale(itemPos.scale);
-          existingItemSprite.setDepth(building.y + 0.5);
+          existingItemSprite.setDepth(itemDepth);
+          existingItemSprite.setOrigin?.(0.5, 0.5);
         } else {
           const itemSprite = this.add.sprite(itemPos.x, itemPos.y, itemKey);
+          itemSprite.setOrigin?.(0.5, 0.5);
           itemSprite.setScale(itemPos.scale);
-          itemSprite.setDepth(building.y + 0.5);
+          itemSprite.setDepth(itemDepth);
           this.itemSprites.set(spriteKey, itemSprite);
         }
 
-        // Sync item shadow
-        syncItemShadow(createGraphics, this.itemShadows, spriteKey, itemPos.x, itemPos.y, itemPos.scale, building.y + 0.4);
+        syncItemShadow(
+          createGraphics,
+          this.itemShadows,
+          spriteKey,
+          itemPos.x,
+          itemPos.y,
+          itemPos.scale,
+          itemShadowDepth
+        );
         activeShadowKeys.add(spriteKey);
       }
     }
@@ -404,9 +816,15 @@ export class FactoryScene extends Scene {
         if (!tile || !tile.deposit) continue;
 
         const key = `depleted_${x}_${y}`;
-        
-        syncDepletedOverlay(createGraphics, this.depletedOverlays, key, x, y, tile.deposit.remaining <= 0);
-        
+        syncDepletedOverlay(
+          createGraphics,
+          this.depletedOverlays,
+          key,
+          x,
+          y,
+          tile.deposit.remaining <= 0
+        );
+
         if (tile.deposit.remaining <= 0) {
           activeDepletedKeys.add(key);
         }
@@ -420,13 +838,20 @@ export class FactoryScene extends Scene {
         if (!tile || !tile.deposit) continue;
 
         const depositKeyWithPos = `${tile.deposit.material}_${x}_${y}`;
-        const newStage = getDepositStage(tile.deposit.remaining, tile.deposit.initialAmount);
+        const newStage = getDepositStage(
+          tile.deposit.remaining,
+          tile.deposit.initialAmount
+        );
         const cachedStage = this.depositStageCache.get(depositKeyWithPos);
 
         if (cachedStage !== newStage) {
           const sprite = this.depositSprites.get(depositKeyWithPos);
           if (sprite) {
-            const newTextureKey = getDepositTextureKey(tile.deposit.material, 0, newStage);
+            const newTextureKey = getDepositTextureKey(
+              tile.deposit.material,
+              0,
+              newStage
+            );
             sprite.setTexture(newTextureKey);
             this.depositStageCache.set(depositKeyWithPos, newStage);
           }
@@ -434,68 +859,118 @@ export class FactoryScene extends Scene {
       }
     }
 
-    // Destroy orphaned building sprites
+    // Destroy orphaned sprites & overlays
     for (const [id, sprite] of this.buildingSprites.entries()) {
       if (!activeBuildingIds.has(id)) {
         sprite.destroy();
         this.buildingSprites.delete(id);
       }
     }
-
-    // Destroy orphaned item sprites
     for (const [key, sprite] of this.itemSprites.entries()) {
       if (!activeItemKeys.has(key)) {
         sprite.destroy();
         this.itemSprites.delete(key);
       }
     }
-
-    // Destroy orphaned item shadows
     for (const [key, shadow] of this.itemShadows.entries()) {
       if (!activeShadowKeys.has(key)) {
         shadow.destroy();
         this.itemShadows.delete(key);
       }
     }
-
-    // Destroy orphaned fault overlays
     for (const [key, overlay] of this.faultOverlays.entries()) {
       if (!activeBuildingIds.has(key)) {
         overlay.destroy();
         this.faultOverlays.delete(key);
       }
     }
-
-    // Destroy orphaned status overlays
     for (const [key, overlay] of this.statusOverlays.entries()) {
       if (!activeBuildingIds.has(key)) {
         overlay.destroy();
         this.statusOverlays.delete(key);
       }
     }
-
-    // Destroy orphaned depleted overlays
     for (const [key, overlay] of this.depletedOverlays.entries()) {
       if (!activeDepletedKeys.has(key)) {
         overlay.destroy();
         this.depletedOverlays.delete(key);
       }
     }
+
+    // Update pooled particles & WebMCP highlight expiration
+    if (!this.particlePool) {
+      this.particlePool = new ParticlePool(this);
+    }
+    this.particlePool.emitForWorld(world);
+    this.modeOverlay?.updateHighlight();
+  }
+
+  private refreshPlacementGhost(): void {
+    if (!this.placementGhost || !this.inputState) return;
+    if (
+      this.inputState.mode === "place" &&
+      this.inputState.selectedBuilding &&
+      this.lastHoveredTile
+    ) {
+      const canPlace = this.world
+        ? canPlaceBuildingAt(
+            this.world,
+            this.inputState,
+            this.lastHoveredTile.x,
+            this.lastHoveredTile.y
+          ).success
+        : false;
+      this.placementGhost.update(
+        this.lastHoveredTile.x,
+        this.lastHoveredTile.y,
+        this.inputState.selectedBuilding,
+        this.inputState.direction,
+        canPlace
+      );
+    } else {
+      this.placementGhost.hide();
+    }
+  }
+
+  private selectBuildingByHotkey(building: Exclude<BuildingType, "hub">): void {
+    if (!this.inputState) return;
+    cancelBeltDrag(this.inputState);
+    cancelDemolishDrag(this.inputState);
+    this.dragStartTile = null;
+    this.beltDragPreview?.hide();
+
+    this.inputState.mode = "place";
+    this.inputState.selectedBuilding = building;
+
+    if (building === "smelter") {
+      const cur = this.inputState.selectedRecipe;
+      if (!cur || RECIPE_CATALOG[cur]?.building !== "smelter") {
+        this.inputState.selectedRecipe = "iron_plate";
+      }
+    } else if (building === "assembler") {
+      const cur = this.inputState.selectedRecipe;
+      if (!cur || RECIPE_CATALOG[cur]?.building !== "assembler") {
+        this.inputState.selectedRecipe = "iron_gear";
+      }
+    }
+
+    this.modeOverlay?.setMode("place");
+    this.refreshPlacementGhost();
+    this.emitWorldMutated();
   }
 
   /**
-   * Setup camera pan and zoom controls
+   * Setup camera pan, zoom, and isometric pointer picking controls.
    */
   private setupCameraControls(): void {
     const camera = this.cameras.main;
-    camera.setBounds(0, 0, 64 * TILE_SIZE, 64 * TILE_SIZE);
+    camera.setBounds(0, 0, ISO_WORLD_WIDTH, ISO_WORLD_HEIGHT);
     camera.setZoom(1);
 
-    // Center camera on hub origin (hub is 2x2 tiles, so center is at (hubOrigin.x + 1) * TILE_SIZE, (hubOrigin.y + 1) * TILE_SIZE)
+    // Center camera on hub in 2:1 isometric coordinates
     const hubOrigin = this.world?.hubOrigin ?? { x: 31, y: 31 };
-    camera.centerOn((hubOrigin.x + 1) * TILE_SIZE, (hubOrigin.y + 1) * TILE_SIZE);
-
-    let dragStartTile: { x: number; y: number } | null = null;
+    const hubPos = tileToScreen(hubOrigin.x + 0.5, hubOrigin.y + 0.5);
+    camera.centerOn(hubPos.x, hubPos.y);
 
     // Track touch drag state for threshold-based confirmation
     let touchDragStartPosition: { x: number; y: number } | null = null;
@@ -507,48 +982,70 @@ export class FactoryScene extends Scene {
         this.cameraPanStart = { x: pointer.x, y: pointer.y };
         this.lastMousePos = { x: pointer.x, y: pointer.y };
       } else if (pointer.button === 0) {
-        const tileX = Math.floor(pointer.worldX / TILE_SIZE);
-        const tileY = Math.floor(pointer.worldY / TILE_SIZE);
+        const { x: tileX, y: tileY } = screenToTile(
+          pointer.worldX,
+          pointer.worldY
+        );
 
-        // For touch input or pan mode, track drag start position for threshold detection
-        // Use type assertion for pointerType as it may not be in Phaser's type definition
-        const isTouchInput = (pointer as any).pointerType === "touch";
+        const isTouchInput =
+          (pointer as { pointerType?: string }).pointerType === "touch";
         if (isTouchInput || this.inputState?.mode === "pan") {
           touchDragStartPosition = { x: pointer.x, y: pointer.y };
           isTouchDragTracking = true;
-          
-          // For pan mode, don't immediately handle tile click - wait to see if it's a tap or drag
+
           if (this.inputState?.mode === "pan") {
-            return; // Defer click handling until pointerup
+            return;
           }
-          
-          // For touch input with non-conveyor operations, track for threshold
-          if (this.inputState?.mode === "place" && this.inputState.selectedBuilding !== "belt") {
-            return; // Defer placement until pointerup if drag threshold not exceeded
+          if (
+            this.inputState?.mode === "place" &&
+            this.inputState.selectedBuilding !== "belt"
+          ) {
+            return;
           }
           if (this.inputState?.mode === "demolish") {
-            return; // Defer demolition until pointerup if drag threshold not exceeded
+            return;
           }
         }
 
-        // Check if we're starting a belt drag (holding shift or in place mode with belt selected)
-        if (this.inputState?.mode === "place" && this.inputState.selectedBuilding === "belt") {
+        if (
+          this.inputState?.mode === "place" &&
+          this.inputState.selectedBuilding === "belt"
+        ) {
           startBeltDrag(this.inputState, tileX, tileY);
-          dragStartTile = { x: tileX, y: tileY };
+          this.dragStartTile = { x: tileX, y: tileY };
+        } else if (this.inputState?.mode === "demolish") {
+          demolishDragStart(this.inputState, tileX, tileY);
+          this.beltDragPreview?.showDemolishRect(
+            computeDemolishRect(tileX, tileY, tileX, tileY)
+          );
         } else {
-          // Handle tile click with bound world state (fail fast if not bound)
           if (!this.world || !this.inputState) {
             console.warn("FactoryScene: world or inputState not bound yet");
             return;
           }
-          const result = handleTileClick(this.world, this.inputState, tileX, tileY);
+          const prevMode = this.inputState.mode;
+          const result = handleTileClick(
+            this.world,
+            this.inputState,
+            tileX,
+            tileY
+          );
           if (result.success) {
-            // Immediately update mode overlay selection frame in inspect mode
-            if (this.inputState.mode === "inspect" && this.modeOverlay && this.inputState.inspectedCoord) {
-              this.modeOverlay.setMode("inspect");
-              this.modeOverlay.setSelectedTile(this.inputState.inspectedCoord.x, this.inputState.inspectedCoord.y);
+            if (prevMode === "place") {
+              playSfx("place");
             }
-            this.events.emit("worldMutated");
+            if (
+              this.inputState.mode === "inspect" &&
+              this.modeOverlay &&
+              this.inputState.inspectedCoord
+            ) {
+              this.modeOverlay.setMode("inspect");
+              this.modeOverlay.setSelectedTile(
+                this.inputState.inspectedCoord.x,
+                this.inputState.inspectedCoord.y
+              );
+            }
+            this.emitWorldMutated();
           } else {
             this.events.emit("actionFailed", result.error);
           }
@@ -566,24 +1063,20 @@ export class FactoryScene extends Scene {
         this.lastMousePos = { x: pointer.x, y: pointer.y };
       }
 
-      // Handle pan mode 1-finger drag pan and touch drag threshold
       if (isTouchDragTracking && touchDragStartPosition) {
         const dx = pointer.x - touchDragStartPosition.x;
         const dy = pointer.y - touchDragStartPosition.y;
         const distance = Math.sqrt(dx * dx + dy * dy);
 
-        // For pan mode: if drag exceeds tap threshold, start camera pan
-        if (this.inputState?.mode === "pan" && distance > 10) {
-          // Transition to camera pan mode
+        if (this.inputState?.mode === "pan" && distance > TAP_THRESHOLD) {
           this.cameraPanStart = { x: pointer.x, y: pointer.y };
           this.lastMousePos = { x: pointer.x, y: pointer.y };
           isTouchDragTracking = false;
         }
 
-        // For touch placement/demolition: if drag exceeds threshold, transition to camera pan
-        const isTouchInput = (pointer as any).pointerType === "touch";
+        const isTouchInput =
+          (pointer as { pointerType?: string }).pointerType === "touch";
         if (isTouchInput && distance > DRAG_THRESHOLD) {
-          // Transition to camera pan to prevent accidental placement/demolition
           this.cameraPanStart = { x: pointer.x, y: pointer.y };
           this.lastMousePos = { x: pointer.x, y: pointer.y };
           isTouchDragTracking = false;
@@ -591,32 +1084,27 @@ export class FactoryScene extends Scene {
         }
       }
 
-      // Track hover position for ghost updates on rotation
-      const tileX = Math.floor(pointer.worldX / TILE_SIZE);
-      const tileY = Math.floor(pointer.worldY / TILE_SIZE);
+      const { x: tileX, y: tileY } = screenToTile(
+        pointer.worldX,
+        pointer.worldY
+      );
       this.lastHoveredTile = { x: tileX, y: tileY };
 
-      // Update placement ghost preview when in place mode with a selected building
-      if (this.inputState?.mode === "place" && this.inputState.selectedBuilding && this.placementGhost) {
-        const canPlace = this.world ? canPlaceBuildingAt(this.world, this.inputState, tileX, tileY) : { success: false };
-        this.placementGhost.update(tileX, tileY, this.inputState.selectedBuilding, this.inputState.direction, canPlace.success);
-      } else if (this.placementGhost) {
-        this.placementGhost.hide();
-      }
+      // Update placement ghost preview when in place mode
+      this.refreshPlacementGhost();
 
-      // Sync mode overlay mode with current input state
+      // Sync mode overlay mode and hover/selection highlights
       if (this.modeOverlay) {
         this.modeOverlay.setMode(this.inputState?.mode ?? "place");
-      }
-
-      // Update mode overlay for demolish/inspect modes
-      if (this.modeOverlay) {
         if (this.inputState?.mode === "demolish") {
           this.modeOverlay.setHoveredTile(tileX, tileY);
         } else if (this.inputState?.mode === "inspect") {
-          this.modeOverlay.setHoveredTile(null, null); // Clear hover in inspect mode
+          this.modeOverlay.setHoveredTile(null, null);
           if (this.inputState.inspectedCoord) {
-            this.modeOverlay.setSelectedTile(this.inputState.inspectedCoord.x, this.inputState.inspectedCoord.y);
+            this.modeOverlay.setSelectedTile(
+              this.inputState.inspectedCoord.x,
+              this.inputState.inspectedCoord.y
+            );
           } else {
             this.modeOverlay.setSelectedTile(null, null);
           }
@@ -626,10 +1114,41 @@ export class FactoryScene extends Scene {
         }
       }
 
-      // Show belt drag preview when dragging a belt
-      if (this.inputState?.isDraggingBelt && this.beltDragPreview && this.world && dragStartTile) {
-        const pathResult = computeBeltPreviewPath(this.world, dragStartTile.x, dragStartTile.y, tileX, tileY);
-        this.beltDragPreview.show(dragStartTile.x, dragStartTile.y, tileX, tileY, pathResult.path);
+      // Show belt L-path drag preview or rectangular demolish drag preview
+      if (
+        this.inputState?.isDraggingBelt &&
+        this.beltDragPreview &&
+        this.world &&
+        this.dragStartTile
+      ) {
+        const pathResult = computeBeltPreviewPath(
+          this.world,
+          this.dragStartTile.x,
+          this.dragStartTile.y,
+          tileX,
+          tileY,
+          this.inputState
+        );
+        this.beltDragPreview.show(
+          this.dragStartTile.x,
+          this.dragStartTile.y,
+          tileX,
+          tileY,
+          pathResult.path
+        );
+      } else if (
+        this.inputState?.isDraggingDemolish &&
+        this.beltDragPreview &&
+        this.inputState.demolishStartX !== null &&
+        this.inputState.demolishStartY !== null
+      ) {
+        const rect = computeDemolishRect(
+          this.inputState.demolishStartX,
+          this.inputState.demolishStartY,
+          tileX,
+          tileY
+        );
+        this.beltDragPreview.showDemolishRect(rect);
       } else if (this.beltDragPreview) {
         this.beltDragPreview.hide();
       }
@@ -640,53 +1159,86 @@ export class FactoryScene extends Scene {
         this.cameraPanStart = null;
         this.lastMousePos = null;
       } else if (pointer.button === 0) {
-        // Reset camera pan state if it was set during pan mode drag or touch drag
-        // This prevents continuous panning after pointer release
         if (this.cameraPanStart && this.lastMousePos) {
           this.cameraPanStart = null;
           this.lastMousePos = null;
         }
 
         // Handle tap detection for pan mode and touch placement/demolition
-        if (isTouchDragTracking && touchDragStartPosition && (!this.inputState?.isDraggingBelt)) {
+        if (
+          isTouchDragTracking &&
+          touchDragStartPosition &&
+          !this.inputState?.isDraggingBelt &&
+          !this.inputState?.isDraggingDemolish
+        ) {
           const dx = pointer.x - touchDragStartPosition.x;
           const dy = pointer.y - touchDragStartPosition.y;
           const distance = Math.sqrt(dx * dx + dy * dy);
-          
-          // If movement was within tap threshold, treat as tap
-          if (distance <= 10) {
-            const tileX = Math.floor(pointer.worldX / TILE_SIZE);
-            const tileY = Math.floor(pointer.worldY / TILE_SIZE);
-            
+
+          if (distance <= TAP_THRESHOLD) {
+            const { x: tileX, y: tileY } = screenToTile(
+              pointer.worldX,
+              pointer.worldY
+            );
+
             if (this.world && this.inputState) {
-              // For pan mode: handle tile click for inspect
               if (this.inputState.mode === "pan") {
-                const result = handleTileClick(this.world, this.inputState, tileX, tileY);
+                const result = handleTileClick(
+                  this.world,
+                  this.inputState,
+                  tileX,
+                  tileY
+                );
                 if (result.success) {
-                  // After handleTileClick, mode may have changed to "inspect"
-                  // Use type assertion to bypass TypeScript narrowing
-                  if ((this.inputState.mode as string) === "inspect" && this.modeOverlay && this.inputState.inspectedCoord) {
+                  if (
+                    (this.inputState.mode as string) === "inspect" &&
+                    this.modeOverlay &&
+                    this.inputState.inspectedCoord
+                  ) {
                     this.modeOverlay.setMode("inspect");
-                    this.modeOverlay.setSelectedTile(this.inputState.inspectedCoord.x, this.inputState.inspectedCoord.y);
+                    this.modeOverlay.setSelectedTile(
+                      this.inputState.inspectedCoord.x,
+                      this.inputState.inspectedCoord.y
+                    );
                   }
-                  this.events.emit("worldMutated");
+                  this.emitWorldMutated();
                 }
-              }
-              // For touch placement/demolition: confirm action on tap
-              else {
-                const isTouchInput = (pointer as any).pointerType === "touch";
+              } else {
+                const isTouchInput =
+                  (pointer as { pointerType?: string }).pointerType === "touch";
                 if (isTouchInput) {
-                  if (this.inputState.mode === "place" && this.inputState.selectedBuilding !== "belt") {
-                    const result = handleTileClick(this.world, this.inputState, tileX, tileY);
+                  if (
+                    this.inputState.mode === "place" &&
+                    this.inputState.selectedBuilding !== "belt"
+                  ) {
+                    const result = handleTileClick(
+                      this.world,
+                      this.inputState,
+                      tileX,
+                      tileY
+                    );
                     if (result.success) {
-                      this.events.emit("worldMutated");
+                      playSfx("place");
+                      this.emitWorldMutated();
                     } else {
                       this.events.emit("actionFailed", result.error);
                     }
                   } else if (this.inputState.mode === "demolish") {
-                    const result = handleTileClick(this.world, this.inputState, tileX, tileY);
+                    const result = handleTileClick(
+                      this.world,
+                      this.inputState,
+                      tileX,
+                      tileY
+                    );
                     if (result.success) {
-                      this.events.emit("worldMutated");
+                      const removedCount = Number(
+                        (result.changes as { removedCount?: number } | undefined)
+                          ?.removedCount ?? 0
+                      );
+                      if (removedCount > 0) {
+                        playSfx("demolish");
+                      }
+                      this.emitWorldMutated();
                     } else {
                       this.events.emit("actionFailed", result.error);
                     }
@@ -695,46 +1247,104 @@ export class FactoryScene extends Scene {
               }
             }
           }
-          
+
           isTouchDragTracking = false;
           touchDragStartPosition = null;
         }
-        
+
         // Handle belt drag end
-        if (this.inputState?.isDraggingBelt && dragStartTile) {
-          const endTileX = Math.floor(pointer.worldX / TILE_SIZE);
-          const endTileY = Math.floor(pointer.worldY / TILE_SIZE);
-          
+        if (this.inputState?.isDraggingBelt && this.dragStartTile) {
+          const { x: endTileX, y: endTileY } = screenToTile(
+            pointer.worldX,
+            pointer.worldY
+          );
+
           if (this.world && this.inputState) {
-            const result = endBeltDrag(this.world, this.inputState, endTileX, endTileY);
+            const result = endBeltDrag(
+              this.world,
+              this.inputState,
+              endTileX,
+              endTileY
+            );
             if (result.success) {
-              this.events.emit("worldMutated");
+              playSfx("place");
+              this.emitWorldMutated();
             } else {
               this.events.emit("actionFailed", result.error);
             }
           }
-          // Hide belt drag preview
-          if (this.beltDragPreview) {
-            this.beltDragPreview.hide();
+          this.beltDragPreview?.hide();
+          this.dragStartTile = null;
+        }
+
+        // Handle rectangular demolish drag end
+        if (this.inputState?.isDraggingDemolish) {
+          const { x: endTileX, y: endTileY } = screenToTile(
+            pointer.worldX,
+            pointer.worldY
+          );
+
+          if (this.world && this.inputState) {
+            const result = demolishDragEnd(
+              this.world,
+              this.inputState,
+              endTileX,
+              endTileY
+            );
+            if (result.success) {
+              const removedCount = Number(
+                (result.changes as { removedCount?: number } | undefined)
+                  ?.removedCount ?? 0
+              );
+              if (removedCount > 0) {
+                playSfx("demolish");
+              }
+              this.emitWorldMutated();
+            } else {
+              this.events.emit("actionFailed", result.error);
+            }
+          } else if (this.inputState) {
+            cancelDemolishDrag(this.inputState);
           }
-          dragStartTile = null;
+          this.beltDragPreview?.hide();
         }
       }
     });
 
-    // Mouse wheel zoom - Phaser 3 wheel event signature: (pointer, gameObjects, deltaX, deltaY)
-    this.input.on("wheel", (_pointer: Phaser.Input.Pointer, _gameObjects: unknown, _deltaX: number, deltaY: number) => {
-      if (deltaY === 0) return;
-      const currentZoom = camera.zoom;
-      // Negative deltaY = wheel up = zoom in (+ZOOM_SENSITIVITY)
-      // Positive deltaY = wheel down = zoom out (-ZOOM_SENSITIVITY)
-      const newZoom = currentZoom - Math.sign(deltaY) * ZOOM_SENSITIVITY;
-      camera.zoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, newZoom));
+    this.input.on("pointercancel", () => {
+      this.cameraPanStart = null;
+      this.lastMousePos = null;
+      isTouchDragTracking = false;
+      touchDragStartPosition = null;
+      this.dragStartTile = null;
+      if (this.inputState?.isDraggingBelt) {
+        cancelBeltDrag(this.inputState);
+      }
+      if (this.inputState?.isDraggingDemolish) {
+        cancelDemolishDrag(this.inputState);
+      }
+      this.beltDragPreview?.hide();
     });
+
+    // Mouse wheel zoom
+    this.input.on(
+      "wheel",
+      (
+        _pointer: Phaser.Input.Pointer,
+        _gameObjects: unknown,
+        _deltaX: number,
+        deltaY: number
+      ) => {
+        if (deltaY === 0) return;
+        const currentZoom = camera.zoom;
+        const newZoom = currentZoom - Math.sign(deltaY) * ZOOM_SENSITIVITY;
+        camera.zoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, newZoom));
+      }
+    );
   }
 
   /**
-   * Setup keyboard controls (WASD/arrows for camera, R for rotate, X for demolish)
+   * Setup keyboard controls (WASD/arrows, R, X, H, V, Q, Tab, I, Esc, 1-9/0).
    */
   private setupKeyboardControls(): void {
     const cursors = this.input.keyboard?.createCursorKeys();
@@ -745,44 +1355,144 @@ export class FactoryScene extends Scene {
 
     if (this.input.keyboard) {
       this.input.keyboard.on("keydown-R", () => {
-        // Skip if input element is focused (e.g., seed-input)
         if (this.isInputFocused()) return;
         if (!this.inputState) return;
         this.inputState.direction = rotateDirection(this.inputState.direction);
-        // Update placement ghost preview immediately with new direction and validity check
-        if (this.placementGhost && this.inputState.mode === "place" && this.inputState.selectedBuilding && this.lastHoveredTile) {
-          const canPlace = this.world ? canPlaceBuildingAt(this.world, this.inputState, this.lastHoveredTile.x, this.lastHoveredTile.y).success : false;
-          this.placementGhost.update(this.lastHoveredTile.x, this.lastHoveredTile.y, this.inputState.selectedBuilding, this.inputState.direction, canPlace);
-        }
-        this.events.emit("worldMutated");
+        playSfx("rotate");
+        this.refreshPlacementGhost();
+        this.emitWorldMutated();
       });
 
       this.input.keyboard.on("keydown-X", () => {
-        // Skip if input element is focused (e.g., seed-input)
         if (this.isInputFocused()) return;
         if (!this.inputState) return;
+        cancelBeltDrag(this.inputState);
+        cancelDemolishDrag(this.inputState);
+        this.dragStartTile = null;
+        this.beltDragPreview?.hide();
+
         this.inputState.mode = "demolish";
-        // Hide placement ghost when switching to demolish mode
-        if (this.placementGhost) {
-          this.placementGhost.hide();
-        }
-        // Update mode overlay
-        if (this.modeOverlay) {
-          this.modeOverlay.setMode("demolish");
-        }
-        this.events.emit("worldMutated");
+        this.placementGhost?.hide();
+        this.modeOverlay?.setMode("demolish");
+        this.emitWorldMutated();
       });
 
       this.input.keyboard.on("keydown-H", () => {
-        // Skip if input element is focused (e.g., seed-input)
         if (this.isInputFocused()) return;
         this.centerCameraOnHub();
       });
+
+      this.input.keyboard.on("keydown-V", () => {
+        if (this.isInputFocused()) return;
+        this.toggleXRay();
+      });
+
+      this.input.keyboard.on("keydown-Q", () => {
+        if (this.isInputFocused()) return;
+        if (!this.world || !this.inputState || !this.lastHoveredTile) return;
+        if (!inBounds(this.world, this.lastHoveredTile.x, this.lastHoveredTile.y)) {
+          return;
+        }
+        const ok = eyedropAt(
+          this.world,
+          this.inputState,
+          this.lastHoveredTile.x,
+          this.lastHoveredTile.y
+        );
+        if (ok) {
+          this.dragStartTile = null;
+          this.beltDragPreview?.hide();
+          this.modeOverlay?.setMode(this.inputState.mode);
+          this.modeOverlay?.setHoveredTile(null, null);
+          this.modeOverlay?.setSelectedTile(null, null);
+          this.refreshPlacementGhost();
+          this.emitWorldMutated();
+        }
+      });
+
+      this.input.keyboard.on(
+        "keydown-TAB",
+        (event?: { preventDefault?: () => void }) => {
+          if (this.isInputFocused()) return;
+          event?.preventDefault?.();
+          if (!this.inputState) return;
+          flipCornerFirst(this.inputState);
+          if (
+            this.inputState.isDraggingBelt &&
+            this.beltDragPreview &&
+            this.world &&
+            this.dragStartTile &&
+            this.lastHoveredTile
+          ) {
+            const pathResult = computeBeltPreviewPath(
+              this.world,
+              this.dragStartTile.x,
+              this.dragStartTile.y,
+              this.lastHoveredTile.x,
+              this.lastHoveredTile.y,
+              this.inputState
+            );
+            this.beltDragPreview.show(
+              this.dragStartTile.x,
+              this.dragStartTile.y,
+              this.lastHoveredTile.x,
+              this.lastHoveredTile.y,
+              pathResult.path
+            );
+          }
+        }
+      );
+
+      this.input.keyboard.on("keydown-I", () => {
+        if (this.isInputFocused()) return;
+        if (!this.inputState) return;
+        cancelBeltDrag(this.inputState);
+        cancelDemolishDrag(this.inputState);
+        this.dragStartTile = null;
+        this.beltDragPreview?.hide();
+
+        this.inputState.mode =
+          this.inputState.mode === "inspect" ? "place" : "inspect";
+        this.placementGhost?.hide();
+        this.modeOverlay?.setMode(this.inputState.mode);
+        this.emitWorldMutated();
+      });
+
+      this.input.keyboard.on("keydown-ESC", () => {
+        if (this.isInputFocused()) return;
+        if (!this.inputState) return;
+        cancelBeltDrag(this.inputState);
+        cancelDemolishDrag(this.inputState);
+        this.dragStartTile = null;
+        this.beltDragPreview?.hide();
+        this.placementGhost?.hide();
+        this.emitWorldMutated();
+      });
+
+      const numberKeys = [
+        "ONE",
+        "TWO",
+        "THREE",
+        "FOUR",
+        "FIVE",
+        "SIX",
+        "SEVEN",
+        "EIGHT",
+        "NINE",
+        "ZERO",
+      ] as const;
+      numberKeys.forEach((keyName, idx) => {
+        const building = HOTKEY_BUILDINGS[idx];
+        if (!building) return;
+        this.input.keyboard?.on(`keydown-${keyName}`, () => {
+          if (this.isInputFocused()) return;
+          this.selectBuildingByHotkey(building);
+        });
+      });
     }
 
-    // Camera movement with WASD
+    // Camera movement with WASD / arrows
     this.events.on("update", () => {
-      // Skip camera movement if input element is focused
       if (this.isInputFocused()) return;
       const camera = this.cameras.main;
       if (cursors?.left.isDown || aKey?.isDown) {
@@ -801,6 +1511,7 @@ export class FactoryScene extends Scene {
   }
 
   update(): void {
+    this.modeOverlay?.updateHighlight();
     this.events.emit("update");
   }
 }

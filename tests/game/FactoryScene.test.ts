@@ -1,7 +1,10 @@
 // Tests for FactoryScene syncWorld overlay rendering
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { WorldState, BuildingState, ResourceDeposit, BuildingType, Direction } from "../../src/sim/types";
-import { FactoryScene } from "../../src/game/FactoryScene";
+import { FactoryScene, ZOOM_MIN, ZOOM_MAX } from "../../src/game/FactoryScene";
+import { tileToScreen, getHubDepth, ISO_WORLD_WIDTH, ISO_WORLD_HEIGHT, DIORAMA_DEPTH } from "../../src/game/iso";
+import { BELT_ITEM_SCALE } from "../../src/game/statusRenderer";
+import { playSfx, isMuted, setMuted, toggleMute } from "../../src/game/audio";
 import { PlacementGhost } from "../../src/game/overlays";
 import { Scene } from "phaser";
 
@@ -77,6 +80,7 @@ const mockSprite = {
   destroy: vi.fn(),
   setDisplaySize: vi.fn(),
   setAlpha: vi.fn(),
+  setOrigin: vi.fn(),
   setPosition: vi.fn(),
   setVisible: vi.fn(),
   setTexture: vi.fn(),
@@ -151,7 +155,7 @@ vi.mock("phaser", () => {
     };
     add = {
       sprite: vi.fn().mockReturnValue(mockSprite),
-      image: vi.fn().mockReturnValue({ setDepth: vi.fn(), destroy: vi.fn() }),
+      image: vi.fn().mockReturnValue({ setDepth: vi.fn(), setOrigin: vi.fn(), destroy: vi.fn() }),
       graphics: vi.fn().mockReturnValue(mockGraphics),
     };
     events = {
@@ -257,12 +261,16 @@ describe("FactoryScene", () => {
         isDraggingBelt: false,
         dragStartX: null,
         dragStartY: null,
+        cornerFirst: "x",
+        isDraggingDemolish: false,
+        demolishStartX: null,
+        demolishStartY: null,
       });
 
       scene.centerCameraOnHub();
 
-      // Should call centerOn with (32 * 32, 32 * 32) = (1024, 1024)
-      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(1024, 1024);
+      const expected = tileToScreen(31.5, 31.5);
+      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(expected.x, expected.y);
     });
 
     it("should use custom hubOrigin position", () => {
@@ -277,18 +285,22 @@ describe("FactoryScene", () => {
         isDraggingBelt: false,
         dragStartX: null,
         dragStartY: null,
+        cornerFirst: "x",
+        isDraggingDemolish: false,
+        demolishStartX: null,
+        demolishStartY: null,
       });
 
       scene.centerCameraOnHub();
 
-      // Should call centerOn with (21 * 32, 21 * 32) = (672, 672)
-      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(672, 672);
+      const expected = tileToScreen(20.5, 20.5);
+      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(expected.x, expected.y);
     });
 
     it("should handle undefined world gracefully", () => {
       scene.centerCameraOnHub();
-      // Should use default hubOrigin { x: 31, y: 31 }
-      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(1024, 1024);
+      const expected = tileToScreen(31.5, 31.5);
+      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(expected.x, expected.y);
     });
   });
 
@@ -383,7 +395,7 @@ describe("FactoryScene", () => {
   });
 
   describe("camera centering and hub rendering", () => {
-    it("should center camera on hub origin (1024, 1024) for hubOrigin (31, 31)", () => {
+    it("should center camera on isometric hub origin for hubOrigin (31, 31)", () => {
       const world = createMockWorld({ hubOrigin: { x: 31, y: 31 } });
       scene.setContext(world, {
         mode: "place",
@@ -395,16 +407,21 @@ describe("FactoryScene", () => {
         isDraggingBelt: false,
         dragStartX: null,
         dragStartY: null,
+        cornerFirst: "x",
+        isDraggingDemolish: false,
+        demolishStartX: null,
+        demolishStartY: null,
       });
 
       // Call create() which will set up camera controls
       scene.create();
 
-      // Verify camera.centerOn was called with (32 * 32, 32 * 32) = (1024, 1024)
-      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(1024, 1024);
+      const expected = tileToScreen(31.5, 31.5);
+      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(expected.x, expected.y);
+      expect(scene.cameras.main.setBounds).toHaveBeenCalledWith(0, 0, ISO_WORLD_WIDTH, ISO_WORLD_HEIGHT);
     });
 
-    it("should render hub sprite centered at (32 * 32, 32 * 32) with native 64×64 texture", () => {
+    it("should render 2x2 hub sprite at isometric tileToScreen(31.5, 31.5) with getHubDepth(31, 31)", () => {
       const world = createMockWorld({
         hubOrigin: { x: 31, y: 31 },
         buildings: {
@@ -428,7 +445,6 @@ describe("FactoryScene", () => {
       });
       scene.syncWorld(world);
 
-      // Hub should be at center of 2x2 tiles: (31 + 1) * 32 = 1024
       const hubSpriteCalls = (scene.add.sprite as ReturnType<typeof vi.fn>).mock.calls;
       const hubCall = hubSpriteCalls.find((call: unknown[]) => {
         const textureArg = call[2] as string | undefined;
@@ -436,11 +452,11 @@ describe("FactoryScene", () => {
       });
       expect(hubCall).toBeDefined();
 
-      // Position should be (1024, 1024)
-      expect(hubCall![0]).toBe(1024);
-      expect(hubCall![1]).toBe(1024);
-
-      // setDisplaySize should NOT be called - hub uses native 64×64 texture
+      const expected = tileToScreen(31.5, 31.5);
+      expect(hubCall![0]).toBe(expected.x);
+      expect(hubCall![1]).toBe(expected.y);
+      expect(mockSprite.setOrigin).toHaveBeenCalledWith(0.5, 0.75);
+      expect(mockSprite.setDepth).toHaveBeenCalledWith(getHubDepth(31, 31));
       expect(mockSprite.setDisplaySize).not.toHaveBeenCalled();
     });
   });
@@ -589,7 +605,7 @@ describe("FactoryScene", () => {
   });
 
   describe("centerCameraOnTile", () => {
-    it("should call camera.centerOn with tile center position", () => {
+    it("should call camera.centerOn with isometric tileToScreen center position", () => {
       scene.setContext(createMockWorld(), {
         mode: "place",
         selectedBuilding: null,
@@ -600,12 +616,16 @@ describe("FactoryScene", () => {
         isDraggingBelt: false,
         dragStartX: null,
         dragStartY: null,
+        cornerFirst: "x",
+        isDraggingDemolish: false,
+        demolishStartX: null,
+        demolishStartY: null,
       });
 
       scene.centerCameraOnTile(10, 20);
 
-      // Should call centerOn with (10 * 32 + 16, 20 * 32 + 16) = (336, 656)
-      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(336, 656);
+      const expected = tileToScreen(10, 20);
+      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(expected.x, expected.y);
     });
 
     it("should handle different tile coordinates", () => {
@@ -619,37 +639,42 @@ describe("FactoryScene", () => {
         isDraggingBelt: false,
         dragStartX: null,
         dragStartY: null,
+        cornerFirst: "x",
+        isDraggingDemolish: false,
+        demolishStartX: null,
+        demolishStartY: null,
       });
 
       scene.centerCameraOnTile(0, 0);
 
-      // Should call centerOn with (0 * 32 + 16, 0 * 32 + 16) = (16, 16)
-      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(16, 16);
+      const expected = tileToScreen(0, 0);
+      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(expected.x, expected.y);
     });
   });
 
   describe("getCameraViewport", () => {
-    it("should return correct viewport bounds", () => {
+    it("should return isometric viewport bounds and 4 corners", () => {
       scene.create();
 
-      // Set camera position and size
-      scene.cameras.main.scrollX = 320; // 10 tiles * 32
-      scene.cameras.main.scrollY = 640; // 20 tiles * 32
-      scene.cameras.main.width = 960;   // 30 tiles * 32
-      scene.cameras.main.height = 544;  // 17 tiles * 32
+      const center = tileToScreen(31, 31);
+      scene.cameras.main.scrollX = center.x - 480;
+      scene.cameras.main.scrollY = center.y - 272;
+      (scene.cameras.main as any).width = 960;
+      (scene.cameras.main as any).height = 544;
 
       const viewport = scene.getCameraViewport();
 
-      expect(viewport.left).toBe(10);
-      expect(viewport.top).toBe(20);
-      expect(viewport.right).toBe(40); // 10 + 30
-      expect(viewport.bottom).toBe(37); // 20 + 17
-      expect(viewport.width).toBe(30);
-      expect(viewport.height).toBe(17);
+      expect(viewport.corners).toHaveLength(4);
+      expect(viewport.width).toBe(viewport.right - viewport.left);
+      expect(viewport.height).toBe(viewport.bottom - viewport.top);
+      expect(viewport.left).toBeLessThan(31);
+      expect(viewport.right).toBeGreaterThan(31);
+      expect(viewport.top).toBeLessThan(31);
+      expect(viewport.bottom).toBeGreaterThan(31);
     });
 
     it("should return zeros when camera is not initialized", () => {
-      // Don't call create(), so camera is not set up
+      (scene as any).cameras = undefined;
       const viewport = scene.getCameraViewport();
 
       expect(viewport.left).toBe(0);
@@ -680,13 +705,15 @@ describe("FactoryScene", () => {
       expect(scene.cameras.main.zoom).toBe(initialZoom - 0.3);
     });
 
-    it("should clamp zoom to ZOOM_MIN (0.5)", () => {
+    it("should clamp zoom to ZOOM_MIN (0.35)", () => {
+      expect(ZOOM_MIN).toBe(0.35);
+      expect(ZOOM_MAX).toBe(2.5);
       scene.create();
 
       scene.cameras.main.zoom = 0.6;
       scene.zoomBy(-0.5);
 
-      expect(scene.cameras.main.zoom).toBe(0.5);
+      expect(scene.cameras.main.zoom).toBe(ZOOM_MIN);
     });
 
     it("should clamp zoom to ZOOM_MAX (2.5)", () => {
@@ -695,7 +722,7 @@ describe("FactoryScene", () => {
       scene.cameras.main.zoom = 2.4;
       scene.zoomBy(0.5);
 
-      expect(scene.cameras.main.zoom).toBe(2.5);
+      expect(scene.cameras.main.zoom).toBe(ZOOM_MAX);
     });
 
     it("should handle large positive delta without exceeding ZOOM_MAX", () => {
@@ -703,7 +730,7 @@ describe("FactoryScene", () => {
 
       scene.zoomBy(10);
 
-      expect(scene.cameras.main.zoom).toBe(2.5);
+      expect(scene.cameras.main.zoom).toBe(ZOOM_MAX);
     });
 
     it("should handle large negative delta without going below ZOOM_MIN", () => {
@@ -711,7 +738,7 @@ describe("FactoryScene", () => {
 
       scene.zoomBy(-10);
 
-      expect(scene.cameras.main.zoom).toBe(0.5);
+      expect(scene.cameras.main.zoom).toBe(ZOOM_MIN);
     });
 
     it("should not throw when camera is not initialized", () => {
@@ -745,6 +772,10 @@ describe("FactoryScene", () => {
         isDraggingBelt: false,
         dragStartX: null,
         dragStartY: null,
+        cornerFirst: "x",
+        isDraggingDemolish: false,
+        demolishStartX: null,
+        demolishStartY: null,
       });
 
       // Mock isInputFocused to return false
@@ -752,7 +783,8 @@ describe("FactoryScene", () => {
 
       hKeyHandler!();
 
-      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(1024, 1024);
+      const expected = tileToScreen(31.5, 31.5);
+      expect(scene.cameras.main.centerOn).toHaveBeenCalledWith(expected.x, expected.y);
     });
 
     it("should NOT call centerCameraOnHub when input is focused", () => {
@@ -861,23 +893,25 @@ describe("FactoryScene", () => {
         isDraggingBelt: false,
         dragStartX: null as any,
         dragStartY: null as any,
+        cornerFirst: "x" as const,
+        isDraggingDemolish: false,
+        demolishStartX: null as any,
+        demolishStartY: null as any,
       };
       scene.setContext(world, inputState);
 
-      // Simulate touch tap (within threshold) with button 0
-      // Using a position that should trigger handleTileClick
+      const pt = tileToScreen(5, 5);
       const mockPointer = { 
         button: 0, 
-        worldX: 160, // tile (5, 5)
-        worldY: 160, 
-        x: 160, 
-        y: 160,
+        worldX: pt.x,
+        worldY: pt.y, 
+        x: pt.x, 
+        y: pt.y,
         pointerType: "touch"
       };
       
-      // Set up touch drag tracking state
       (scene as any).isTouchDragTracking = true;
-      (scene as any).touchDragStartPosition = { x: 160, y: 160 };
+      (scene as any).touchDragStartPosition = { x: pt.x, y: pt.y };
 
       pointerUpHandler!(mockPointer);
 
@@ -979,8 +1013,8 @@ describe("FactoryScene syncWorld ID-based differential updates", () => {
 
       scene.syncWorld(world);
 
-      // Verify setScale was called with the expected scale (0.58)
-      expect(mockSprite.setScale).toHaveBeenCalledWith(0.58);
+      // Verify setScale was called with BELT_ITEM_SCALE (0.75)
+      expect(mockSprite.setScale).toHaveBeenCalledWith(BELT_ITEM_SCALE);
     });
 
     it("should animate building frame based on world.tick", () => {
@@ -1033,13 +1067,13 @@ describe("FactoryScene syncWorld ID-based differential updates", () => {
       const overlay = scene["faultOverlays"].get("building_1");
       expect(overlay).toBeDefined();
 
-      // Overlay should be positioned at tile center (5 * 32 + 16 = 176)
-      expect(overlay?.x).toBe(176);
-      expect(overlay?.y).toBe(176);
+      // Overlay should be positioned at isometric tileToScreen(5, 5)
+      const expected = tileToScreen(5, 5);
+      expect(overlay?.x).toBe(expected.x);
+      expect(overlay?.y).toBe(expected.y);
 
-      // Graphics drawing methods should use local coordinates
-      // For non-hub: localY = -TILE_SIZE/2 = -16, so localY + 8 = -8
-      expect(mockGraphics.moveTo).toHaveBeenCalledWith(-8, -8);
+      // For non-hub: localY = -28, so localY + 8 = -20
+      expect(mockGraphics.moveTo).toHaveBeenCalledWith(-8, -20);
     });
 
     it("should NOT create fault overlay when building.faulted is false", () => {
@@ -1100,12 +1134,13 @@ describe("FactoryScene syncWorld ID-based differential updates", () => {
       const overlay = scene["depletedOverlays"].get("depleted_5_5");
       expect(overlay).toBeDefined();
 
-      // Tile center: (5 * 32 + 16 = 176, 5 * 32 + 16 = 176)
-      expect(overlay?.x).toBe(176);
-      expect(overlay?.y).toBe(176);
+      // Isometric tile center
+      const expected = tileToScreen(5, 5);
+      expect(overlay?.x).toBe(expected.x);
+      expect(overlay?.y).toBe(expected.y);
 
-      // Graphics should draw at local coordinates (-6, -6) to (6, 6)
-      expect(mockGraphics.moveTo).toHaveBeenCalledWith(-6, -6);
+      // Graphics should draw at local isometric X coordinates (-10, -5) to (10, 5)
+      expect(mockGraphics.moveTo).toHaveBeenCalledWith(-10, -5);
     });
 
     it("should NOT create depleted overlay when deposit.remaining > 0", () => {
@@ -1526,6 +1561,7 @@ describe("PlacementGhost", () => {
   let ghostSprite: {
     setAlpha: ReturnType<typeof vi.fn>;
     setDepth: ReturnType<typeof vi.fn>;
+    setOrigin: ReturnType<typeof vi.fn>;
     setPosition: ReturnType<typeof vi.fn>;
     setVisible: ReturnType<typeof vi.fn>;
     setTexture: ReturnType<typeof vi.fn>;
@@ -1539,6 +1575,8 @@ describe("PlacementGhost", () => {
     strokeRect: ReturnType<typeof vi.fn>;
     moveTo: ReturnType<typeof vi.fn>;
     lineTo: ReturnType<typeof vi.fn>;
+    closePath: ReturnType<typeof vi.fn>;
+    fillPath: ReturnType<typeof vi.fn>;
     beginPath: ReturnType<typeof vi.fn>;
     strokePath: ReturnType<typeof vi.fn>;
     clear: ReturnType<typeof vi.fn>;
@@ -1551,6 +1589,7 @@ describe("PlacementGhost", () => {
     ghostSprite = {
       setAlpha: vi.fn(),
       setDepth: vi.fn(),
+      setOrigin: vi.fn(),
       setPosition: vi.fn(),
       setVisible: vi.fn(),
       setTexture: vi.fn(),
@@ -1565,6 +1604,8 @@ describe("PlacementGhost", () => {
       strokeRect: vi.fn(),
       moveTo: vi.fn(),
       lineTo: vi.fn(),
+      closePath: vi.fn(),
+      fillPath: vi.fn(),
       beginPath: vi.fn(),
       strokePath: vi.fn(),
       clear: vi.fn(),
@@ -1598,12 +1639,13 @@ describe("PlacementGhost", () => {
     expect(ghostSprite.setAlpha).toHaveBeenCalledWith(0.5);
   });
 
-  it("should position ghost at center of tile (tileX + 0.5) * TILE_SIZE", () => {
+  it("should position ghost at isometric tileToScreen(tileX, tileY) center", () => {
     const ghost = new PlacementGhost(mockScene as unknown as Scene);
     ghost.show(5, 5, "belt", "E");
 
-    // Position should be (5 + 0.5) * 32 = 176
-    expect(ghostSprite.setPosition).toHaveBeenCalledWith(176, 176);
+    const expected = tileToScreen(5, 5);
+    expect(ghostSprite.setPosition).toHaveBeenCalledWith(expected.x, expected.y);
+    expect(ghostSprite.setOrigin).toHaveBeenCalledWith(0.5, 0.75);
   });
 
   it("should update texture on subsequent show calls with different building/direction", () => {
@@ -1629,7 +1671,8 @@ describe("PlacementGhost", () => {
     const ghost = new PlacementGhost(mockScene as unknown as Scene);
     ghost.update(5, 5, "belt", "E");
 
-    expect(ghostSprite.setPosition).toHaveBeenCalledWith(176, 176);
+    const expected = tileToScreen(5, 5);
+    expect(ghostSprite.setPosition).toHaveBeenCalledWith(expected.x, expected.y);
     expect(ghostSprite.setVisible).toHaveBeenCalledWith(true);
   });
 
@@ -1864,3 +1907,69 @@ import type { InputState } from "../../src/game/input";
 function createInputState(): InputState {
   return createRealInputState();
 }
+
+describe("Phase 4A Isometric FactoryScene & Headless Audio", () => {
+  it("toggles X-Ray mode via V key / toggleXRay and dims tall buildings to 0.42", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({
+      buildings: {
+        smelter_1: createMockBuilding({ id: "smelter_1", type: "smelter", x: 3, y: 3 }),
+      },
+    });
+    scene.setContext(world, createInputState());
+    scene.create();
+    expect(scene.isXRayEnabled()).toBe(false);
+
+    const vCall = (scene.input.keyboard?.on as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c: unknown[]) => c[0] === "keydown-V"
+    );
+    expect(vCall).toBeDefined();
+    (scene as any).isInputFocused = () => false;
+    (vCall![1] as () => void)();
+    expect(scene.isXRayEnabled()).toBe(true);
+    expect(mockSprite.setAlpha).toHaveBeenCalledWith(0.42);
+
+    scene.setXRayMode(false);
+    expect(scene.isXRayEnabled()).toBe(false);
+  });
+
+  it("picks isometric tile via screenToTile on pointer click and renders diorama rim at DIORAMA_DEPTH", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({ stockpile: { iron_plate: 100, copper_plate: 100, iron_gear: 100, copper_wire: 100 } });
+    const input = createInputState();
+    input.mode = "place";
+    input.selectedBuilding = "belt";
+    scene.setContext(world, input);
+    scene.create();
+    scene.renderTerrainTilemap();
+
+    expect(mockGraphics.setDepth).toHaveBeenCalledWith(DIORAMA_DEPTH);
+    expect(mockGraphics.fillPath).toHaveBeenCalled();
+
+    const downCall = (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c: unknown[]) => c[0] === "pointerdown"
+    );
+    const upCall = (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c: unknown[]) => c[0] === "pointerup"
+    );
+    const pt = tileToScreen(4, 6);
+    const pointerEvt = { button: 0, worldX: pt.x, worldY: pt.y, x: pt.x, y: pt.y, pointerType: "mouse" };
+    (downCall![1] as (p: unknown) => void)(pointerEvt);
+    (upCall![1] as (p: unknown) => void)(pointerEvt);
+    expect(world.tiles[6]![4]!.buildingId).toBeTruthy();
+  });
+
+  it("executes procedural audio helpers without throwing in headless environments", () => {
+    setMuted(false);
+    expect(isMuted()).toBe(false);
+    expect(() => playSfx("place")).not.toThrow();
+    expect(() => playSfx("demolish")).not.toThrow();
+    expect(() => playSfx("rotate")).not.toThrow();
+    expect(() => playSfx("unlock")).not.toThrow();
+    expect(() => playSfx("deliver")).not.toThrow();
+    expect(() => playSfx("fault")).not.toThrow();
+    expect(toggleMute()).toBe(true);
+    expect(isMuted()).toBe(true);
+    setMuted(false);
+  });
+});

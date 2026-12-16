@@ -1,6 +1,6 @@
 // TouchControls: Multi-touch gesture handling for pinch zoom and two-finger pan
 import type { Scene } from "phaser";
-import { TILE_SIZE, ZOOM_MIN, ZOOM_MAX } from "./FactoryScene";
+import { ZOOM_MIN, ZOOM_MAX } from "./FactoryScene";
 
 export interface TouchPoint {
   pointerId: number;
@@ -30,7 +30,7 @@ const DRAG_THRESHOLD = 12;   // Min pixels moved to be considered a drag (for to
 
 /**
  * TouchControls manages multi-touch input for camera controls and building interaction
- * - Two-finger pinch zoom (0.5-2.5 scale range) around midpoint
+ * - Two-finger pinch zoom (ZOOM_MIN..ZOOM_MAX scale range) around midpoint
  * - Two-finger 1:1 pan
  * - One-finger pan in "pan" mode
  * - One-finger tap for inspect (in pan mode, <=10px movement)
@@ -213,6 +213,8 @@ export class TouchControls {
       this.state.dragStartPos = null;
       this.state.tapStartTime = null;
       this.state.tapStartPosition = null;
+      this.state.initialMidpoint = null;
+      this.state.previousMidpoint = null;
     } else if (pointers.length === 1) {
       // Single finger - start tracking for potential tap or drag
       const p = pointers[0]!;

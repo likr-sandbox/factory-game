@@ -1,17 +1,31 @@
 /**
- * Status Renderer - Animation frame calculation, belt item positioning,
- * and differential overlay drawing helpers for FactoryScene.syncWorld.
+ * Status Renderer - Isometric animation frame calculation, belt item positioning,
+ * X-Ray alpha helpers, differential overlay drawing, and pooled particles for FactoryScene.
  *
  * All drawing operations use local coordinates (0, 0) based after setting
- * overlay.x/overlay.y to world coordinates.
+ * overlay.x/overlay.y to isometric world coordinates.
  */
 
-import type { BuildingState, WorldState, MaterialId, BeltItem } from "../sim/types";
-import { BELT_MOVE_INTERVAL } from "../sim/catalog";
-import { RECIPE_CATALOG } from "../sim/catalog";
+import type {
+  BuildingState,
+  BuildingType,
+  Direction,
+  WorldState,
+  MaterialId,
+  BeltItem,
+} from "../sim/types";
+import { BELT_MOVE_INTERVAL, RECIPE_CATALOG } from "../sim/catalog";
 import { OVERLOAD_THRESHOLD, HIGH_LOAD_WARNING_RATIO } from "../sim/reliability";
-import { SHADING_PALETTE, getMaterialColor } from "./palette";
-import type { GameObjects } from "phaser";
+import {
+  tileToScreen,
+  directionToIsoDelta,
+  STATUS_DEPTH,
+  getParticleDepth,
+  getHubDepth,
+} from "./iso";
+import { SHADING_PALETTE, SC2K_PALETTE, UI_PALETTE, getMaterialColor } from "./palette";
+import type { BeltCurve } from "./sprites/buildings";
+import type { GameObjects, Scene } from "phaser";
 type Graphics = GameObjects.Graphics;
 
 // ============================================================================
@@ -20,7 +34,18 @@ type Graphics = GameObjects.Graphics;
 
 export const TILE_SIZE = 32;
 export const BLOCKED_TICKS_THRESHOLD = 10;
+export const XRAY_TALL_ALPHA = 0.42;
+export const BELT_ITEM_SCALE = 0.75;
 export { HIGH_LOAD_WARNING_RATIO } from "../sim/reliability";
+
+const TALL_BUILDINGS: ReadonlySet<BuildingType> = new Set([
+  "smelter",
+  "assembler",
+  "recycler",
+  "sensor",
+  "coal_generator",
+  "hub",
+]);
 
 // ============================================================================
 // Overlay Map Types
@@ -30,26 +55,49 @@ export type FaultOverlayMap = Map<string, Graphics>;
 export type DepletedOverlayMap = Map<string, Graphics>;
 export type StatusOverlayMap = Map<string, Graphics>;
 export type ItemShadowMap = Map<string, Graphics>;
+export type BuildingAnimFrame = 0 | 1 | 2 | 3;
+
+// ============================================================================
+// X-Ray Transparency Helpers
+// ============================================================================
+
+/** Returns true for tall 3D buildings that can occlude belts/ports behind them. */
+export function isTallBuilding(type: BuildingType): boolean {
+  return TALL_BUILDINGS.has(type);
+}
+
+/** Returns display alpha for a building when X-Ray mode is toggled on/off. */
+export function getBuildingDisplayAlpha(
+  type: BuildingType,
+  xRayEnabled: boolean
+): number {
+  return xRayEnabled && isTallBuilding(type) ? XRAY_TALL_ALPHA : 1;
+}
 
 // ============================================================================
 // Animation Frame Calculation
 // ============================================================================
 
 /**
- * Compute the animation frame (0 or 1) for a building based on its state and world tick.
+ * Compute the animation frame for a building based on its state and world tick.
+ * - `belt` uses 4-frame directional scroll: Math.floor(world.tick / 3) % 4 (0..3)
+ * - Other animated buildings use 2 frames (0 | 1)
  */
 export function computeBuildingAnimFrame(
   building: BuildingState,
   world: WorldState
-): 0 | 1 {
+): BuildingAnimFrame {
   if (building.faulted) {
     return 0;
   }
 
-  const frameFromTick = Math.floor(world.tick / 5) % 2 as 0 | 1;
+  if (building.type === "belt") {
+    return (Math.floor(world.tick / 3) % 4) as BuildingAnimFrame;
+  }
+
+  const frameFromTick = (Math.floor(world.tick / 5) % 2) as 0 | 1;
 
   switch (building.type) {
-    case "belt":
     case "underground_belt":
     case "splitter":
     case "filter_splitter":
@@ -88,67 +136,72 @@ export function computeBuildingAnimFrame(
 }
 
 // ============================================================================
-// Belt Item Position Calculation
+// Belt Item Position Calculation (2:1 Isometric)
 // ============================================================================
 
+function rightDirection(dir: Direction): Direction {
+  switch (dir) {
+    case "N":
+      return "E";
+    case "E":
+      return "S";
+    case "S":
+      return "W";
+    case "W":
+      return "N";
+  }
+}
+
 /**
- * Compute the screen position { x, y, scale } for a belt item.
+ * Compute the 2:1 isometric screen position { x, y, scale } for a belt item.
+ * Supports straight belts and smooth Bezier interpolation along curve_left / curve_right.
  */
 export function computeBeltItemPosition(
   building: BuildingState,
   item: BeltItem,
   index: number,
   total: number,
-  worldTick: number
+  worldTick: number,
+  curve: BeltCurve = "straight"
 ): { x: number; y: number; scale: number } {
-  const scale = 0.58;
-  const slotSpacing = TILE_SIZE * 0.25;
+  const base = tileToScreen(building.x, building.y);
+  const scale = BELT_ITEM_SCALE;
 
-  const baseX = building.x * TILE_SIZE + TILE_SIZE / 2;
-  const baseY = building.y * TILE_SIZE + TILE_SIZE / 2;
+  const slotSpacing = 0.24;
+  const moveDistance = 0.16;
 
-  let offsetX = 0;
-  let offsetY = 0;
-
+  // Index 0 is the front/leading item
   const positionInLine = index - (total - 1) / 2;
-
-  switch (building.direction) {
-    case "N":
-      offsetY = positionInLine * slotSpacing;
-      break;
-    case "E":
-      offsetX = -positionInLine * slotSpacing;
-      break;
-    case "S":
-      offsetY = -positionInLine * slotSpacing;
-      break;
-    case "W":
-      offsetX = positionInLine * slotSpacing;
-      break;
-  }
-
   const ticksSinceMove = Math.max(0, worldTick - item.movedAtTick);
   const interpolationFactor = Math.min(ticksSinceMove / BELT_MOVE_INTERVAL, 1);
 
-  const moveDistance = TILE_SIZE * 0.15;
-  switch (building.direction) {
-    case "N":
-      offsetY -= interpolationFactor * moveDistance; // N moves up (-Y in Phaser)
-      break;
-    case "E":
-      offsetX += interpolationFactor * moveDistance;
-      break;
-    case "S":
-      offsetY += interpolationFactor * moveDistance; // S moves down (+Y in Phaser)
-      break;
-    case "W":
-      offsetX -= interpolationFactor * moveDistance;
-      break;
+  // Tile-space progress along the belt axis
+  const forwardProgress =
+    -positionInLine * slotSpacing + interpolationFactor * moveDistance;
+
+  const fwd = directionToIsoDelta(building.direction);
+
+  if (curve === "straight") {
+    return {
+      x: base.x + fwd.dx * forwardProgress,
+      y: base.y + fwd.dy * forwardProgress,
+      scale,
+    };
   }
 
+  // Smooth quadratic Bezier matching sampleBeltBezier in sprites/logistics.ts:
+  // p0 = (0, rStart), p1 = (0, 0), p2 = (0.5, 0)
+  const rStart = curve === "curve_left" ? -0.5 : 0.5;
+  const t = Math.max(0, Math.min(1, 0.5 + forwardProgress));
+  const omt = 1 - t;
+  const curveForward = t * t * 0.5;
+  const curveRight = omt * omt * rStart;
+
+  const right = directionToIsoDelta(rightDirection(building.direction));
+
   return {
-    x: baseX + offsetX,
-    y: baseY + offsetY,
+    x: base.x + fwd.dx * curveForward + right.dx * curveRight,
+    y: base.y + fwd.dy * curveForward + right.dy * curveRight,
     scale,
   };
 }
@@ -180,7 +233,7 @@ export function shouldShowStatusOverlay(building: BuildingState): boolean {
 }
 
 // ============================================================================
-// Differential Overlay Helpers
+// Differential Overlay Helpers (STATUS_DEPTH = 2500+)
 // ============================================================================
 
 /**
@@ -197,7 +250,6 @@ export function syncFaultOverlay(
 ): void {
   const key = building.id;
 
-  // If not faulted, remove existing overlay and return
   if (!building.faulted) {
     const existing = faultOverlays.get(key);
     if (existing) {
@@ -216,7 +268,7 @@ export function syncFaultOverlay(
 
   overlay.x = posX;
   overlay.y = posY;
-  overlay.setDepth(502);
+  overlay.setDepth(STATUS_DEPTH + 2);
 
   const blinkPhase = (worldTick % 60) < 30;
   if (!blinkPhase) {
@@ -226,7 +278,7 @@ export function syncFaultOverlay(
 
   overlay.clear();
 
-  const localY = isHub ? -TILE_SIZE : -TILE_SIZE / 2;
+  const localY = isHub ? -48 : -28;
   const localX = 0;
 
   const amberColor = parseInt(SHADING_PALETTE.alertAmber.hex.substring(1), 16);
@@ -249,7 +301,7 @@ export function syncFaultOverlay(
 }
 
 /**
- * Sync depleted overlay for a tile.
+ * Sync depleted overlay for a tile using isometric tileToScreen projection.
  */
 export function syncDepletedOverlay(
   createGraphics: () => Graphics,
@@ -275,9 +327,10 @@ export function syncDepletedOverlay(
     depletedOverlays.set(key, overlay);
   }
 
-  overlay.x = tileX * TILE_SIZE + TILE_SIZE / 2;
-  overlay.y = tileY * TILE_SIZE + TILE_SIZE / 2;
-  overlay.setDepth(500);
+  const pos = tileToScreen(tileX, tileY);
+  overlay.x = pos.x;
+  overlay.y = pos.y;
+  overlay.setDepth(STATUS_DEPTH);
 
   overlay.clear();
 
@@ -285,15 +338,15 @@ export function syncDepletedOverlay(
 
   overlay.lineStyle(3, redColor, 1);
   overlay.beginPath();
-  overlay.moveTo(-6, -6);
-  overlay.lineTo(6, 6);
-  overlay.moveTo(6, -6);
-  overlay.lineTo(-6, 6);
+  overlay.moveTo(-10, -5);
+  overlay.lineTo(10, 5);
+  overlay.moveTo(10, -5);
+  overlay.lineTo(-10, 5);
   overlay.strokePath();
 }
 
 /**
- * Sync status overlay for a building.
+ * Sync status overlay for a building at STATUS_DEPTH + 1 (2501).
  */
 export function syncBuildingStatusOverlay(
   createGraphics: () => Graphics,
@@ -322,7 +375,7 @@ export function syncBuildingStatusOverlay(
 
   overlay.x = posX;
   overlay.y = posY;
-  overlay.setDepth(501);
+  overlay.setDepth(STATUS_DEPTH + 1);
 
   overlay.clear();
 
@@ -339,18 +392,18 @@ export function syncBuildingStatusOverlay(
       const progressRatio = Math.min(building.craftProgress / recipe.craftTicks, 1);
 
       overlay.fillStyle(darkGrayColor, 1);
-      overlay.fillRect(-progressBarWidth / 2, -10, progressBarWidth, progressBarHeight);
+      overlay.fillRect(-progressBarWidth / 2, -16, progressBarWidth, progressBarHeight);
 
       overlay.fillStyle(greenColor, 1);
       overlay.fillRect(
         -progressBarWidth / 2,
-        -10,
+        -16,
         progressBarWidth * progressRatio,
         progressBarHeight
       );
 
       overlay.lineStyle(1, outlineColor, 1);
-      overlay.strokeRect(-progressBarWidth / 2, -10, progressBarWidth, progressBarHeight);
+      overlay.strokeRect(-progressBarWidth / 2, -16, progressBarWidth, progressBarHeight);
     }
   }
 
@@ -370,16 +423,16 @@ export function syncBuildingStatusOverlay(
     const materialColor = parseInt(colorEntry.hex.substring(1), 16);
 
     overlay.fillStyle(materialColor, 1);
-    overlay.fillCircle(8, -6, 3);
+    overlay.fillCircle(9, -10, 3);
     overlay.lineStyle(1, outlineColor, 1);
-    overlay.strokeCircle(8, -6, 3);
+    overlay.strokeCircle(9, -10, 3);
   }
 
   if (building.blockedTicks >= BLOCKED_TICKS_THRESHOLD) {
     overlay.fillStyle(amberColor, 1);
-    overlay.fillCircle(-8, -6, 3);
+    overlay.fillCircle(-9, -10, 3);
     overlay.lineStyle(1, outlineColor, 1);
-    overlay.strokeCircle(-8, -6, 3);
+    overlay.strokeCircle(-9, -10, 3);
   }
 
   if (!building.faulted && building.load >= OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO) {
@@ -404,7 +457,7 @@ export function syncBuildingStatusOverlay(
 }
 
 /**
- * Sync item shadow for a belt item.
+ * Sync item shadow for a belt item (elliptical isometric shadow).
  */
 export function syncItemShadow(
   createGraphics: () => Graphics,
@@ -428,11 +481,299 @@ export function syncItemShadow(
 
   shadow.clear();
 
-  const shadowColor = parseInt(SHADING_PALETTE.dropShadow.hex.substring(1), 16);
+  const shadowColor = parseInt(SC2K_PALETTE.bg.substring(1), 16);
 
   const ellipseRadiusX = 6 * scale;
   const ellipseRadiusY = 3 * scale;
 
-  shadow.fillStyle(shadowColor, 1);
-  shadow.fillEllipse(0, 2, ellipseRadiusX * 2, ellipseRadiusY * 2);
+  shadow.fillStyle(shadowColor, 0.38);
+  shadow.fillEllipse(0, 3, ellipseRadiusX * 2, ellipseRadiusY * 2);
+}
+
+// ============================================================================
+// Lightweight Pooled Particles (Smoke, Steam, Hub Delivery Sparkles)
+// ============================================================================
+
+export type ParticleKind = "smoke" | "steam" | "sparkle";
+
+export interface ParticleSpawnOptions {
+  vx?: number;
+  vy?: number;
+  maxAge?: number;
+  size?: number;
+  color?: number;
+}
+
+interface PooledParticle {
+  active: boolean;
+  kind: ParticleKind;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  age: number;
+  maxAge: number;
+  size: number;
+  color: number;
+  depth: number;
+  graphics: Graphics | null;
+}
+
+const DEFAULT_MAX_PARTICLES = 64;
+
+export class ParticlePool {
+  private readonly createGraphics: (() => Graphics) | null;
+  private readonly maxParticles: number;
+  private readonly pool: PooledParticle[] = [];
+  private lastTickSeen = -1;
+  private lastDeliveryCount = 0;
+
+  constructor(
+    sceneOrFactory: Scene | (() => Graphics),
+    maxParticles: number = DEFAULT_MAX_PARTICLES
+  ) {
+    this.maxParticles = Math.max(1, maxParticles);
+    if (typeof sceneOrFactory === "function") {
+      this.createGraphics = sceneOrFactory;
+    } else {
+      const scene = sceneOrFactory;
+      this.createGraphics = scene.add?.graphics
+        ? () => scene.add.graphics()
+        : null;
+    }
+  }
+
+  /** Number of currently active particles. */
+  getActiveCount(): number {
+    let count = 0;
+    for (const p of this.pool) {
+      if (p.active) count++;
+    }
+    return count;
+  }
+
+  /** Total allocated particle slots (always <= maxParticles). */
+  getPoolSize(): number {
+    return this.pool.length;
+  }
+
+  /** Spawn a single particle into the pool if capacity allows. */
+  spawn(
+    kind: ParticleKind,
+    x: number,
+    y: number,
+    depth: number,
+    options: ParticleSpawnOptions = {}
+  ): boolean {
+    if (!this.createGraphics) return false;
+
+    let slot: PooledParticle | undefined;
+    for (const p of this.pool) {
+      if (!p.active) {
+        slot = p;
+        break;
+      }
+    }
+
+    if (!slot) {
+      if (this.pool.length >= this.maxParticles) {
+        return false;
+      }
+      slot = {
+        active: false,
+        kind,
+        x: 0,
+        y: 0,
+        vx: 0,
+        vy: 0,
+        age: 0,
+        maxAge: 24,
+        size: 3,
+        color: 0xffffff,
+        depth,
+        graphics: this.createGraphics(),
+      };
+      this.pool.push(slot);
+    }
+
+    const defaults = this.getKindDefaults(kind);
+    slot.active = true;
+    slot.kind = kind;
+    slot.x = x;
+    slot.y = y;
+    slot.vx = options.vx ?? defaults.vx;
+    slot.vy = options.vy ?? defaults.vy;
+    slot.age = 0;
+    slot.maxAge = options.maxAge ?? defaults.maxAge;
+    slot.size = options.size ?? defaults.size;
+    slot.color = options.color ?? defaults.color;
+    slot.depth = depth;
+
+    if (slot.graphics) {
+      slot.graphics.x = x;
+      slot.graphics.y = y;
+      slot.graphics.setDepth(depth);
+      slot.graphics.setVisible(true);
+      this.drawParticle(slot);
+    }
+
+    return true;
+  }
+
+  private getKindDefaults(kind: ParticleKind): {
+    vx: number;
+    vy: number;
+    maxAge: number;
+    size: number;
+    color: number;
+  } {
+    switch (kind) {
+      case "smoke":
+        return { vx: 0.25, vy: -0.55, maxAge: 28, size: 3.5, color: 0x858d99 };
+      case "steam":
+        return { vx: 0.15, vy: -0.7, maxAge: 24, size: 3.5, color: 0xdce4ee };
+      case "sparkle":
+        return {
+          vx: 0,
+          vy: -0.45,
+          maxAge: 20,
+          size: 3,
+          color: parseInt(UI_PALETTE.info.hex.substring(1), 16),
+        };
+    }
+  }
+
+  private drawParticle(p: PooledParticle): void {
+    const g = p.graphics;
+    if (!g) return;
+
+    g.clear();
+    const progress = p.maxAge > 0 ? p.age / p.maxAge : 1;
+    const alpha = Math.max(0, 1 - progress);
+
+    if (p.kind === "sparkle") {
+      const r = p.size * (1 - progress * 0.4);
+      g.fillStyle(p.color, alpha);
+      g.fillRect(-r, -1, r * 2, 2);
+      g.fillRect(-1, -r, 2, r * 2);
+      g.fillStyle(0xffffff, alpha);
+      g.fillRect(-1, -1, 2, 2);
+    } else {
+      const radius = p.size * (0.7 + progress * 0.8);
+      g.fillStyle(p.color, alpha * 0.65);
+      g.fillCircle(0, 0, radius);
+    }
+  }
+
+  /** Advance active particles by `stepFrames` and deactivate expired slots. */
+  update(stepFrames: number = 1): void {
+    const dt = Math.max(0, stepFrames);
+    for (const p of this.pool) {
+      if (!p.active) continue;
+      p.age += dt;
+      if (p.age >= p.maxAge) {
+        p.active = false;
+        p.graphics?.clear();
+        p.graphics?.setVisible(false);
+        continue;
+      }
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      if (p.graphics) {
+        p.graphics.x = p.x;
+        p.graphics.y = p.y;
+        this.drawParticle(p);
+      }
+    }
+  }
+
+  /**
+   * Emit smoke, steam, and hub delivery sparkles for the given world state,
+   * and advance existing particles when ticks progress.
+   */
+  emitForWorld(world: WorldState): void {
+    if (!this.createGraphics) return;
+
+    const totalDelivered = Object.values(world.delivered).reduce(
+      (sum, count) => sum + (count ?? 0),
+      0
+    );
+
+    const tickAdvanced =
+      this.lastTickSeen >= 0 && world.tick > this.lastTickSeen;
+    const tickDelta = tickAdvanced
+      ? Math.min(world.tick - this.lastTickSeen, 4)
+      : 1;
+
+    if (this.lastTickSeen !== world.tick) {
+      this.update(tickDelta);
+
+      for (const building of Object.values(world.buildings)) {
+        if (building.faulted) continue;
+
+        if (building.type === "smelter") {
+          const hasInput = Object.values(building.inputBuffer).some(
+            (v) => (v ?? 0) > 0
+          );
+          if ((building.craftProgress > 0 || hasInput) && (world.tick + building.x + building.y) % 12 === 0) {
+            const pos = tileToScreen(building.x, building.y);
+            this.spawn("smoke", pos.x + 7, pos.y - 41, getParticleDepth(building.x, building.y));
+          }
+        } else if (building.type === "coal_generator") {
+          if ((building.fuelTicksRemaining ?? 0) > 0 && (world.tick + building.x + building.y) % 10 === 0) {
+            const pos = tileToScreen(building.x, building.y);
+            const depth = getParticleDepth(building.x, building.y);
+            this.spawn("steam", pos.x - 7, pos.y - 39, depth);
+            this.spawn("steam", pos.x + 7, pos.y - 39, depth);
+          }
+        }
+      }
+
+      if (this.lastTickSeen >= 0 && totalDelivered > this.lastDeliveryCount) {
+        const ox = world.hubOrigin.x;
+        const oy = world.hubOrigin.y;
+        const hubPos = tileToScreen(ox + 0.5, oy + 0.5);
+        const sparkleDepth = getHubDepth(ox, oy) + 2;
+        const offsets = [
+          { dx: -10, dy: -66, vx: -0.25, vy: -0.55 },
+          { dx: 0, dy: -70, vx: 0, vy: -0.65 },
+          { dx: 10, dy: -66, vx: 0.25, vy: -0.55 },
+        ];
+        for (const off of offsets) {
+          this.spawn("sparkle", hubPos.x + off.dx, hubPos.y + off.dy, sparkleDepth, {
+            vx: off.vx,
+            vy: off.vy,
+            color: off.dx === 0 ? 0xffd166 : 0x7fd4ff,
+          });
+        }
+      }
+    }
+
+    this.lastTickSeen = world.tick;
+    this.lastDeliveryCount = totalDelivered;
+  }
+
+  /** Reset active particles and edge caches without destroying pooled Graphics. */
+  reset(): void {
+    for (const p of this.pool) {
+      p.active = false;
+      p.age = 0;
+      p.graphics?.clear();
+      p.graphics?.setVisible(false);
+    }
+    this.lastTickSeen = -1;
+    this.lastDeliveryCount = 0;
+  }
+
+  /** Destroy all pooled Graphics and release memory. */
+  destroy(): void {
+    for (const p of this.pool) {
+      p.graphics?.destroy();
+      p.graphics = null;
+      p.active = false;
+    }
+    this.pool.length = 0;
+    this.lastTickSeen = -1;
+    this.lastDeliveryCount = 0;
+  }
 }

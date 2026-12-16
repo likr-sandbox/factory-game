@@ -1,11 +1,63 @@
-// Placement ghost preview overlay controller
+// Isometric overlay controllers: PlacementGhost, BeltDragPreview, and ModeOverlay
 import type { Scene, GameObjects } from "phaser";
 import type { Direction, BuildingType } from "../sim/types";
+import type { DemolishRect } from "./input";
 import { getBuildingTextureKey } from "./sprites/buildings";
-import { TILE_SIZE } from "./FactoryScene";
+import {
+  tileToScreen,
+  getTileDiamondPoints,
+  screenToTile,
+  directionToIsoDelta,
+  ISO_ORIGIN_X,
+  ISO_ORIGIN_Y,
+  ISO_HALF_W,
+  ISO_HALF_H,
+  OVERLAY_DEPTH,
+  GHOST_DEPTH,
+  WEBMCP_HIGHLIGHT_DEPTH,
+  type Point,
+} from "./iso";
+
+const MAP_GRID_SIZE = 64;
+
+function tileCornerToScreen(tx: number, ty: number): Point {
+  return {
+    x: ISO_ORIGIN_X + (tx - ty) * ISO_HALF_W,
+    y: ISO_ORIGIN_Y + (tx + ty) * ISO_HALF_H,
+  };
+}
+
+function getRectDiamondPoints(
+  x: number,
+  y: number,
+  width: number,
+  height: number
+): [Point, Point, Point, Point] {
+  const w = Math.max(1, width);
+  const h = Math.max(1, height);
+  return [
+    tileCornerToScreen(x, y),
+    tileCornerToScreen(x + w, y),
+    tileCornerToScreen(x + w, y + h),
+    tileCornerToScreen(x, y + h),
+  ];
+}
+
+function tracePolygon(
+  graphics: GameObjects.Graphics,
+  pts: readonly Point[]
+): void {
+  if (pts.length === 0) return;
+  graphics.beginPath();
+  graphics.moveTo(pts[0]!.x, pts[0]!.y);
+  for (let i = 1; i < pts.length; i++) {
+    graphics.lineTo(pts[i]!.x, pts[i]!.y);
+  }
+  graphics.closePath();
+}
 
 /**
- * PlacementGhost manages a semi-transparent preview sprite for building placement
+ * PlacementGhost manages a semi-transparent isometric preview sprite for building placement
  */
 export class PlacementGhost {
   private sprite: GameObjects.Sprite | null = null;
@@ -18,145 +70,100 @@ export class PlacementGhost {
 
   /**
    * Show the placement ghost at the given tile position
-   * @param tileX - X coordinate of the tile
-   * @param tileY - Y coordinate of the tile
-   * @param building - The building type to preview
-   * @param direction - The direction of the building
-   * @param valid - Whether the placement is valid (true = green highlight, false = red highlight)
    */
-  show(tileX: number, tileY: number, building: BuildingType, direction: Direction, valid: boolean = true): void {
+  show(
+    tileX: number,
+    tileY: number,
+    building: BuildingType,
+    direction: Direction,
+    valid: boolean = true
+  ): void {
+    const textureKey = `${getBuildingTextureKey(building, direction, 0)}_ok`;
     if (!this.sprite) {
-      // Create the ghost sprite if it doesn't exist
-      const textureKey = `${getBuildingTextureKey(building, direction, 0)}_ok`;
       this.sprite = this.scene.add.sprite(0, 0, textureKey);
+      this.sprite.setOrigin?.(0.5, 0.75);
       this.sprite.setAlpha(0.5);
-      this.sprite.setDepth(1000); // Above all other objects
+      this.sprite.setDepth(GHOST_DEPTH);
     } else {
-      // Update texture if building type or direction changed
-      const textureKey = `${getBuildingTextureKey(building, direction, 0)}_ok`;
       this.sprite.setTexture(textureKey);
+      this.sprite.setOrigin?.(0.5, 0.75);
+      this.sprite.setDepth(GHOST_DEPTH);
     }
 
-    // Position at center of tile (tileX + 0.5) * TILE_SIZE, (tileY + 0.5) * TILE_SIZE
-    this.sprite.setPosition((tileX + 0.5) * TILE_SIZE, (tileY + 0.5) * TILE_SIZE);
+    const isHub = building === "hub";
+    const screenPos = isHub
+      ? tileToScreen(tileX + 0.5, tileY + 0.5)
+      : tileToScreen(tileX, tileY);
+    this.sprite.setPosition(screenPos.x, screenPos.y);
     this.sprite.setVisible(true);
 
-    // Create or update the highlight frame graphics
     if (!this.graphics) {
       this.graphics = this.scene.add.graphics();
-      this.graphics.setDepth(1001);
+      this.graphics.setDepth(GHOST_DEPTH + 1);
+    } else {
+      this.graphics.setDepth(GHOST_DEPTH + 1);
     }
 
     this.graphics.clear();
-    
-    const x = tileX * TILE_SIZE;
-    const y = tileY * TILE_SIZE;
-    const size = TILE_SIZE;
 
-    // Draw highlight frame based on validity
-    if (valid) {
-      // Green highlight for valid placement
-      this.graphics.lineStyle(2, 0x00FF00, 0.8);
-    } else {
-      // Red highlight for invalid placement
-      this.graphics.lineStyle(2, 0xFF0000, 0.8);
-    }
-    this.graphics.strokeRect(x, y, size, size);
+    const color = valid ? 0x00ff00 : 0xff0000;
+    const diamond = isHub
+      ? getRectDiamondPoints(tileX, tileY, 2, 2)
+      : getTileDiamondPoints(tileX, tileY);
 
-    // Draw direction arrow emphasis
-    this.drawDirectionArrow(direction, x, y, size, valid);
-    
-    // Ensure graphics are visible
+    this.graphics.fillStyle(color, 0.14);
+    tracePolygon(this.graphics, diamond);
+    this.graphics.fillPath?.();
+
+    this.graphics.lineStyle(2, color, 0.85);
+    tracePolygon(this.graphics, diamond);
+    this.graphics.strokePath();
+
+    // Draw isometric direction arrow from footprint center
+    this.drawDirectionArrow(direction, screenPos.x, screenPos.y, valid);
+
     this.graphics.setVisible(true);
   }
 
   /**
-   * Draw an arrow indicating the building's direction
+   * Draw an isometric arrow indicating the building's direction
    */
-  private drawDirectionArrow(direction: Direction, x: number, y: number, size: number, valid: boolean): void {
+  private drawDirectionArrow(
+    direction: Direction,
+    centerX: number,
+    centerY: number,
+    valid: boolean
+  ): void {
     if (!this.graphics) return;
 
-    const centerX = x + size / 2;
-    const centerY = y + size / 2;
-    const arrowSize = size * 0.3;
-    const offset = size * 0.25;
+    const delta = directionToIsoDelta(direction);
+    const len = Math.hypot(delta.dx, delta.dy) || 1;
+    const ux = delta.dx / len;
+    const uy = delta.dy / len;
+    const px = -uy;
+    const py = ux;
 
-    let arrowColor = valid ? 0x00FF00 : 0xFF0000;
-    let alpha = 0.7;
+    const startX = centerX - ux * 6;
+    const startY = centerY - uy * 6;
+    const endX = centerX + ux * 16;
+    const endY = centerY + uy * 16;
 
-    this.graphics.lineStyle(3, arrowColor, alpha);
+    const headLen = 6;
+    const headWidth = 5;
+    const hx1 = endX - ux * headLen + px * headWidth;
+    const hy1 = endY - uy * headLen + py * headWidth;
+    const hx2 = endX - ux * headLen - px * headWidth;
+    const hy2 = endY - uy * headLen - py * headWidth;
+
+    const arrowColor = valid ? 0x00ff00 : 0xff0000;
+    this.graphics.lineStyle(3, arrowColor, 0.85);
     this.graphics.beginPath();
-
-    let startX: number, startY: number, endX: number, endY: number;
-
-    switch (direction) {
-      case "N":
-        startX = centerX;
-        startY = centerY + offset;
-        endX = centerX;
-        endY = centerY - offset - arrowSize;
-        break;
-      case "S":
-        startX = centerX;
-        startY = centerY - offset;
-        endX = centerX;
-        endY = centerY + offset + arrowSize;
-        break;
-      case "W":
-        startX = centerX + offset;
-        startY = centerY;
-        endX = centerX - offset - arrowSize;
-        endY = centerY;
-        break;
-      case "E":
-        startX = centerX - offset;
-        startY = centerY;
-        endX = centerX + offset + arrowSize;
-        endY = centerY;
-        break;
-    }
-
-    // Draw arrow line
     this.graphics.moveTo(startX, startY);
     this.graphics.lineTo(endX, endY);
-
-    // Draw arrowhead
-    const headSize = arrowSize * 0.5;
-    let hx1: number, hy1: number, hx2: number, hy2: number;
-
-    switch (direction) {
-      case "N":
-        hx1 = endX - headSize;
-        hy1 = endY + headSize;
-        hx2 = endX + headSize;
-        hy2 = endY + headSize;
-        break;
-      case "S":
-        hx1 = endX - headSize;
-        hy1 = endY - headSize;
-        hx2 = endX + headSize;
-        hy2 = endY - headSize;
-        break;
-      case "W":
-        hx1 = endX + headSize;
-        hy1 = endY - headSize;
-        hx2 = endX + headSize;
-        hy2 = endY + headSize;
-        break;
-      case "E":
-        hx1 = endX - headSize;
-        hy1 = endY - headSize;
-        hx2 = endX - headSize;
-        hy2 = endY + headSize;
-        break;
-    }
-
     this.graphics.moveTo(endX, endY);
     this.graphics.lineTo(hx1, hy1);
     this.graphics.moveTo(endX, endY);
     this.graphics.lineTo(hx2, hy2);
-    
-    // Stroke the path to actually draw the lines
     this.graphics.strokePath();
   }
 
@@ -174,14 +181,15 @@ export class PlacementGhost {
   }
 
   /**
-   * Update the ghost position and rotation
-   * @param tileX - X coordinate of the tile
-   * @param tileY - Y coordinate of the tile
-   * @param building - The building type to preview
-   * @param direction - The direction of the building
-   * @param valid - Whether the placement is valid
+   * Update the ghost position and direction
    */
-  update(tileX: number, tileY: number, building: BuildingType, direction: Direction, valid: boolean = true): void {
+  update(
+    tileX: number,
+    tileY: number,
+    building: BuildingType,
+    direction: Direction,
+    valid: boolean = true
+  ): void {
     this.show(tileX, tileY, building, direction, valid);
   }
 
@@ -210,8 +218,8 @@ export interface BeltPathTile {
 }
 
 /**
- * BeltDragPreview manages semi-transparent belt ghost sprites during L-shaped belt dragging
- * Shows all path tiles with color-coded validity (green for valid, red for invalid)
+ * BeltDragPreview manages isometric diamond previews for L-shaped belt dragging
+ * and rectangular drag-demolish areas.
  */
 export class BeltDragPreview {
   private graphics: GameObjects.Graphics | null = null;
@@ -221,48 +229,91 @@ export class BeltDragPreview {
     this.scene = scene;
   }
 
-  /**
-   * Show the belt drag preview along the L-shaped path from start to end
-   * @param startX - Starting X coordinate
-   * @param startY - Starting Y coordinate
-   * @param endX - Ending X coordinate
-   * @param endY - Ending Y coordinate
-   * @param path - Array of path tiles with validity info (from computeBeltPreviewPath)
-   */
-  show(startX: number, startY: number, endX: number, endY: number, path: BeltPathTile[]): void {
+  private ensureGraphics(): GameObjects.Graphics {
     if (!this.graphics) {
       this.graphics = this.scene.add.graphics();
-      this.graphics.setDepth(1000);
+      this.graphics.setDepth(OVERLAY_DEPTH + 10);
+    } else {
+      this.graphics.setDepth(OVERLAY_DEPTH + 10);
     }
-
-    this.graphics.clear();
-
-    // Draw each tile in the path
-    for (const tile of path) {
-      const x = tile.x * TILE_SIZE;
-      const y = tile.y * TILE_SIZE;
-      const size = TILE_SIZE;
-
-      if (tile.valid) {
-        // Semi-transparent green belt ghost for valid tiles
-        this.graphics.fillStyle(0x00FF00, 0.2);
-        this.graphics.fillRect(x + 4, y + 12, size - 8, 8); // Belt-like shape
-        this.graphics.lineStyle(2, 0x00FF00, 0.5);
-        this.graphics.strokeRect(x, y, size, size);
-      } else {
-        // Semi-transparent red belt ghost for invalid tiles
-        this.graphics.fillStyle(0xFF0000, 0.2);
-        this.graphics.fillRect(x + 4, y + 12, size - 8, 8); // Belt-like shape
-        this.graphics.lineStyle(2, 0xFF0000, 0.5);
-        this.graphics.strokeRect(x, y, size, size);
-      }
-    }
-
-    this.graphics.setVisible(true);
+    return this.graphics;
   }
 
   /**
-   * Hide the belt drag preview
+   * Show the belt drag preview along the L-shaped path from start to end
+   */
+  show(
+    _startX: number,
+    _startY: number,
+    _endX: number,
+    _endY: number,
+    path: BeltPathTile[]
+  ): void {
+    const g = this.ensureGraphics();
+    g.clear();
+
+    for (const tile of path) {
+      const diamond = getTileDiamondPoints(tile.x, tile.y);
+      const color = tile.valid ? 0x00ff00 : 0xff0000;
+
+      g.fillStyle(color, 0.24);
+      tracePolygon(g, diamond);
+      g.fillPath?.();
+
+      g.lineStyle(2, color, 0.65);
+      tracePolygon(g, diamond);
+      g.strokePath();
+    }
+
+    g.setVisible(true);
+  }
+
+  /**
+   * Show rectangular drag-demolish preview in isometric tile diamonds
+   */
+  showDemolishRect(rect: DemolishRect): void {
+    if (rect.width <= 0 || rect.height <= 0) {
+      this.hide();
+      return;
+    }
+
+    const g = this.ensureGraphics();
+    g.clear();
+
+    const startX = Math.max(0, rect.x);
+    const startY = Math.max(0, rect.y);
+    const endX = Math.min(MAP_GRID_SIZE - 1, rect.x + rect.width - 1);
+    const endY = Math.min(MAP_GRID_SIZE - 1, rect.y + rect.height - 1);
+
+    for (let ty = startY; ty <= endY; ty++) {
+      for (let tx = startX; tx <= endX; tx++) {
+        const diamond = getTileDiamondPoints(tx, ty);
+        g.fillStyle(0xff0000, 0.22);
+        tracePolygon(g, diamond);
+        g.fillPath?.();
+
+        g.lineStyle(1, 0xff0000, 0.5);
+        tracePolygon(g, diamond);
+        g.strokePath();
+      }
+    }
+
+    // Crisp outer boundary around entire demolish rectangle
+    const outerDiamond = getRectDiamondPoints(
+      rect.x,
+      rect.y,
+      rect.width,
+      rect.height
+    );
+    g.lineStyle(2, 0xff0000, 0.9);
+    tracePolygon(g, outerDiamond);
+    g.strokePath();
+
+    g.setVisible(true);
+  }
+
+  /**
+   * Hide the drag preview
    */
   hide(): void {
     if (this.graphics) {
@@ -283,29 +334,45 @@ export class BeltDragPreview {
 }
 
 /**
- * ModeOverlay manages mode-specific visual overlays:
- * - 32x32 tile grid in place/demolish modes
- * - Red dashed frame for demolish hover
- * - Cyan frame for inspect selection
+ * ModeOverlay manages mode-specific isometric visual overlays:
+ * - camera.worldView-culled isometric tile diamond grid (OVERLAY_DEPTH = 2000)
+ * - Red dashed isometric diamond for demolish hover
+ * - Cyan solid isometric diamond for inspect selection
+ * - WebMCP AI target highlight (WEBMCP_HIGHLIGHT_DEPTH = 2800) with timestamp expiry
  */
 export class ModeOverlay {
   private graphics: GameObjects.Graphics | null = null;
+  private highlightGraphics: GameObjects.Graphics | null = null;
   private scene: Scene;
   private mode: "place" | "pan" | "demolish" | "inspect" = "place";
   private hoveredTile: { x: number; y: number } | null = null;
   private selectedTile: { x: number; y: number } | null = null;
   private lastViewportKey: string | null = null;
   private isHidden = false;
+  private activeHighlight: {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    expiresAt: number;
+  } | null = null;
 
   constructor(scene: Scene) {
     this.scene = scene;
   }
 
-  private isGridMode(mode: "place" | "pan" | "demolish" | "inspect" = this.mode): boolean {
+  private isGridMode(
+    mode: "place" | "pan" | "demolish" | "inspect" = this.mode
+  ): boolean {
     return mode === "place" || mode === "pan" || mode === "demolish";
   }
 
-  private getGridBounds(): { left: number; top: number; right: number; bottom: number } | null {
+  private getGridBounds(): {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+  } | null {
     const camera = this.scene.cameras?.main as
       | {
           scrollX: number;
@@ -313,10 +380,22 @@ export class ModeOverlay {
           width: number;
           height: number;
           zoom?: number;
-          worldView?: { x: number; y: number; right: number; bottom: number; width: number; height: number };
+          worldView?: {
+            x: number;
+            y: number;
+            right: number;
+            bottom: number;
+            width: number;
+            height: number;
+          };
         }
       | undefined;
     if (!camera) return null;
+
+    let minWx: number;
+    let minWy: number;
+    let maxWx: number;
+    let maxWy: number;
 
     const wv = camera.worldView;
     if (
@@ -326,20 +405,42 @@ export class ModeOverlay {
       wv.width > 0 &&
       wv.height > 0
     ) {
-      return {
-        left: Math.floor(wv.x / TILE_SIZE),
-        top: Math.floor(wv.y / TILE_SIZE),
-        right: Math.ceil(wv.right / TILE_SIZE),
-        bottom: Math.ceil(wv.bottom / TILE_SIZE),
-      };
+      minWx = wv.x;
+      minWy = wv.y;
+      maxWx = wv.right;
+      maxWy = wv.bottom;
+    } else {
+      const zoom = camera.zoom || 1;
+      minWx = camera.scrollX;
+      minWy = camera.scrollY;
+      maxWx = camera.scrollX + camera.width / zoom;
+      maxWy = camera.scrollY + camera.height / zoom;
     }
 
-    const zoom = camera.zoom || 1;
+    const corners = [
+      screenToTile(minWx, minWy),
+      screenToTile(maxWx, minWy),
+      screenToTile(maxWx, maxWy),
+      screenToTile(minWx, maxWy),
+    ];
+
+    let minTx = Infinity;
+    let maxTx = -Infinity;
+    let minTy = Infinity;
+    let maxTy = -Infinity;
+
+    for (const c of corners) {
+      if (c.x < minTx) minTx = c.x;
+      if (c.x > maxTx) maxTx = c.x;
+      if (c.y < minTy) minTy = c.y;
+      if (c.y > maxTy) maxTy = c.y;
+    }
+
     return {
-      left: Math.floor(camera.scrollX / TILE_SIZE),
-      top: Math.floor(camera.scrollY / TILE_SIZE),
-      right: Math.ceil((camera.scrollX + camera.width / zoom) / TILE_SIZE),
-      bottom: Math.ceil((camera.scrollY + camera.height / zoom) / TILE_SIZE),
+      left: minTx,
+      top: minTy,
+      right: maxTx + 1,
+      bottom: maxTy + 1,
     };
   }
 
@@ -361,7 +462,6 @@ export class ModeOverlay {
 
   /**
    * Set the current input mode and update overlay accordingly
-   * @param mode - The input mode ("place", "pan", "demolish", or "inspect")
    */
   setMode(mode: "place" | "pan" | "demolish" | "inspect"): void {
     const modeUnchanged = this.mode === mode;
@@ -369,7 +469,6 @@ export class ModeOverlay {
       return;
     }
     this.mode = mode;
-    // Clear demolish hover when switching away from demolish mode
     if (this.mode !== "demolish") {
       this.hoveredTile = null;
     }
@@ -378,8 +477,6 @@ export class ModeOverlay {
 
   /**
    * Update the hovered tile for demolish mode
-   * @param x - X coordinate of hovered tile (null to clear)
-   * @param y - Y coordinate of hovered tile
    */
   setHoveredTile(x: number | null, y: number | null): void {
     const nextHovered = x === null || y === null ? null : { x, y };
@@ -398,8 +495,6 @@ export class ModeOverlay {
 
   /**
    * Update the selected tile for inspect mode
-   * @param x - X coordinate of selected tile (null to clear)
-   * @param y - Y coordinate of selected tile
    */
   setSelectedTile(x: number | null, y: number | null): void {
     const nextSelected = x === null || y === null ? null : { x, y };
@@ -417,39 +512,141 @@ export class ModeOverlay {
   }
 
   /**
+   * Highlight a single tile for WebMCP tool feedback (WEBMCP_HIGHLIGHT_DEPTH = 2800)
+   */
+  highlightTile(
+    x: number,
+    y: number,
+    durationMs: number = 1500,
+    nowMs: number = Date.now()
+  ): void {
+    this.highlightRect(x, y, 1, 1, durationMs, nowMs);
+  }
+
+  /**
+   * Highlight a rectangular tile area for WebMCP tool feedback (WEBMCP_HIGHLIGHT_DEPTH = 2800)
+   */
+  highlightRect(
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    durationMs: number = 1500,
+    nowMs: number = Date.now()
+  ): void {
+    const w = Math.max(1, width);
+    const h = Math.max(1, height);
+    const ttl = Math.max(1, durationMs);
+    this.activeHighlight = {
+      x,
+      y,
+      width: w,
+      height: h,
+      expiresAt: nowMs + ttl,
+    };
+
+    if (!this.highlightGraphics) {
+      this.highlightGraphics = this.scene.add.graphics();
+    }
+    this.highlightGraphics.setDepth(WEBMCP_HIGHLIGHT_DEPTH);
+    this.drawWebMcpHighlight();
+
+    // Optional Phaser timer cleanup when running inside Phaser scene; never required in headless tests
+    const timeApi = (
+      this.scene as {
+        time?: { delayedCall?: (delay: number, cb: () => void) => unknown };
+      }
+    ).time;
+    timeApi?.delayedCall?.(ttl + 16, () => {
+      this.updateHighlight(Date.now());
+    });
+  }
+
+  /**
+   * Clear WebMCP highlight if timestamp has expired
+   */
+  updateHighlight(nowMs: number = Date.now()): void {
+    if (!this.activeHighlight) return;
+    if (nowMs >= this.activeHighlight.expiresAt) {
+      this.clearHighlight();
+    }
+  }
+
+  /**
+   * Immediately clear the WebMCP highlight graphics
+   */
+  clearHighlight(): void {
+    this.activeHighlight = null;
+    if (this.highlightGraphics) {
+      this.highlightGraphics.clear();
+      this.highlightGraphics.setVisible(false);
+    }
+  }
+
+  private drawWebMcpHighlight(): void {
+    if (!this.highlightGraphics || !this.activeHighlight) return;
+
+    const { x, y, width, height } = this.activeHighlight;
+    const diamond = getRectDiamondPoints(x, y, width, height);
+
+    this.highlightGraphics.clear();
+    this.highlightGraphics.fillStyle(0x00e5ff, 0.18);
+    tracePolygon(this.highlightGraphics, diamond);
+    this.highlightGraphics.fillPath?.();
+
+    this.highlightGraphics.lineStyle(3, 0x00e5ff, 0.95);
+    tracePolygon(this.highlightGraphics, diamond);
+    this.highlightGraphics.strokePath();
+
+    // Inner accent ring
+    this.highlightGraphics.lineStyle(1, 0xffd166, 0.85);
+    const inset = 2;
+    const inner: [Point, Point, Point, Point] = [
+      { x: diamond[0].x, y: diamond[0].y + inset },
+      { x: diamond[1].x - inset * 2, y: diamond[1].y },
+      { x: diamond[2].x, y: diamond[2].y - inset },
+      { x: diamond[3].x + inset * 2, y: diamond[3].y },
+    ];
+    tracePolygon(this.highlightGraphics, inner);
+    this.highlightGraphics.strokePath();
+
+    this.highlightGraphics.setVisible(true);
+  }
+
+  /**
    * Draw or update all overlays based on current mode and state
    */
   private update(): void {
     if (!this.graphics) {
       this.graphics = this.scene.add.graphics();
-      this.graphics.setDepth(1002);
+      this.graphics.setDepth(OVERLAY_DEPTH);
+    } else {
+      this.graphics.setDepth(OVERLAY_DEPTH);
     }
 
     this.graphics.clear();
     this.isHidden = false;
 
-    // Always draw the tile grid in place, pan, and demolish modes
     if (this.isGridMode()) {
       this.drawGrid();
     } else {
       this.lastViewportKey = null;
     }
 
-    // Draw demolish hover frame
     if (this.mode === "demolish" && this.hoveredTile) {
       this.drawDemolishHover(this.hoveredTile.x, this.hoveredTile.y);
     }
 
-    // Draw inspect selection frame
     if (this.mode === "inspect" && this.selectedTile) {
       this.drawInspectSelection(this.selectedTile.x, this.selectedTile.y);
     }
 
+    this.updateHighlight();
     this.graphics.setVisible(true);
   }
 
   /**
-   * Draw a thin 32x32 tile grid across the visible area
+   * Draw a camera.worldView-culled isometric diamond grid across the visible 64x64 map area
    */
   private drawGrid(): void {
     if (!this.graphics) return;
@@ -457,80 +654,74 @@ export class ModeOverlay {
     const bounds = this.getGridBounds();
     if (!bounds) return;
 
-    const { left, top, right, bottom } = bounds;
-    this.lastViewportKey = `${left},${top},${right},${bottom}`;
+    this.lastViewportKey = `${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}`;
 
-    this.graphics.lineStyle(1, 0xFFFFFF, 0.15);
+    const minTx = Math.max(0, bounds.left);
+    const maxTx = Math.min(MAP_GRID_SIZE, bounds.right);
+    const minTy = Math.max(0, bounds.top);
+    const maxTy = Math.min(MAP_GRID_SIZE, bounds.bottom);
+
+    if (minTx >= maxTx || minTy >= maxTy) {
+      return;
+    }
+
+    this.graphics.lineStyle(1, 0xffffff, 0.15);
     this.graphics.beginPath();
 
-    // Draw vertical lines
-    for (let x = left; x <= right; x++) {
-      const px = x * TILE_SIZE;
-      this.graphics.moveTo(px, top * TILE_SIZE);
-      this.graphics.lineTo(px, bottom * TILE_SIZE);
+    // Lines along constant tx (NW -> SE / NE -> SW grid axes)
+    for (let tx = minTx; tx <= maxTx; tx++) {
+      const start = tileCornerToScreen(tx, minTy);
+      const end = tileCornerToScreen(tx, maxTy);
+      this.graphics.moveTo(start.x, start.y);
+      this.graphics.lineTo(end.x, end.y);
     }
 
-    // Draw horizontal lines
-    for (let y = top; y <= bottom; y++) {
-      const py = y * TILE_SIZE;
-      this.graphics.moveTo(left * TILE_SIZE, py);
-      this.graphics.lineTo(right * TILE_SIZE, py);
+    // Lines along constant ty
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      const start = tileCornerToScreen(minTx, ty);
+      const end = tileCornerToScreen(maxTx, ty);
+      this.graphics.moveTo(start.x, start.y);
+      this.graphics.lineTo(end.x, end.y);
     }
-    
+
     this.graphics.strokePath();
   }
 
   /**
-   * Draw a red dashed frame around the hovered tile in demolish mode
+   * Draw a red dashed isometric diamond around the hovered tile in demolish mode
    */
   private drawDemolishHover(x: number, y: number): void {
     if (!this.graphics) return;
 
-    const px = x * TILE_SIZE;
-    const py = y * TILE_SIZE;
-    const size = TILE_SIZE;
-
-    // Red dashed frame - manually draw dashes
-    this.graphics.lineStyle(2, 0xFF0000, 0.8);
+    const diamond = getTileDiamondPoints(x, y);
+    this.graphics.lineStyle(2, 0xff0000, 0.85);
     this.graphics.beginPath();
 
-    // Top edge
-    for (let i = 0; i < size; i += 8) {
-      this.graphics.moveTo(px + i, py);
-      this.graphics.lineTo(px + i + 4, py);
+    const segments = 4;
+    for (let edge = 0; edge < 4; edge++) {
+      const a = diamond[edge]!;
+      const b = diamond[(edge + 1) % 4]!;
+      for (let s = 0; s < segments; s++) {
+        const t0 = s / segments;
+        const t1 = (s + 0.55) / segments;
+        this.graphics.moveTo(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0);
+        this.graphics.lineTo(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1);
+      }
     }
-    // Bottom edge
-    for (let i = 0; i < size; i += 8) {
-      this.graphics.moveTo(px + i, py + size);
-      this.graphics.lineTo(px + i + 4, py + size);
-    }
-    // Left edge
-    for (let i = 0; i < size; i += 8) {
-      this.graphics.moveTo(px, py + i);
-      this.graphics.lineTo(px, py + i + 4);
-    }
-    // Right edge
-    for (let i = 0; i < size; i += 8) {
-      this.graphics.moveTo(px + size, py + i);
-      this.graphics.lineTo(px + size, py + i + 4);
-    }
-    
+
     this.graphics.strokePath();
   }
 
   /**
-   * Draw a cyan solid frame around the selected tile in inspect mode
+   * Draw a cyan solid isometric diamond around the selected tile in inspect mode
    */
   private drawInspectSelection(x: number, y: number): void {
     if (!this.graphics) return;
 
-    const px = x * TILE_SIZE;
-    const py = y * TILE_SIZE;
-    const size = TILE_SIZE;
-
-    // Cyan solid frame
-    this.graphics.lineStyle(3, 0x00FFFF, 0.9);
-    this.graphics.strokeRect(px, py, size, size);
+    const diamond = getTileDiamondPoints(x, y);
+    this.graphics.lineStyle(3, 0x00ffff, 0.9);
+    tracePolygon(this.graphics, diamond);
+    this.graphics.strokePath();
   }
 
   /**
@@ -541,18 +732,24 @@ export class ModeOverlay {
       this.graphics.clear();
       this.graphics.setVisible(false);
     }
+    this.clearHighlight();
     this.isHidden = true;
     this.lastViewportKey = null;
   }
 
   /**
-   * Destroy the graphics object
+   * Destroy the graphics objects
    */
   destroy(): void {
     if (this.graphics) {
       this.graphics.destroy();
       this.graphics = null;
     }
+    if (this.highlightGraphics) {
+      this.highlightGraphics.destroy();
+      this.highlightGraphics = null;
+    }
+    this.activeHighlight = null;
     this.isHidden = false;
     this.lastViewportKey = null;
   }

@@ -22,7 +22,8 @@ describe("createPhaserConfig", () => {
     expect(config.roundPixels).toBe(true);
     expect(config.antialias).toBe(false);
     expect(config.parent).toBe("game-container");
-    expect(config.backgroundColor).toBe("#1a1a2e");
+    expect(config.backgroundColor).toBe("#141923");
+    expect("physics" in config).toBe(false);
     expect(config.type).toBe(1);
   });
 
@@ -91,9 +92,15 @@ describe("FactoryScene.syncWorld sprite tracking", () => {
     scene.add = {
       sprite: vi.fn((_: number, __: number, texture: string) => {
         spriteCalls.push({ texture });
-        return { setDepth: vi.fn(), setName: vi.fn(), destroy: vi.fn(), setScale: vi.fn(), setPosition: vi.fn(), setTexture: vi.fn() };
+        const s = { setDepth: vi.fn(), setName: vi.fn(), destroy: vi.fn(), setScale: vi.fn(), setPosition: vi.fn(), setTexture: vi.fn(), setOrigin: vi.fn(), setAlpha: vi.fn() };
+        s.setDepth.mockReturnValue(s); s.setOrigin.mockReturnValue(s); s.setAlpha.mockReturnValue(s); s.setScale.mockReturnValue(s);
+        return s;
       }),
-      image: vi.fn(() => ({ setDepth: vi.fn(), destroy: vi.fn() })),
+      image: vi.fn(() => {
+        const im = { setDepth: vi.fn(), setOrigin: vi.fn(), destroy: vi.fn() };
+        im.setDepth.mockReturnValue(im); im.setOrigin.mockReturnValue(im);
+        return im;
+      }),
       graphics: vi.fn(() => mockGraphics),
     } as unknown as typeof scene.add;
     scene.children = { list: [] } as unknown as typeof scene.children;
@@ -145,15 +152,23 @@ describe("FactoryScene.syncWorld sprite tracking", () => {
     scene.add = {
       sprite: vi.fn((x: number, y: number, texture: string) => {
         spriteCreateCalls.push({ x, y, texture });
-        return {
+        const s = {
           setDepth: vi.fn(),
           destroy: vi.fn(() => { destroyCount.value++; }),
           setScale: vi.fn(),
           setPosition: vi.fn(),
           setTexture: vi.fn(),
+          setOrigin: vi.fn(),
+          setAlpha: vi.fn(),
         };
+        s.setDepth.mockReturnValue(s); s.setOrigin.mockReturnValue(s); s.setAlpha.mockReturnValue(s); s.setScale.mockReturnValue(s);
+        return s;
       }),
-      image: vi.fn(() => ({ setDepth: vi.fn(), destroy: vi.fn() })),
+      image: vi.fn(() => {
+        const im = { setDepth: vi.fn(), setOrigin: vi.fn(), destroy: vi.fn() };
+        im.setDepth.mockReturnValue(im); im.setOrigin.mockReturnValue(im);
+        return im;
+      }),
       graphics: vi.fn(() => mockGraphics),
     } as unknown as typeof scene.add;
     scene.children = { list: [] } as unknown as typeof scene.children;
@@ -220,11 +235,15 @@ describe("FactoryScene.renderTerrainTilemap", () => {
     scene.add = {
       image: vi.fn((_: number, __: number, texture: string) => {
         imagesCreated.push(texture);
-        return { setDepth: vi.fn(), destroy: vi.fn() };
+        const im = { setDepth: vi.fn(), setOrigin: vi.fn(), destroy: vi.fn() };
+        im.setDepth.mockReturnValue(im); im.setOrigin.mockReturnValue(im);
+        return im;
       }),
       sprite: vi.fn((_: number, __: number, texture: string) => {
         spritesCreated.push(texture);
-        return { setDepth: vi.fn((d: number) => { setDepthCalls.push(d); }), destroy: vi.fn(), setScale: vi.fn(), setPosition: vi.fn(), setTexture: vi.fn() };
+        const s = { setDepth: vi.fn((d: number) => { setDepthCalls.push(d); return s; }), destroy: vi.fn(), setScale: vi.fn(), setPosition: vi.fn(), setTexture: vi.fn(), setOrigin: vi.fn(), setAlpha: vi.fn() };
+        s.setOrigin.mockReturnValue(s); s.setAlpha.mockReturnValue(s);
+        return s;
       }),
       graphics: vi.fn(() => mockGraphics),
     } as unknown as typeof scene.add;
@@ -258,7 +277,8 @@ describe("FactoryScene.renderTerrainTilemap", () => {
     expect(imagesCreated.some((t: string) => t.startsWith("edge:"))).toBe(true);
     
     expect(spritesCreated).toEqual(expect.arrayContaining(["deposit:iron_ore:seed:0:stage:rich", "deposit:coal:seed:0:stage:rich", "deposit:copper_ore:seed:0:stage:rich"]));
-    expect(setDepthCalls.filter((d) => d === 0.5).length).toBe(3);
+    // Deposits use getDepositDepth(x, y) = 300 + x + y -> (2,0)=302, (0,1)=301, (3,1)=304
+    expect(setDepthCalls.filter((d) => d >= 300)).toEqual([302, 301, 304]);
   });
 
   it("should fallback to grass-only grid when world is not bound", () => {
@@ -286,8 +306,17 @@ describe("FactoryScene.renderTerrainTilemap", () => {
       destroy: vi.fn(),
     };
     scene.add = {
-      image: vi.fn((_: number, __: number, texture: string) => { imagesCreated.push(texture); return { setDepth: vi.fn(), destroy: vi.fn() }; }),
-      sprite: vi.fn(() => ({ setDepth: vi.fn(), destroy: vi.fn(), setScale: vi.fn(), setPosition: vi.fn(), setTexture: vi.fn() })),
+      image: vi.fn((_: number, __: number, texture: string) => {
+        imagesCreated.push(texture);
+        const im = { setDepth: vi.fn(), setOrigin: vi.fn(), destroy: vi.fn() };
+        im.setDepth.mockReturnValue(im); im.setOrigin.mockReturnValue(im);
+        return im;
+      }),
+      sprite: vi.fn(() => {
+        const s = { setDepth: vi.fn(), setOrigin: vi.fn(), setAlpha: vi.fn(), destroy: vi.fn(), setScale: vi.fn(), setPosition: vi.fn(), setTexture: vi.fn() };
+        s.setDepth.mockReturnValue(s); s.setOrigin.mockReturnValue(s);
+        return s;
+      }),
       graphics: vi.fn(() => mockGraphics),
     } as unknown as typeof scene.add;
     scene.children = { list: [] } as unknown as typeof scene.children;

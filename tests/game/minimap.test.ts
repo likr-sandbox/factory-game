@@ -2,6 +2,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { WorldState, Tile, BuildingState } from "../../src/sim/types";
 import {
   mountMinimap,
+  tileToMinimap,
+  minimapToTile,
   MINIMAP_SIZE,
   MAP_SIZE,
   TILE_SCALE,
@@ -110,6 +112,29 @@ class StubRenderingContext2D {
   setLineDash(dash: number[]): void {
     this.commands.push(`setLineDash([${dash.join(",")}])`);
   }
+
+  closePath(): void {
+    this.commands.push("closePath");
+  }
+
+  moveTo(x: number, y: number): void {
+    this.commands.push(`moveTo(${x},${y})`);
+  }
+
+  lineTo(x: number, y: number): void {
+    this.commands.push(`lineTo(${x},${y})`);
+  }
+
+  fillText(text: string, x: number, y: number): void {
+    this.commands.push(`fillText(${text},${x},${y})`);
+  }
+
+  drawImage(): void {
+    this.commands.push("drawImage");
+  }
+
+  save(): void {}
+  restore(): void {}
 }
 
 class StubElement {
@@ -576,21 +601,21 @@ describe("Minimap Destroy", () => {
 describe("Minimap Palette Integration", () => {
   it("should use TERRAIN_PALETTE colors for terrain rendering", () => {
     const expectedColors = Object.values(TERRAIN_PALETTE).map((p) => p.hex);
-    expect(expectedColors).toContain("#3F6238"); // grass
-    expect(expectedColors).toContain("#5A6068"); // rock
-    expect(expectedColors).toContain("#245B7A"); // water
+    expect(expectedColors).toContain("#638C3D"); // grass
+    expect(expectedColors).toContain("#747C86"); // rock
+    expect(expectedColors).toContain("#2E6EA3"); // water
   });
 
   it("should use DEPOSIT_PALETTE colors for deposit rendering", () => {
-    expect(DEPOSIT_PALETTE.iron_ore.hex).toBe("#4A5F6F");
-    expect(DEPOSIT_PALETTE.copper_ore.hex).toBe("#B85C38");
+    expect(DEPOSIT_PALETTE.iron_ore.hex).toBe("#4A657A");
+    expect(DEPOSIT_PALETTE.copper_ore.hex).toBe("#C25E34");
     expect(DEPOSIT_PALETTE.coal.hex).toBe("#1C1F24");
-    expect(DEPOSIT_PALETTE.silica_sand.hex).toBe("#E5D4A8");
+    expect(DEPOSIT_PALETTE.silica_sand.hex).toBe("#E6D3A3");
   });
 
   it("should use BUILDING_PALETTE colors for building rendering", () => {
-    expect(BUILDING_PALETTE.miner.hex).toBe("#3B5998");
-    expect(BUILDING_PALETTE.hub.hex).toBe("#8B0000");
+    expect(BUILDING_PALETTE.miner.hex).toBe("#3A649C");
+    expect(BUILDING_PALETTE.hub.hex).toBe("#9E3430");
   });
 });
 
@@ -1095,17 +1120,53 @@ describe("Scaled Bounding Rect Coordinate Calculation", () => {
     const canvas = minimapContainer.children[1] as unknown as StubCanvas;
     canvas.boundingRect = { left: 100, top: 50, right: 228, bottom: 178, width: 128, height: 128 };
 
-    // Click 20px inside canvas -> canvasPos (20, 20) -> tile (10, 10)
-    canvas.dispatchEvent("pointerdown", { target: canvas, clientX: 120, clientY: 70 });
+    // Click center of tile (10, 10) in 45° rotated diamond minimap + 0.5 tile offset so Math.floor -> (10, 10)
+    const pt10 = tileToMinimap(10.5, 10.5);
+    canvas.dispatchEvent("pointerdown", { target: canvas, clientX: 100 + pt10.x, clientY: 50 + pt10.y });
     expect(onNavigateMock).toHaveBeenCalledWith(10, 10);
 
-    // Also verify scaled CSS rect (64x64 at offset 200, 100): click 16px inside -> 32px internal -> tile (16, 16)
+    // Also verify scaled CSS rect (64x64 at offset 200, 100)
     onNavigateMock.mockClear();
+    const pt16 = tileToMinimap(16.5, 16.5);
     canvas.boundingRect = { left: 200, top: 100, right: 264, bottom: 164, width: 64, height: 64 };
-    canvas.dispatchEvent("mousedown", { target: canvas, clientX: 216, clientY: 116 });
+    canvas.dispatchEvent("mousedown", { target: canvas, clientX: 200 + pt16.x * 0.5, clientY: 100 + pt16.y * 0.5 });
     expect(onNavigateMock).toHaveBeenCalledWith(16, 16);
 
     api.destroy();
+  });
+
+  it("supports 45° diamond tileToMinimap/minimapToTile round-trip, N/E/S/W compass, offscreen cache reuse, and rotated camera viewport", () => {
+    for (const [tx, ty] of [[0, 0], [63, 0], [0, 63], [63, 63], [31, 31], [12, 45]] as const) {
+      const p = tileToMinimap(tx + 0.5, ty + 0.5);
+      expect(minimapToTile(p.x, p.y)).toEqual({ x: tx, y: ty });
+    }
+
+    const doc = container.ownerDocument;
+    const createSpy = vi.spyOn(doc, "createElement");
+    const world = createTestWorld();
+    const api = mountMinimap(container as unknown as HTMLElement, { visible: true });
+    const canvas = (container.children[0] as StubElement).children[1] as unknown as StubCanvas;
+    const ctx = canvas.getContext("2d")!;
+
+    api.update(world, {
+      left: 20, top: 20, width: 20, height: 20,
+      corners: [{ x: 25, y: 20 }, { x: 40, y: 30 }, { x: 30, y: 40 }, { x: 15, y: 30 }],
+    });
+    const canvasCreationsFirst = createSpy.mock.calls.filter((c) => c[0] === "canvas").length;
+    expect(ctx.commands.some((c) => c.startsWith("fillText(N,"))).toBe(true);
+    expect(ctx.commands.some((c) => c.startsWith("fillText(E,"))).toBe(true);
+    expect(ctx.commands.some((c) => c.startsWith("fillText(S,"))).toBe(true);
+    expect(ctx.commands.some((c) => c.startsWith("fillText(W,"))).toBe(true);
+    expect(ctx.commands).toContain("drawImage");
+    expect(ctx.commands.some((c) => c.startsWith("lineTo("))).toBe(true);
+
+    // Second update on unchanged terrain/deposits reuses offscreen cache (no new canvas allocation)
+    createSpy.mockClear();
+    api.update(world);
+    expect(createSpy.mock.calls.filter((c) => c[0] === "canvas")).toHaveLength(0);
+
+    api.destroy();
+    void canvasCreationsFirst;
   });
 
   it("skips redraw while collapsed and immediately renders on first toggle click when initialCollapsed is true", () => {

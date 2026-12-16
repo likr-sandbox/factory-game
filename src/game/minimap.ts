@@ -1,16 +1,20 @@
-// Minimap module for 64x64 map visualization on 128x128px canvas
-// Renders terrain, deposits, buildings, hub, and camera view rectangle
+// Minimap module for 45-degree rotated isometric diamond visualization on 128x128px canvas
+// Matches iso orientation: N=top-right, E=bottom-right, S=bottom-left, W=top-left
 
-import type { WorldState, Tile, BuildingState, TerrainType } from "../sim/types";
-import { TERRAIN_PALETTE, DEPOSIT_PALETTE, BUILDING_PALETTE } from "./palette";
+import type { WorldState, Tile, BuildingState } from "../sim/types";
+import type { Point } from "./iso";
+import { TERRAIN_PALETTE, DEPOSIT_PALETTE, BUILDING_PALETTE, SC2K_PALETTE } from "./palette";
 
 // ============================================================================
 // Constants
 // ============================================================================
 
 export const MINIMAP_SIZE = 128; // Canvas size in pixels
+export const MINIMAP_CENTER_X = 64;
+export const MINIMAP_TOP_Y = 8;
+export const MINIMAP_SCALE = 56 / 64; // 0.875 px per tile-axis unit
 export const MAP_SIZE = 64; // World map size (64x64 tiles)
-export const TILE_SCALE = MINIMAP_SIZE / MAP_SIZE; // 2 pixels per tile
+export const TILE_SCALE = MINIMAP_SIZE / MAP_SIZE; // Legacy 2px constant preserved for compatibility
 
 // Hub is 2x2 tiles
 export const HUB_SIZE = 2;
@@ -18,6 +22,43 @@ export const HUB_SIZE = 2;
 // Camera view rectangle dimensions (in tiles) - typical viewport
 export const CAMERA_VIEW_TILES_X = 32;
 export const CAMERA_VIEW_TILES_Y = 18;
+
+// ============================================================================
+// 45° Rotated Diamond Projection
+// ============================================================================
+
+/**
+ * Project tile coordinates (tx, ty) to 45° rotated diamond minimap pixel coordinates.
+ * (0,0) -> top (64, 8), (64,0) -> right (120, 64), (64,64) -> bottom (64, 120), (0,64) -> left (8, 64).
+ */
+export function tileToMinimap(tx: number, ty: number): Point {
+  return {
+    x: MINIMAP_CENTER_X + (tx - ty) * MINIMAP_SCALE || 0,
+    y: MINIMAP_TOP_Y + (tx + ty) * MINIMAP_SCALE || 0,
+  };
+}
+
+/**
+ * Inverse-project minimap pixel coordinates (px, py) to integer tile coordinates
+ * using Math.floor clamped to [0, maxWidth - 1] x [0, maxHeight - 1].
+ */
+export function minimapToTile(
+  px: number,
+  py: number,
+  maxWidth: number = MAP_SIZE,
+  maxHeight: number = MAP_SIZE
+): Point {
+  const u = (px - MINIMAP_CENTER_X) / MINIMAP_SCALE;
+  const v = (py - MINIMAP_TOP_Y) / MINIMAP_SCALE;
+  const rawX = Math.floor((u + v) / 2);
+  const rawY = Math.floor((v - u) / 2);
+  const maxX = Math.max(0, maxWidth - 1);
+  const maxY = Math.max(0, maxHeight - 1);
+  return {
+    x: Math.max(0, Math.min(maxX, rawX)) || 0,
+    y: Math.max(0, Math.min(maxY, rawY)) || 0,
+  };
+}
 
 // ============================================================================
 // Options Type
@@ -30,6 +71,8 @@ export interface CameraViewport {
   /** Width and height in tiles */
   width: number;
   height: number;
+  /** Optional isometric viewport corners [TL, TR, BR, BL] in tile coordinates */
+  corners?: [Point, Point, Point, Point];
 }
 
 export interface MinimapOptions {
@@ -75,142 +118,164 @@ let currentMinimap: MinimapState | null = null;
 // Drawing Functions
 // ============================================================================
 
-/** Draw terrain with deposit overlay */
+function drawDiamondPolygon(
+  ctx: CanvasRenderingContext2D,
+  pts: readonly [Point, Point, Point, Point],
+  fillStyle?: string,
+  strokeStyle?: string,
+  lineWidth = 1
+): void {
+  if (typeof ctx.moveTo !== "function" || typeof ctx.lineTo !== "function") {
+    // Fallback for minimal stub contexts
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const minX = Math.min(...xs);
+    const minY = Math.min(...ys);
+    const maxX = Math.max(...xs);
+    const maxY = Math.max(...ys);
+    if (fillStyle) {
+      ctx.fillStyle = fillStyle;
+      ctx.fillRect(minX, minY, Math.max(1, maxX - minX), Math.max(1, maxY - minY));
+    }
+    if (strokeStyle) {
+      ctx.strokeStyle = strokeStyle;
+      ctx.lineWidth = lineWidth;
+      ctx.strokeRect(minX, minY, Math.max(1, maxX - minX), Math.max(1, maxY - minY));
+    }
+    return;
+  }
+
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  ctx.lineTo(pts[1].x, pts[1].y);
+  ctx.lineTo(pts[2].x, pts[2].y);
+  ctx.lineTo(pts[3].x, pts[3].y);
+  ctx.closePath?.();
+
+  if (fillStyle) {
+    ctx.fillStyle = fillStyle;
+    ctx.fill();
+  }
+  if (strokeStyle) {
+    ctx.strokeStyle = strokeStyle;
+    ctx.lineWidth = lineWidth;
+    ctx.stroke();
+  }
+}
+
+/** Draw terrain with deposit overlay in rotated diamond space */
 function drawTile(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   tile: Tile
 ): void {
-  const pxX = x * TILE_SCALE;
-  const pxY = y * TILE_SCALE;
-  const size = TILE_SCALE;
+  const center = tileToMinimap(x + 0.5, y + 0.5);
 
-  // Draw terrain background
+  // Draw terrain tile slightly oversized (clipped to outer diamond when supported) for gapless fill
   const terrainColor = TERRAIN_PALETTE[tile.terrain];
   ctx.fillStyle = terrainColor.hex;
-  ctx.fillRect(pxX, pxY, size, size);
+  ctx.fillRect(center.x - 0.9, center.y - 0.9, 1.8, 1.8);
 
   // Draw deposit if present
   if (tile.deposit) {
     const depositColor = DEPOSIT_PALETTE[tile.deposit.material];
-    // Draw deposit as a slightly darker overlay or center dot
     ctx.fillStyle = depositColor.hex;
-    const dotSize = Math.max(1, Math.floor(size / 2));
-    const offset = (size - dotSize) / 2;
-    ctx.fillRect(pxX + offset, pxY + offset, dotSize, dotSize);
+    ctx.fillRect(center.x - 0.6, center.y - 0.6, 1.2, 1.2);
   }
 }
 
-/** Draw building on tile */
+/** Draw building on tile in rotated diamond space */
 function drawBuilding(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   building: BuildingState
 ): void {
-  const pxX = x * TILE_SCALE;
-  const pxY = y * TILE_SCALE;
-  const size = TILE_SCALE;
-
+  const center = tileToMinimap(x + 0.5, y + 0.5);
   const buildingColor = BUILDING_PALETTE[building.type];
   ctx.fillStyle = buildingColor.hex;
-  
-  // Draw building as filled square with slight border
-  // Use margin=0 since size=2 and margin=1 would result in size - margin*2 = 0
-  const margin = 0;
-  ctx.fillRect(pxX + margin, pxY + margin, size - margin * 2, size - margin * 2);
+  ctx.fillRect(center.x - 1, center.y - 1, 2, 2);
 
-  // Draw direction indicator (small dot on output side)
-  ctx.fillStyle = "rgba(255, 255, 255, 0.7)";
-  const centerX = pxX + size / 2;
-  const centerY = pxY + size / 2;
-  // Reduce arrowSize to 0.5 to fit within 2x2px tile (original 3px exceeds tile size)
-  const arrowOffset = 0.5;
-  
-  let ax = centerX, ay = centerY;
+  // Direction indicator in isometric orientation
+  let dx = 0;
+  let dy = 0;
   switch (building.direction) {
-    case "N": ay -= arrowOffset; break;
-    case "S": ay += arrowOffset; break;
-    case "E": ax += arrowOffset; break;
-    case "W": ax -= arrowOffset; break;
+    case "N": dy = -0.45; break;
+    case "S": dy = 0.45; break;
+    case "E": dx = 0.45; break;
+    case "W": dx = -0.45; break;
   }
-  
+  const tip = tileToMinimap(x + 0.5 + dx, y + 0.5 + dy);
+  ctx.fillStyle = "rgba(255, 255, 255, 0.7)";
   ctx.beginPath();
-  ctx.arc(ax, ay, 0.5, 0, Math.PI * 2);
+  ctx.arc(tip.x, tip.y, 0.5, 0, Math.PI * 2);
   ctx.fill();
 
   // Fault indicator
   if (building.faulted) {
     ctx.strokeStyle = "#FF0000";
     ctx.lineWidth = 1;
-    ctx.strokeRect(pxX, pxY, size, size);
+    ctx.strokeRect(center.x - 1.5, center.y - 1.5, 3, 3);
   }
 }
 
-/** Draw hub (2x2 area) */
+/** Draw hub (2x2 area) as a rotated diamond */
 function drawHub(
   ctx: CanvasRenderingContext2D,
   originX: number,
   originY: number
 ): void {
-  const hubColor = BUILDING_PALETTE.hub.hex;
-  ctx.fillStyle = hubColor;
-
-  for (let dy = 0; dy < HUB_SIZE; dy++) {
-    for (let dx = 0; dx < HUB_SIZE; dx++) {
-      const pxX = (originX + dx) * TILE_SCALE;
-      const pxY = (originY + dy) * TILE_SCALE;
-      ctx.fillRect(pxX, pxY, TILE_SCALE, TILE_SCALE);
-    }
-  }
-
-  // Hub outline
-  ctx.strokeStyle = "#FFFFFF";
-  ctx.lineWidth = 1;
-  ctx.strokeRect(
-    originX * TILE_SCALE,
-    originY * TILE_SCALE,
-    HUB_SIZE * TILE_SCALE,
-    HUB_SIZE * TILE_SCALE
-  );
+  const pts: [Point, Point, Point, Point] = [
+    tileToMinimap(originX, originY),
+    tileToMinimap(originX + HUB_SIZE, originY),
+    tileToMinimap(originX + HUB_SIZE, originY + HUB_SIZE),
+    tileToMinimap(originX, originY + HUB_SIZE),
+  ];
+  drawDiamondPolygon(ctx, pts, BUILDING_PALETTE.hub.hex, "#FFFFFF", 1);
 }
 
-/** Draw camera view rectangle */
+/** Draw camera view polygon (from isometric corners or fallback axis-aligned tile rect) */
 function drawCameraView(
   ctx: CanvasRenderingContext2D,
-  cameraX: number,
-  cameraY: number,
-  viewWidthTiles: number,
-  viewHeightTiles: number
+  pts: readonly [Point, Point, Point, Point]
 ): void {
-  const viewWidthPx = viewWidthTiles * TILE_SCALE;
-  const viewHeightPx = viewHeightTiles * TILE_SCALE;
-  
-  ctx.strokeStyle = "#00FF00";
-  ctx.lineWidth = 1;
   ctx.setLineDash([3, 2]);
-  ctx.strokeRect(cameraX * TILE_SCALE, cameraY * TILE_SCALE, viewWidthPx, viewHeightPx);
+  drawDiamondPolygon(ctx, pts, undefined, "#00FF00", 1);
   ctx.setLineDash([]);
 }
 
-/** Draw player/cursor marker */
+/** Draw player/camera center marker */
 function drawPlayerMarker(
   ctx: CanvasRenderingContext2D,
   tileX: number,
   tileY: number
 ): void {
-  const pxX = tileX * TILE_SCALE + TILE_SCALE / 2;
-  const pxY = tileY * TILE_SCALE + TILE_SCALE / 2;
-  
+  const { x: pxX, y: pxY } = tileToMinimap(tileX, tileY);
+
   ctx.fillStyle = "#FFFF00";
   ctx.beginPath();
-  ctx.arc(pxX, pxY, 3, 0, Math.PI * 2);
+  ctx.arc(pxX, pxY, 2.5, 0, Math.PI * 2);
   ctx.fill();
-  
+
   ctx.strokeStyle = "#000000";
   ctx.lineWidth = 1;
   ctx.stroke();
+}
+
+/** Draw N/E/S/W compass labels aligned to NE/SE/SW/NW diamond edges */
+function drawCompassLabels(ctx: CanvasRenderingContext2D): void {
+  if (typeof ctx.fillText !== "function") return;
+  ctx.save?.();
+  ctx.font = "bold 9px monospace";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = "#C4CAD4";
+  ctx.fillText("N", 98, 30); // NE edge
+  ctx.fillText("E", 98, 98); // SE edge
+  ctx.fillText("S", 30, 98); // SW edge
+  ctx.fillText("W", 30, 30); // NW edge
+  ctx.restore?.();
 }
 
 // ============================================================================
@@ -224,11 +289,9 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
 
   const world = state.world;
 
-  // Clear canvas
+  // Clear canvas and fill SC2K outer background
   ctx.clearRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
-
-  // Draw background
-  ctx.fillStyle = "#1a1a2e";
+  ctx.fillStyle = SC2K_PALETTE.bg;
   ctx.fillRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
 
   const worldHeight = world.height;
@@ -236,7 +299,34 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
   const maxY = Math.min(worldHeight, MAP_SIZE);
   const maxX = Math.min(worldWidth, MAP_SIZE);
 
+  const diamondBounds: [Point, Point, Point, Point] = [
+    tileToMinimap(0, 0),
+    tileToMinimap(maxX, 0),
+    tileToMinimap(maxX, maxY),
+    tileToMinimap(0, maxY),
+  ];
+
   const drawTerrainLayer = (targetCtx: CanvasRenderingContext2D) => {
+    targetCtx.fillStyle = SC2K_PALETTE.bg;
+    targetCtx.fillRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
+
+    const hasClip =
+      typeof targetCtx.save === "function" &&
+      typeof targetCtx.clip === "function" &&
+      typeof targetCtx.moveTo === "function" &&
+      typeof targetCtx.lineTo === "function";
+
+    if (hasClip) {
+      targetCtx.save();
+      targetCtx.beginPath();
+      targetCtx.moveTo(diamondBounds[0].x, diamondBounds[0].y);
+      targetCtx.lineTo(diamondBounds[1].x, diamondBounds[1].y);
+      targetCtx.lineTo(diamondBounds[2].x, diamondBounds[2].y);
+      targetCtx.lineTo(diamondBounds[3].x, diamondBounds[3].y);
+      targetCtx.closePath?.();
+      targetCtx.clip();
+    }
+
     for (let y = 0; y < maxY; y++) {
       const row = world.tiles[y];
       if (!row) continue;
@@ -247,6 +337,13 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
         drawTile(targetCtx, x, y, tile);
       }
     }
+
+    if (hasClip) {
+      targetCtx.restore?.();
+    }
+
+    // Diamond perimeter border
+    drawDiamondPolygon(targetCtx, diamondBounds, undefined, "#3D4859", 1);
   };
 
   // Use offscreen static terrain + deposit cache when Canvas2D drawImage is supported
@@ -299,33 +396,51 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
   // Draw hub
   drawHub(ctx, world.hubOrigin.x, world.hubOrigin.y);
 
-  // Draw camera view rectangle - use provided viewport or fallback to options
-  let camLeft: number, camTop: number, camWidth: number, camHeight: number;
-  
-  if (cameraViewport) {
-    camLeft = cameraViewport.left;
-    camTop = cameraViewport.top;
-    camWidth = cameraViewport.width;
-    camHeight = cameraViewport.height;
-  } else if (state.options.cameraX !== undefined && state.options.cameraY !== undefined) {
-    // Fallback to deprecated cameraX/cameraY
-    camLeft = state.options.cameraX;
-    camTop = state.options.cameraY;
-    camWidth = CAMERA_VIEW_TILES_X;
-    camHeight = CAMERA_VIEW_TILES_Y;
+  // Draw camera view polygon - prefer exact isometric corners when provided
+  if (cameraViewport?.corners && cameraViewport.corners.length === 4) {
+    const [c0, c1, c2, c3] = cameraViewport.corners;
+    const viewPts: [Point, Point, Point, Point] = [
+      tileToMinimap(c0.x, c0.y),
+      tileToMinimap(c1.x, c1.y),
+      tileToMinimap(c2.x, c2.y),
+      tileToMinimap(c3.x, c3.y),
+    ];
+    drawCameraView(ctx, viewPts);
+    const centerTileX = (c0.x + c1.x + c2.x + c3.x) / 4;
+    const centerTileY = (c0.y + c1.y + c2.y + c3.y) / 4;
+    drawPlayerMarker(ctx, centerTileX, centerTileY);
   } else {
-    // No camera position specified
-    camLeft = camTop = camWidth = camHeight = 0;
+    let camLeft = 0;
+    let camTop = 0;
+    let camWidth = 0;
+    let camHeight = 0;
+
+    if (cameraViewport) {
+      camLeft = cameraViewport.left;
+      camTop = cameraViewport.top;
+      camWidth = cameraViewport.width;
+      camHeight = cameraViewport.height;
+    } else if (state.options.cameraX !== undefined && state.options.cameraY !== undefined) {
+      camLeft = state.options.cameraX;
+      camTop = state.options.cameraY;
+      camWidth = CAMERA_VIEW_TILES_X;
+      camHeight = CAMERA_VIEW_TILES_Y;
+    }
+
+    if (camWidth > 0 && camHeight > 0) {
+      const viewPts: [Point, Point, Point, Point] = [
+        tileToMinimap(camLeft, camTop),
+        tileToMinimap(camLeft + camWidth, camTop),
+        tileToMinimap(camLeft + camWidth, camTop + camHeight),
+        tileToMinimap(camLeft, camTop + camHeight),
+      ];
+      drawCameraView(ctx, viewPts);
+      drawPlayerMarker(ctx, camLeft + camWidth / 2, camTop + camHeight / 2);
+    }
   }
-  
-  if (camWidth > 0 && camHeight > 0) {
-    drawCameraView(ctx, camLeft, camTop, camWidth, camHeight);
-    
-    // Draw player marker at center of camera view
-    const playerX = camLeft + Math.floor(camWidth / 2);
-    const playerY = camTop + Math.floor(camHeight / 2);
-    drawPlayerMarker(ctx, playerX, playerY);
-  }
+
+  // Draw N/E/S/W compass labels aligned to NE/SE/SW/NW edges
+  drawCompassLabels(ctx);
 }
 
 // ============================================================================
@@ -337,12 +452,14 @@ function handleClick(
   state: MinimapState,
   canvasPos: { x: number; y: number }
 ): void {
-  const tileX = Math.floor(canvasPos.x / TILE_SCALE);
-  const tileY = Math.floor(canvasPos.y / TILE_SCALE);
-
-  // Clamp to map bounds
-  const clampedX = Math.max(0, Math.min(tileX, (state.world?.width ?? 1) - 1));
-  const clampedY = Math.max(0, Math.min(tileY, (state.world?.height ?? 1) - 1));
+  const worldWidth = state.world?.width ?? MAP_SIZE;
+  const worldHeight = state.world?.height ?? MAP_SIZE;
+  const { x: clampedX, y: clampedY } = minimapToTile(
+    canvasPos.x,
+    canvasPos.y,
+    worldWidth,
+    worldHeight
+  );
 
   if (state.options.onNavigate && state.world) {
     state.options.onNavigate(clampedX, clampedY);

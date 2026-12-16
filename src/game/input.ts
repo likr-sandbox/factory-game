@@ -14,9 +14,20 @@ export interface InputState {
   selectedRecipe: RecipeId | null;
   selectedFilter: MaterialId | null;
   inspectedCoord: { x: number; y: number } | null;
+  cornerFirst: "x" | "y";
   isDraggingBelt: boolean;
   dragStartX: number | null;
   dragStartY: number | null;
+  isDraggingDemolish: boolean;
+  demolishStartX: number | null;
+  demolishStartY: number | null;
+}
+
+export interface DemolishRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 const initialState: InputState = {
@@ -26,9 +37,13 @@ const initialState: InputState = {
   selectedRecipe: "iron_plate",
   selectedFilter: null,
   inspectedCoord: null,
+  cornerFirst: "x",
   isDraggingBelt: false,
   dragStartX: null,
   dragStartY: null,
+  isDraggingDemolish: false,
+  demolishStartX: null,
+  demolishStartY: null,
 };
 
 export function createInputState(): InputState {
@@ -128,6 +143,7 @@ export function endBeltDrag(world: WorldState, state: InputState, endX: number, 
     startY: state.dragStartY,
     endX,
     endY,
+    cornerFirst: state.cornerFirst,
     direction: state.direction,
   });
   state.isDraggingBelt = false;
@@ -140,6 +156,97 @@ export function cancelBeltDrag(state: InputState): void {
   state.isDraggingBelt = false;
   state.dragStartX = null;
   state.dragStartY = null;
+}
+
+export function flipCornerFirst(state: InputState): "x" | "y" {
+  state.cornerFirst = state.cornerFirst === "x" ? "y" : "x";
+  return state.cornerFirst;
+}
+
+export function computeDemolishRect(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number
+): DemolishRect {
+  const minX = Math.min(x1, x2);
+  const minY = Math.min(y1, y2);
+  const maxX = Math.max(x1, x2);
+  const maxY = Math.max(y1, y2);
+  return {
+    x: minX,
+    y: minY,
+    width: maxX - minX + 1,
+    height: maxY - minY + 1,
+  };
+}
+
+export function demolishDragStart(state: InputState, x: number, y: number): void {
+  state.isDraggingDemolish = true;
+  state.demolishStartX = x;
+  state.demolishStartY = y;
+}
+
+export function demolishDragEnd(
+  world: WorldState,
+  state: InputState,
+  endX: number,
+  endY: number
+): ActionResult {
+  if (
+    !state.isDraggingDemolish ||
+    state.demolishStartX === null ||
+    state.demolishStartY === null
+  ) {
+    return { success: false, error: { code: "NO_DRAG", message: "No active demolish drag" } };
+  }
+  const rect = computeDemolishRect(state.demolishStartX, state.demolishStartY, endX, endY);
+  const result = removeArea(world, rect);
+  state.isDraggingDemolish = false;
+  state.demolishStartX = null;
+  state.demolishStartY = null;
+  return result;
+}
+
+export function cancelDemolishDrag(state: InputState): void {
+  state.isDraggingDemolish = false;
+  state.demolishStartX = null;
+  state.demolishStartY = null;
+}
+
+export function eyedropAt(
+  world: WorldState,
+  state: InputState,
+  x: number,
+  y: number
+): boolean {
+  if (!Number.isInteger(x) || !Number.isInteger(y) || !inBounds(world, x, y)) {
+    return false;
+  }
+  if (isHubTile(world, x, y)) {
+    return false;
+  }
+
+  const tile = getTile(world, x, y);
+  if (!tile?.buildingId) {
+    return false;
+  }
+
+  const building: BuildingState | undefined = world.buildings[tile.buildingId];
+  if (!building || building.type === "hub") {
+    return false;
+  }
+
+  cancelBeltDrag(state);
+  cancelDemolishDrag(state);
+
+  state.mode = "place";
+  state.selectedBuilding = building.type;
+  state.direction = building.direction;
+  state.selectedRecipe = building.recipeId ?? null;
+  state.selectedFilter = building.filterMaterial ?? null;
+
+  return true;
 }
 
 export function applyRecipe(world: WorldState, x: number, y: number, recipeId: RecipeId): ActionResult {
@@ -266,8 +373,13 @@ export function computeBeltPreviewPath(
   startY: number,
   endX: number,
   endY: number,
-  cornerFirst: "x" | "y" = "x"
+  cornerFirstOrState: "x" | "y" | InputState = "x"
 ): { path: BeltPathTile[]; valid: boolean } {
+  const cornerFirst: "x" | "y" =
+    typeof cornerFirstOrState === "string"
+      ? cornerFirstOrState
+      : cornerFirstOrState.cornerFirst;
+
   // Validate all coordinates are integers
   if (typeof startX !== "number" || typeof startY !== "number" || typeof endX !== "number" || typeof endY !== "number" ||
       !Number.isInteger(startX) || !Number.isInteger(startY) || !Number.isInteger(endX) || !Number.isInteger(endY)) {

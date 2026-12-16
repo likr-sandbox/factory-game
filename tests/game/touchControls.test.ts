@@ -212,4 +212,28 @@ describe("TouchControls", () => {
     mock.input.emit("pointermove", mock.pointer1);
     expect(tc.isDragging()).toBe(true);
   });
+
+  it("clamps pinch zoom within ZOOM_MIN (0.35) and ZOOM_MAX (2.5)", () => {
+    expect(ZOOM_MIN).toBe(0.35);
+    expect(ZOOM_MAX).toBe(2.5);
+    tc.enable(mock.scene as unknown as Scene);
+
+    mock.pointer1.isDown = true;
+    mock.pointer1.x = 100;
+    mock.pointer1.y = 100;
+    mock.pointer2.isDown = true;
+    mock.pointer2.x = 200;
+    mock.pointer2.y = 100;
+    mock.input.emit("pointerdown", mock.pointer2);
+
+    // Extreme zoom in -> clamped at ZOOM_MAX (2.5)
+    mock.pointer2.x = 2000;
+    mock.input.emit("pointermove", mock.pointer2);
+    expect(mock.camera.zoom).toBe(ZOOM_MAX);
+
+    // Extreme zoom out -> clamped at ZOOM_MIN (0.35)
+    mock.pointer2.x = 101;
+    mock.input.emit("pointermove", mock.pointer2);
+    expect(mock.camera.zoom).toBe(ZOOM_MIN);
+  });
 });

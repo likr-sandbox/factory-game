@@ -9,8 +9,10 @@ const mockGraphics = {
   strokeRect: vi.fn(),
   moveTo: vi.fn(),
   lineTo: vi.fn(),
+  closePath: vi.fn(),
   fillStyle: vi.fn(),
   fillRect: vi.fn(),
+  fillPath: vi.fn(),
   setVisible: vi.fn(),
   destroy: vi.fn(),
   beginPath: vi.fn(),
@@ -20,6 +22,7 @@ const mockGraphics = {
 const mockSprite = {
   setAlpha: vi.fn(),
   setDepth: vi.fn(),
+  setOrigin: vi.fn(),
   setPosition: vi.fn(),
   setVisible: vi.fn(),
   setTexture: vi.fn(),
@@ -31,6 +34,15 @@ const mockCamera = {
   scrollY: 0,
   width: 800,
   height: 600,
+  zoom: 1,
+  worldView: {
+    x: 1600,
+    y: 0,
+    right: 2500,
+    bottom: 900,
+    width: 900,
+    height: 900,
+  },
 };
 
 vi.mock("phaser", () => {
@@ -52,6 +64,7 @@ vi.mock("phaser", () => {
 
 import type { Direction, BuildingType } from "../../src/sim/types";
 import { PlacementGhost, BeltDragPreview, ModeOverlay, type BeltPathTile } from "../../src/game/overlays";
+import { getTileDiamondPoints, GHOST_DEPTH, OVERLAY_DEPTH, WEBMCP_HIGHLIGHT_DEPTH } from "../../src/game/iso";
 
 // Import the mocked Scene class
 import { Scene } from "phaser";
@@ -71,10 +84,12 @@ describe("PlacementGhost", () => {
     ghost.destroy();
   });
 
-  it("should create a placement ghost sprite with _ok texture suffix", () => {
+  it("should create a placement ghost sprite with _ok texture suffix and isometric origin (0.5, 0.75)", () => {
     ghost.show(5, 5, "belt" as BuildingType, "E" as Direction, true);
     
     expect(scene.add.sprite).toHaveBeenCalledWith(0, 0, expect.stringMatching(/_ok$/));
+    expect(mockSprite.setOrigin).toHaveBeenCalledWith(0.5, 0.75);
+    expect(mockSprite.setDepth).toHaveBeenCalledWith(GHOST_DEPTH);
     expect(scene.add.graphics).toHaveBeenCalled();
 
     vi.clearAllMocks();
@@ -82,17 +97,20 @@ describe("PlacementGhost", () => {
     expect(mockSprite.setTexture).toHaveBeenCalledWith(expect.stringMatching(/_ok$/));
   });
 
-  it("should show green highlight frame when valid is true", () => {
+  it("should show green isometric diamond highlight frame when valid is true", () => {
     ghost.show(5, 5, "belt" as BuildingType, "E" as Direction, true);
     
-    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x00FF00, 0.8);
-    expect(mockGraphics.strokeRect).toHaveBeenCalledWith(5 * 32, 5 * 32, 32, 32);
+    const pts = getTileDiamondPoints(5, 5);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x00FF00, 0.85);
+    expect(mockGraphics.moveTo).toHaveBeenCalledWith(pts[0].x, pts[0].y);
+    expect(mockGraphics.lineTo).toHaveBeenCalledWith(pts[1].x, pts[1].y);
+    expect(mockGraphics.strokePath).toHaveBeenCalled();
   });
 
   it("should show red highlight frame when valid is false", () => {
     ghost.show(5, 5, "belt" as BuildingType, "E" as Direction, false);
     
-    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xFF0000, 0.8);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xFF0000, 0.85);
   });
 
   it("should have default valid=true parameter for backward compatibility", () => {
@@ -171,30 +189,30 @@ describe("BeltDragPreview", () => {
     expect(scene.add.graphics).toHaveBeenCalled();
   });
 
-  it("should draw green semi-transparent ghosts for valid tiles", () => {
+  it("should draw green semi-transparent isometric diamond ghosts for valid tiles", () => {
     const path: BeltPathTile[] = [
       { x: 5, y: 5, valid: true },
     ];
     
     preview.show(5, 5, 5, 5, path);
     
-    expect(mockGraphics.fillStyle).toHaveBeenCalledWith(0x00FF00, 0.2);
-    expect(mockGraphics.fillRect).toHaveBeenCalled();
-    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x00FF00, 0.5);
+    expect(mockGraphics.fillStyle).toHaveBeenCalledWith(0x00FF00, 0.24);
+    expect(mockGraphics.fillPath).toHaveBeenCalled();
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x00FF00, 0.65);
   });
 
-  it("should draw red semi-transparent ghosts for invalid tiles", () => {
+  it("should draw red semi-transparent isometric diamond ghosts for invalid tiles", () => {
     const path: BeltPathTile[] = [
       { x: 5, y: 5, valid: false },
     ];
     
     preview.show(5, 5, 5, 5, path);
     
-    expect(mockGraphics.fillStyle).toHaveBeenCalledWith(0xFF0000, 0.2);
-    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xFF0000, 0.5);
+    expect(mockGraphics.fillStyle).toHaveBeenCalledWith(0xFF0000, 0.24);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xFF0000, 0.65);
   });
 
-  it("should handle L-shaped paths with multiple tiles", () => {
+  it("should handle L-shaped paths with multiple diamond tiles and showDemolishRect", () => {
     const path: BeltPathTile[] = [
       { x: 5, y: 5, valid: true },
       { x: 6, y: 5, valid: true },
@@ -206,7 +224,14 @@ describe("BeltDragPreview", () => {
     preview.show(5, 5, 7, 7, path);
     
     expect(mockGraphics.fillStyle).toHaveBeenCalledTimes(5);
-    expect(mockGraphics.strokeRect).toHaveBeenCalledTimes(5);
+    expect(mockGraphics.fillPath).toHaveBeenCalledTimes(5);
+    expect(mockGraphics.strokePath).toHaveBeenCalledTimes(5);
+
+    vi.clearAllMocks();
+    preview.showDemolishRect({ x: 4, y: 4, width: 3, height: 2 });
+    expect(mockGraphics.fillStyle).toHaveBeenCalledWith(0xFF0000, 0.22);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xFF0000, 0.9);
+    expect(mockGraphics.fillPath).toHaveBeenCalledTimes(6);
   });
 
   it("should hide the preview", () => {
@@ -275,18 +300,20 @@ describe("ModeOverlay", () => {
     overlay.setMode("demolish");
     overlay.setHoveredTile(5, 5);
     
-    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xFF0000, 0.8);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xFF0000, 0.85);
     expect(mockGraphics.moveTo).toHaveBeenCalled();
     expect(mockGraphics.lineTo).toHaveBeenCalled();
   });
 
-  it("should draw cyan solid frame for inspect selection", () => {
+  it("should draw cyan solid isometric diamond frame for inspect selection", () => {
     vi.clearAllMocks();
     overlay.setMode("inspect");
     overlay.setSelectedTile(10, 10);
     
+    const pts = getTileDiamondPoints(10, 10);
     expect(mockGraphics.lineStyle).toHaveBeenCalledWith(3, 0x00FFFF, 0.9);
-    expect(mockGraphics.strokeRect).toHaveBeenCalledWith(10 * 32, 10 * 32, 32, 32);
+    expect(mockGraphics.moveTo).toHaveBeenCalledWith(pts[0].x, pts[0].y);
+    expect(mockGraphics.strokePath).toHaveBeenCalled();
   });
 
   it("should update hovered tile in demolish mode", () => {
@@ -312,7 +339,7 @@ describe("ModeOverlay", () => {
     overlay.setSelectedTile(10, 10);
     overlay.setSelectedTile(null, null); // Clear
     
-    expect(mockGraphics.strokeRect).toHaveBeenCalledTimes(2); // Two positions
+    expect(mockGraphics.strokePath).toHaveBeenCalledTimes(2); // Two positions
   });
 
   it("should hide all overlays", () => {
@@ -355,10 +382,19 @@ describe("ModeOverlay", () => {
     overlay.setSelectedTile(null, null);
     expect(mockGraphics.clear).not.toHaveBeenCalled();
 
-    // Changing camera viewport in grid mode triggers a redraw even if hovered tile is unchanged
-    mockCamera.scrollX = 128;
+    // Changing camera worldView/viewport in grid mode triggers a redraw even if hovered tile is unchanged
+    mockCamera.worldView.x = 1800;
+    mockCamera.worldView.right = 2700;
     overlay.setHoveredTile(5, 5);
     expect(mockGraphics.clear).toHaveBeenCalledTimes(1);
-    mockCamera.scrollX = 0;
+    mockCamera.worldView.x = 1600;
+    mockCamera.worldView.right = 2500;
+  });
+
+  it("renders WebMCP highlight overlay at WEBMCP_HIGHLIGHT_DEPTH (2800)", () => {
+    overlay.highlightTile(12, 14, 1500);
+    expect(mockGraphics.setDepth).toHaveBeenCalledWith(WEBMCP_HIGHLIGHT_DEPTH);
+    expect(mockGraphics.strokePath).toHaveBeenCalled();
+    expect(OVERLAY_DEPTH).toBe(2000);
   });
 });

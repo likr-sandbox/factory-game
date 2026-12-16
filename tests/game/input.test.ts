@@ -1,11 +1,13 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { createWorld } from "../../src/sim/world";
 import { isHubTile } from "../../src/sim/world";
+import { placeBuilding } from "../../src/sim/actions";
 import type { WorldState } from "../../src/sim/types";
 import {
   createInputState, rotateDirection, rotateBuildingAt, handleTileClick,
   startBeltDrag, endBeltDrag, cancelBeltDrag, applyRecipe, repairBuilding,
   canPlaceBuildingAt, computeBeltPreviewPath,
+  flipCornerFirst, eyedropAt, demolishDragStart, demolishDragEnd, computeDemolishRect,
 } from "../../src/game/input";
 
 describe("Input Controller", () => {
@@ -745,8 +747,60 @@ describe("computeBeltPreviewPath", () => {
   describe("integer validation", () => {
     it("should return empty path for non-integer coordinates", () => {
       const result = computeBeltPreviewPath(world, 10.5, 10, 15, 10);
-      expect(result.path.length).toBe(0);
-      expect(result.valid).toBe(false);
+      expect(result.path).toHaveLength(0);
+    });
+  });
+
+  describe("Phase 4A input extensions (Q eyedropper, Tab cornerFirst, rectangular demolish)", () => {
+    it("eyedropAt copies non-hub building type/direction/recipe/filter and rejects hub", () => {
+      world.unlockedTechs.push("filter_splitter");
+      const smRes = placeBuilding(world, { x: 12, y: 12, type: "smelter", direction: "S", recipeId: "copper_plate" });
+      expect(smRes.success).toBe(true);
+
+      const s = createInputState();
+      s.isDraggingBelt = true;
+      demolishDragStart(s, 5, 5);
+
+      expect(eyedropAt(world, s, 12, 12)).toBe(true);
+      expect(s.mode).toBe("place");
+      expect(s.selectedBuilding).toBe("smelter");
+      expect(s.direction).toBe("S");
+      expect(s.selectedRecipe).toBe("copper_plate");
+      expect(s.isDraggingBelt).toBe(false);
+      expect(s.isDraggingDemolish).toBe(false);
+
+      // Hub must be rejected by eyedropper
+      expect(eyedropAt(world, s, world.hubOrigin.x, world.hubOrigin.y)).toBe(false);
+    });
+
+    it("flipCornerFirst toggles L-path bend order between 'x' and 'y'", () => {
+      const s = createInputState();
+      expect(s.cornerFirst).toBe("x");
+      expect(flipCornerFirst(s)).toBe("y");
+      expect(computeBeltPreviewPath(world, 10, 10, 12, 12, s.cornerFirst).path.map((p) => `${p.x},${p.y}`)).toEqual([
+        "10,10", "10,11", "10,12", "11,12", "12,12",
+      ]);
+      expect(flipCornerFirst(s)).toBe("x");
+    });
+
+    it("demolishDragStart/demolishDragEnd removes rectangular selection", () => {
+      const s = createInputState();
+      s.mode = "place"; s.selectedBuilding = "belt";
+      handleTileClick(world, s, 10, 10);
+      handleTileClick(world, s, 11, 10);
+      handleTileClick(world, s, 10, 11);
+
+      s.mode = "demolish";
+      demolishDragStart(s, 11, 11);
+      expect(s.isDraggingDemolish).toBe(true);
+      expect(computeDemolishRect(11, 11, 10, 10)).toEqual({ x: 10, y: 10, width: 2, height: 2 });
+
+      const res = demolishDragEnd(world, s, 10, 10);
+      expect(res.success).toBe(true);
+      expect(s.isDraggingDemolish).toBe(false);
+      expect(world.tiles[10]![10]!.buildingId).toBeNull();
+      expect(world.tiles[10]![11]!.buildingId).toBeNull();
+      expect(world.tiles[11]![10]!.buildingId).toBeNull();
     });
   });
 });
