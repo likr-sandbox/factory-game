@@ -30,11 +30,154 @@ import { registerFactoryWebMcpTools } from "./webmcp/bridge";
 import { mountWebMcpPanel } from "./ui/webmcpPanel";
 import type { ModelContextLike, WebMcpHandle, ToolCallLogEntry } from "./webmcp/types";
 import { TICKS_PER_SECOND } from "./sim/constants";
+import { serializeWorld, deserializeWorld } from "./sim/save";
 
 // Base tick interval in milliseconds (60 FPS target)
 export const BASE_TICK_INTERVAL_MS = 1000 / TICKS_PER_SECOND;
 export const MAX_FRAME_DELTA_MS = 250;
 export const UI_SYNC_INTERVAL_MS = 100;
+export const AUTOSAVE_STORAGE_KEY = "agentcraft_autosave_v1";
+export const BEST_SPM_STORAGE_KEY = "agentcraft_best_spm_v1";
+export const AUTOSAVE_INTERVAL_MS = 5000;
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+const FORBIDDEN_STORAGE_KEYS: ReadonlySet<string> = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+]);
+
+function getSafeLocalStorage(): StorageLike | null {
+  try {
+    const storage = (globalThis as { localStorage?: unknown }).localStorage;
+    if (
+      storage &&
+      typeof (storage as StorageLike).getItem === "function" &&
+      typeof (storage as StorageLike).setItem === "function"
+    ) {
+      return storage as StorageLike;
+    }
+  } catch {
+    // Ignore storage access errors in restricted environments
+  }
+  return null;
+}
+
+export function saveWorldToStorage(
+  world: WorldState,
+  storage?: StorageLike | null
+): boolean {
+  const target = storage === undefined ? getSafeLocalStorage() : storage;
+  if (!target) {
+    return false;
+  }
+  try {
+    const json = serializeWorld(world);
+    target.setItem(AUTOSAVE_STORAGE_KEY, json);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadWorldFromStorage(
+  storage?: StorageLike | null
+): WorldState | null {
+  const target = storage === undefined ? getSafeLocalStorage() : storage;
+  if (!target) {
+    return null;
+  }
+  try {
+    const raw = target.getItem(AUTOSAVE_STORAGE_KEY);
+    if (typeof raw !== "string" || raw.length === 0) {
+      return null;
+    }
+    const result = deserializeWorld(raw);
+    return result.success ? result.world : null;
+  } catch {
+    return null;
+  }
+}
+
+export function loadBestSpmMap(
+  storage?: StorageLike | null
+): Record<string, number> {
+  const target = storage === undefined ? getSafeLocalStorage() : storage;
+  if (!target) {
+    return {};
+  }
+  try {
+    const raw = target.getItem(BEST_SPM_STORAGE_KEY);
+    if (typeof raw !== "string" || raw.length === 0) {
+      return {};
+    }
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return {};
+    }
+    const clean: Record<string, number> = {};
+    for (const key of Object.keys(parsed)) {
+      if (FORBIDDEN_STORAGE_KEYS.has(key)) {
+        continue;
+      }
+      const value = (parsed as Record<string, unknown>)[key];
+      if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+        Object.defineProperty(clean, key, {
+          value,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+export function updateBestSpmForSeed(
+  world: WorldState,
+  storage?: StorageLike | null
+): number {
+  const target = storage === undefined ? getSafeLocalStorage() : storage;
+  const summary = getFactorySummary(world);
+  const currentSpm =
+    typeof summary.spm === "number" && Number.isFinite(summary.spm) && summary.spm > 0
+      ? summary.spm
+      : 0;
+  const seedKey = String(world.seed);
+  const map = loadBestSpmMap(target);
+  const prevBest = Object.prototype.hasOwnProperty.call(map, seedKey)
+    ? (map[seedKey] ?? 0)
+    : 0;
+  const nextBest = Math.max(prevBest, currentSpm);
+
+  if (target && nextBest > prevBest && !FORBIDDEN_STORAGE_KEYS.has(seedKey)) {
+    Object.defineProperty(map, seedKey, {
+      value: nextBest,
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
+    try {
+      target.setItem(BEST_SPM_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+
+  return nextBest;
+}
+
+// Track lifecycle unload listener across repeated initGame() calls
+let registeredUnloadWindow: { removeEventListener?: (type: string, fn: () => void) => void } | null = null;
+let registeredUnloadHandler: (() => void) | null = null;
 
 // Simulation speed multiplier (default 1x)
 let simulationSpeed: number = 1;
@@ -159,11 +302,57 @@ export function initGame(doc: Document = globalThis.document as Document): void 
   paletteBarContainer.style.cssText = "flex:1 1 auto;min-width:0;width:100%;display:flex;align-items:center;gap:6px;overflow-x:auto;";
   paletteContainer.insertBefore(paletteBarContainer, inspectorContainer);
 
+  // Attempt startup restore from localStorage before binding scene
+  const restoredWorld = loadWorldFromStorage(getSafeLocalStorage());
+  if (restoredWorld) {
+    resetSimulationState(restoredWorld);
+  }
+
   // Create scene instance (shared between main loop and Phaser)
   scene = new FactoryScene();
   
   // Bind the active world and input state to the scene
   scene.setContext(activeWorld, inputState);
+
+  let autosaveAccumulatorMs = 0;
+
+  const resetTransientInputState = (): void => {
+    inputState.inspectedCoord = null;
+    inputState.isDraggingBelt = false;
+    inputState.dragStartX = null;
+    inputState.dragStartY = null;
+    inputState.isDraggingDemolish = false;
+    inputState.demolishStartX = null;
+    inputState.demolishStartY = null;
+    inputState.selectedRecipe = "iron_plate";
+    inputState.selectedFilter = null;
+    inputState.selectedUndergroundMode = null;
+    inputState.eyedropPending = false;
+  };
+
+  const resetSpeedButtonsTo1x = (): void => {
+    const speedBtns = hudContainer.querySelectorAll?.(".speed-btn");
+    if (speedBtns) {
+      speedBtns.forEach((btn, idx) => {
+        const btnEl = btn as HTMLElement;
+        btnEl.classList?.remove?.("active");
+        if (idx === 1) {
+          btnEl.classList?.add?.("active");
+        }
+      });
+    }
+  };
+
+  const refreshHudBestSpm = (): void => {
+    const bestSpmMap = loadBestSpmMap(getSafeLocalStorage());
+    const bestSpm = Object.prototype.hasOwnProperty.call(
+      bestSpmMap,
+      String(activeWorld.seed)
+    )
+      ? (bestSpmMap[String(activeWorld.seed)] ?? 0)
+      : 0;
+    hud?.setBestSpm?.(bestSpm);
+  };
 
   const syncUi = (syncOptions?: { syncScene?: boolean; syncMinimap?: boolean }): void => {
     if (syncOptions?.syncScene) {
@@ -194,31 +383,15 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     onResetWorld: (seed) => {
       const newWorld = createWorld(seed);
       resetSimulationState(newWorld);
-      inputState.inspectedCoord = null;
-      inputState.isDraggingBelt = false;
-      inputState.dragStartX = null;
-      inputState.dragStartY = null;
-      inputState.isDraggingDemolish = false;
-      inputState.demolishStartX = null;
-      inputState.demolishStartY = null;
-      inputState.selectedRecipe = "iron_plate";
-      inputState.selectedFilter = null;
-      inputState.selectedUndergroundMode = null;
-      inputState.eyedropPending = false;
+      autosaveAccumulatorMs = 0;
+      resetTransientInputState();
       paletteBar?.setFeedback(null);
-      const speedBtns = hudContainer.querySelectorAll?.(".speed-btn");
-      if (speedBtns) {
-        speedBtns.forEach((btn, idx) => {
-          const btnEl = btn as HTMLElement;
-          btnEl.classList?.remove?.("active");
-          if (idx === 1) {
-            btnEl.classList?.add?.("active");
-          }
-        });
-      }
+      resetSpeedButtonsTo1x();
+      saveWorldToStorage(activeWorld, getSafeLocalStorage());
       scene?.setContext(activeWorld, inputState);
       scene?.renderTerrainTilemap();
       syncUi({ syncScene: true, syncMinimap: true });
+      refreshHudBestSpm();
       scene?.centerCameraOnHub();
     },
     onRepairAll: () => {
@@ -237,7 +410,68 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       const muted = toggleMute();
       hud?.setMuted?.(muted);
     },
+    onSaveNow: () => {
+      const saved = saveWorldToStorage(activeWorld, getSafeLocalStorage());
+      if (saved) {
+        paletteBar?.setFeedback("セーブしました");
+      } else {
+        paletteBar?.setFeedback("セーブに失敗しました");
+      }
+    },
+    onExportSave: () => {
+      try {
+        const json = serializeWorld(activeWorld);
+        const filename = `agentcraft-seed-${activeWorld.seed}-t${activeWorld.tick}.json`;
+        const BlobCtor = (globalThis as { Blob?: typeof Blob }).Blob;
+        const UrlObj = (globalThis as { URL?: typeof URL }).URL;
+        const blob = BlobCtor
+          ? new BlobCtor([json], { type: "application/json" })
+          : null;
+        const url =
+          blob && UrlObj && typeof UrlObj.createObjectURL === "function"
+            ? UrlObj.createObjectURL(blob)
+            : `data:application/json;charset=utf-8,${encodeURIComponent(json)}`;
+        const anchor = doc.createElement("a") as HTMLAnchorElement;
+        anchor.href = url;
+        anchor.download = filename;
+        if (anchor.style) {
+          anchor.style.display = "none";
+        }
+        doc.body?.appendChild?.(anchor);
+        anchor.click?.();
+        if (typeof anchor.remove === "function") {
+          anchor.remove();
+        } else {
+          doc.body?.removeChild?.(anchor);
+        }
+        if (blob && UrlObj && typeof UrlObj.revokeObjectURL === "function") {
+          UrlObj.revokeObjectURL(url);
+        }
+        paletteBar?.setFeedback("JSON を書き出しました");
+      } catch {
+        paletteBar?.setFeedback("JSON の書き出しに失敗しました");
+      }
+    },
+    onImportSave: (json) => {
+      const res = deserializeWorld(json);
+      if (!res.success) {
+        paletteBar?.setFeedback(formatActionErrorJa("INVALID_SAVE"));
+        return;
+      }
+      resetSimulationState(res.world);
+      autosaveAccumulatorMs = 0;
+      resetTransientInputState();
+      resetSpeedButtonsTo1x();
+      saveWorldToStorage(activeWorld, getSafeLocalStorage());
+      scene?.setContext(activeWorld, inputState);
+      scene?.renderTerrainTilemap();
+      syncUi({ syncScene: true, syncMinimap: true });
+      refreshHudBestSpm();
+      scene?.centerCameraOnHub();
+      paletteBar?.setFeedback("セーブデータを読み込みました");
+    },
   });
+  refreshHudBestSpm();
 
   // Mount palette bar into dedicated container (not paletteContainer directly)
   paletteBar = mountPaletteBar(paletteBarContainer, {
@@ -517,24 +751,74 @@ export function initGame(doc: Document = globalThis.document as Document): void 
   hud?.setXRayActive?.(initialXRay);
   paletteBar?.setXRayActive?.(initialXRay);
 
-  // Subscribe to scene events so canvas clicks (including 調査 tile selection) update UI
-  scene?.events?.on?.("worldMutated", () => {
-    syncUi({ syncMinimap: true });
-    paletteBar?.setFeedback(null); // Clear feedback on successful mutation
-  });
+  // Subscribe to scene events once scene.events is initialized (either eagerly in mocks
+  // or asynchronously when Phaser SceneManager boots the scene and invokes create()).
+  let sceneEventsAttached = false;
+  const attachSceneEventListeners = (): void => {
+    if (sceneEventsAttached || typeof scene?.events?.on !== "function") {
+      return;
+    }
+    sceneEventsAttached = true;
 
-  // Subscribe to X-Ray changes (V key or UI toggle) to keep HUD and PaletteBar synced
-  scene?.events?.on?.("xRayChanged", (enabled: unknown) => {
-    const active = Boolean(enabled);
-    hud?.setXRayActive?.(active);
-    paletteBar?.setXRayActive?.(active);
-  });
+    // Subscribe to scene events so canvas clicks (including 調査 tile selection) update UI
+    scene.events.on("worldMutated", () => {
+      syncUi({ syncMinimap: true });
+      paletteBar?.setFeedback(null); // Clear feedback on successful mutation
+    });
 
-  // Subscribe to actionFailed events to display error messages
-  scene?.events?.on?.("actionFailed", (err: unknown) => {
-    const errorCode = (err as { code?: string })?.code;
-    paletteBar?.setFeedback(formatActionErrorJa(errorCode));
-  });
+    // Subscribe to X-Ray changes (V key or UI toggle) to keep HUD and PaletteBar synced
+    scene.events.on("xRayChanged", (enabled: unknown) => {
+      const active = Boolean(enabled);
+      hud?.setXRayActive?.(active);
+      paletteBar?.setXRayActive?.(active);
+    });
+
+    // Subscribe to actionFailed events to display error messages
+    scene.events.on("actionFailed", (err: unknown) => {
+      const errorCode = (err as { code?: string })?.code;
+      paletteBar?.setFeedback(formatActionErrorJa(errorCode));
+    });
+  };
+
+  if (typeof scene?.events?.on === "function") {
+    attachSceneEventListeners();
+  } else if (scene && typeof scene === "object") {
+    const targetScene = scene as FactoryScene & {
+      create?: (...args: unknown[]) => unknown;
+    };
+    const origCreate =
+      typeof targetScene.create === "function"
+        ? targetScene.create.bind(targetScene)
+        : undefined;
+    targetScene.create = (...args: unknown[]): unknown => {
+      const result = origCreate?.(...args);
+      attachSceneEventListeners();
+      return result;
+    };
+  }
+
+  // Register lifecycle autosave listeners (deduplicated across repeated initGame calls)
+  if (registeredUnloadWindow && registeredUnloadHandler) {
+    registeredUnloadWindow.removeEventListener?.("beforeunload", registeredUnloadHandler);
+    registeredUnloadWindow.removeEventListener?.("pagehide", registeredUnloadHandler);
+    registeredUnloadWindow = null;
+    registeredUnloadHandler = null;
+  }
+
+  if (
+    typeof globalThis.window !== "undefined" &&
+    typeof globalThis.window.addEventListener === "function"
+  ) {
+    const handleLifecycleSave = (): void => {
+      const storage = getSafeLocalStorage();
+      saveWorldToStorage(activeWorld, storage);
+      updateBestSpmForSeed(activeWorld, storage);
+    };
+    globalThis.window.addEventListener("beforeunload", handleLifecycleSave);
+    globalThis.window.addEventListener("pagehide", handleLifecycleSave);
+    registeredUnloadWindow = globalThis.window;
+    registeredUnloadHandler = handleLifecycleSave;
+  }
 
   // Start animation loop
   let lastTimestamp: number = performance.now();
@@ -543,6 +827,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
   function gameLoop(timestamp: number): void {
     const deltaTimeMs = timestamp - lastTimestamp;
     lastTimestamp = timestamp;
+    const safeDeltaMs = Math.max(0, deltaTimeMs);
 
     // Process simulation ticks
     processSimulationTicks(deltaTimeMs);
@@ -553,10 +838,20 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     }
 
     // Throttle DOM UI updates to 10 Hz during passive playback
-    uiSyncAccumulatorMs += Math.max(0, deltaTimeMs);
+    uiSyncAccumulatorMs += safeDeltaMs;
     if (uiSyncAccumulatorMs >= UI_SYNC_INTERVAL_MS) {
       uiSyncAccumulatorMs %= UI_SYNC_INTERVAL_MS;
       syncUi({ syncMinimap: true });
+    }
+
+    // Periodic autosave and best SPM persistence every AUTOSAVE_INTERVAL_MS
+    autosaveAccumulatorMs += safeDeltaMs;
+    if (autosaveAccumulatorMs >= AUTOSAVE_INTERVAL_MS) {
+      autosaveAccumulatorMs %= AUTOSAVE_INTERVAL_MS;
+      const storage = getSafeLocalStorage();
+      saveWorldToStorage(activeWorld, storage);
+      const bestSpm = updateBestSpmForSeed(activeWorld, storage);
+      hud?.setBestSpm?.(bestSpm);
     }
 
     requestAnimationFrame(gameLoop);
@@ -614,6 +909,8 @@ export function formatActionErrorJa(code?: string): string {
       return "この施設は回転できません";
     case "ALREADY_UNLOCKED":
       return "このテクノロジーは既に解放されています";
+    case "INVALID_SAVE":
+      return "セーブデータの形式が不正です";
     default:
       return "操作に失敗しました";
   }

@@ -23,6 +23,9 @@ export interface HudOptions {
   onRepairAll?: () => void;
   onToggleXRay?: () => void;
   onToggleMute?: () => void;
+  onSaveNow?: () => void;
+  onExportSave?: () => void;
+  onImportSave?: (json: string) => void;
 }
 
 export interface HudHandle {
@@ -30,6 +33,7 @@ export interface HudHandle {
   destroy(): void;
   setXRayActive?(active: boolean): void;
   setMuted?(muted: boolean): void;
+  setBestSpm?(bestSpm: number): void;
 }
 
 const ENDLESS_TECH_ENTRIES: ReadonlyArray<{
@@ -321,6 +325,98 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     options.onToggleMute?.();
   });
 
+  // Save toggle button & popover
+  const saveToggleBtn = doc.createElement("button");
+  saveToggleBtn.className = "save-toggle-btn";
+  saveToggleBtn.textContent = "セーブ";
+  saveToggleBtn.title = "セーブ・JSON 入出力";
+  saveToggleBtn.setAttribute("aria-expanded", "false");
+
+  const savePopoverEl = doc.createElement("div");
+  savePopoverEl.className = "save-popover hud-popover";
+  savePopoverEl.style.display = "none";
+  savePopoverEl.setAttribute("aria-hidden", "true");
+
+  const saveCloseBtn = doc.createElement("button");
+  saveCloseBtn.className = "save-close-btn";
+  saveCloseBtn.textContent = "×";
+  saveCloseBtn.title = "閉じる";
+  saveCloseBtn.setAttribute("aria-label", "閉じる");
+  saveCloseBtn.addEventListener("click", () => {
+    closeSavePopover();
+  });
+
+  const bestSpmEl = doc.createElement("div");
+  bestSpmEl.className = "best-spm-display";
+  bestSpmEl.textContent = "このシード最高 SPM: 0";
+
+  const saveNowBtn = doc.createElement("button");
+  saveNowBtn.className = "save-now-btn";
+  saveNowBtn.textContent = "手動セーブ";
+  saveNowBtn.title = "現在の工場をブラウザに保存";
+  saveNowBtn.addEventListener("click", () => {
+    options.onSaveNow?.();
+  });
+
+  const saveExportBtn = doc.createElement("button");
+  saveExportBtn.className = "save-export-btn";
+  saveExportBtn.textContent = "JSON 書き出し";
+  saveExportBtn.title = "セーブデータを JSON ファイルとして保存";
+  saveExportBtn.addEventListener("click", () => {
+    options.onExportSave?.();
+  });
+
+  const saveFileInput = doc.createElement("input");
+  saveFileInput.type = "file";
+  saveFileInput.accept = ".json,application/json";
+  saveFileInput.className = "save-file-input";
+  saveFileInput.style.display = "none";
+  saveFileInput.addEventListener("change", () => {
+    const file = saveFileInput.files?.[0];
+    if (!file) {
+      saveFileInput.value = "";
+      return;
+    }
+    if (typeof file.text === "function") {
+      const textPromise = file.text();
+      saveFileInput.value = "";
+      void textPromise.then(
+        (json) => {
+          options.onImportSave?.(json);
+        },
+        () => {
+          // ignore file read errors
+        }
+      );
+    } else if (typeof FileReader !== "undefined") {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === "string") {
+          options.onImportSave?.(reader.result);
+        }
+      };
+      reader.readAsText(file);
+      saveFileInput.value = "";
+    } else {
+      saveFileInput.value = "";
+    }
+  });
+
+  const saveImportBtn = doc.createElement("button");
+  saveImportBtn.className = "save-import-btn";
+  saveImportBtn.textContent = "JSON 読み込み";
+  saveImportBtn.title = "JSON ファイルからセーブデータを読み込み";
+  saveImportBtn.addEventListener("click", () => {
+    saveFileInput.click?.();
+  });
+
+  savePopoverEl.appendChild(saveCloseBtn);
+  savePopoverEl.appendChild(bestSpmEl);
+  savePopoverEl.appendChild(saveNowBtn);
+  savePopoverEl.appendChild(saveExportBtn);
+  savePopoverEl.appendChild(saveImportBtn);
+  savePopoverEl.appendChild(saveFileInput);
+
   // Append to HUD bar (maintain existing order for first 10 items, then append new readouts/toggles)
   hudEl.appendChild(spmEl);
   hudEl.appendChild(speedControlsEl);
@@ -337,6 +433,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   hudEl.appendChild(stockpileEl);
   hudEl.appendChild(xrayBtn);
   hudEl.appendChild(muteBtn);
+  hudEl.appendChild(saveToggleBtn);
 
   container.appendChild(hudEl);
 
@@ -388,11 +485,44 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   container.appendChild(techDrawerEl);
   container.appendChild(seedPopoverEl);
   container.appendChild(infoDrawerEl);
+  container.appendChild(savePopoverEl);
 
   let currentSpeed: SpeedValue = 1;
   let isTechDrawerOpen = false;
   let isSeedPopoverOpen = false;
   let isInfoDrawerOpen = false;
+  let isSavePopoverOpen = false;
+
+  function closeTechDrawer(): void {
+    isTechDrawerOpen = false;
+    techDrawerEl.style.display = "none";
+    techDrawerEl.setAttribute("aria-hidden", "true");
+    techToggleBtn.setAttribute("aria-expanded", "false");
+    techToggleBtn.classList?.remove?.("active");
+  }
+
+  function closeSeedPopover(): void {
+    isSeedPopoverOpen = false;
+    seedPopoverEl.style.display = "none";
+    seedPopoverEl.setAttribute("aria-hidden", "true");
+    seedToggleBtn.classList?.remove?.("active");
+  }
+
+  function closeInfoDrawer(): void {
+    isInfoDrawerOpen = false;
+    infoDrawerEl.style.display = "none";
+    infoDrawerEl.setAttribute("aria-hidden", "true");
+    infoToggleBtn.setAttribute("aria-expanded", "false");
+    infoToggleBtn.classList?.remove?.("active");
+  }
+
+  function closeSavePopover(): void {
+    isSavePopoverOpen = false;
+    savePopoverEl.style.display = "none";
+    savePopoverEl.setAttribute("aria-hidden", "true");
+    saveToggleBtn.setAttribute("aria-expanded", "false");
+    saveToggleBtn.classList?.remove?.("active");
+  }
 
   function applyXRayActive(active: boolean): void {
     isXRayActive = active;
@@ -448,31 +578,25 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   // Outside click handler for closing popovers
   function handleOutsideClick(event: MouseEvent): void {
     const target = event.target as Node;
-    
+
     // Close tech drawer if clicked outside
-    if (isTechDrawerOpen && !techDrawerEl.contains?.(target) && !techToggleBtn.contains?.(target)) {
-      isTechDrawerOpen = false;
-      techDrawerEl.style.display = "none";
-      techDrawerEl.setAttribute("aria-hidden", "true");
-      techToggleBtn.setAttribute("aria-expanded", "false");
-      techToggleBtn.classList?.remove?.("active");
+    if (isTechDrawerOpen && target !== techDrawerEl && !techDrawerEl.contains?.(target) && target !== techToggleBtn && !techToggleBtn.contains?.(target)) {
+      closeTechDrawer();
     }
-    
+
     // Close seed popover if clicked outside
-    if (isSeedPopoverOpen && !seedPopoverEl.contains?.(target) && !seedToggleBtn.contains?.(target)) {
-      isSeedPopoverOpen = false;
-      seedPopoverEl.style.display = "none";
-      seedPopoverEl.setAttribute("aria-hidden", "true");
-      seedToggleBtn.classList?.remove?.("active");
+    if (isSeedPopoverOpen && target !== seedPopoverEl && !seedPopoverEl.contains?.(target) && target !== seedToggleBtn && !seedToggleBtn.contains?.(target)) {
+      closeSeedPopover();
     }
-    
+
     // Close info drawer if clicked outside
-    if (isInfoDrawerOpen && !infoDrawerEl.contains?.(target) && !infoToggleBtn.contains?.(target)) {
-      isInfoDrawerOpen = false;
-      infoDrawerEl.style.display = "none";
-      infoDrawerEl.setAttribute("aria-hidden", "true");
-      infoToggleBtn.setAttribute("aria-expanded", "false");
-      infoToggleBtn.classList?.remove?.("active");
+    if (isInfoDrawerOpen && target !== infoDrawerEl && !infoDrawerEl.contains?.(target) && target !== infoToggleBtn && !infoToggleBtn.contains?.(target)) {
+      closeInfoDrawer();
+    }
+
+    // Close save popover if clicked outside
+    if (isSavePopoverOpen && target !== savePopoverEl && !savePopoverEl.contains?.(target) && target !== saveToggleBtn && !saveToggleBtn.contains?.(target)) {
+      closeSavePopover();
     }
   }
 
@@ -485,22 +609,12 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     techDrawerEl.style.display = isTechDrawerOpen ? "" : "none";
     techDrawerEl.setAttribute("aria-hidden", isTechDrawerOpen ? "false" : "true");
     techToggleBtn.setAttribute("aria-expanded", isTechDrawerOpen ? "true" : "false");
-    
+
     // Close other popovers if open
-    if (isSeedPopoverOpen) {
-      isSeedPopoverOpen = false;
-      seedPopoverEl.style.display = "none";
-      seedPopoverEl.setAttribute("aria-hidden", "true");
-      seedToggleBtn.classList?.remove?.("active");
-    }
-    if (isInfoDrawerOpen) {
-      isInfoDrawerOpen = false;
-      infoDrawerEl.style.display = "none";
-      infoDrawerEl.setAttribute("aria-hidden", "true");
-      infoToggleBtn.setAttribute("aria-expanded", "false");
-      infoToggleBtn.classList?.remove?.("active");
-    }
-    
+    if (isSeedPopoverOpen) closeSeedPopover();
+    if (isInfoDrawerOpen) closeInfoDrawer();
+    if (isSavePopoverOpen) closeSavePopover();
+
     if (isTechDrawerOpen) {
       techToggleBtn.classList?.add?.("active");
     } else {
@@ -512,23 +626,12 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     isSeedPopoverOpen = !isSeedPopoverOpen;
     seedPopoverEl.style.display = isSeedPopoverOpen ? "" : "none";
     seedPopoverEl.setAttribute("aria-hidden", isSeedPopoverOpen ? "false" : "true");
-    
+
     // Close other popovers if open
-    if (isTechDrawerOpen) {
-      isTechDrawerOpen = false;
-      techDrawerEl.style.display = "none";
-      techDrawerEl.setAttribute("aria-hidden", "true");
-      techToggleBtn.setAttribute("aria-expanded", "false");
-      techToggleBtn.classList?.remove?.("active");
-    }
-    if (isInfoDrawerOpen) {
-      isInfoDrawerOpen = false;
-      infoDrawerEl.style.display = "none";
-      infoDrawerEl.setAttribute("aria-hidden", "true");
-      infoToggleBtn.setAttribute("aria-expanded", "false");
-      infoToggleBtn.classList?.remove?.("active");
-    }
-    
+    if (isTechDrawerOpen) closeTechDrawer();
+    if (isInfoDrawerOpen) closeInfoDrawer();
+    if (isSavePopoverOpen) closeSavePopover();
+
     if (isSeedPopoverOpen) {
       seedToggleBtn.classList?.add?.("active");
     } else {
@@ -541,26 +644,34 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     infoDrawerEl.style.display = isInfoDrawerOpen ? "" : "none";
     infoDrawerEl.setAttribute("aria-hidden", isInfoDrawerOpen ? "false" : "true");
     infoToggleBtn.setAttribute("aria-expanded", isInfoDrawerOpen ? "true" : "false");
-    
+
     // Close other popovers if open
-    if (isTechDrawerOpen) {
-      isTechDrawerOpen = false;
-      techDrawerEl.style.display = "none";
-      techDrawerEl.setAttribute("aria-hidden", "true");
-      techToggleBtn.setAttribute("aria-expanded", "false");
-      techToggleBtn.classList?.remove?.("active");
-    }
-    if (isSeedPopoverOpen) {
-      isSeedPopoverOpen = false;
-      seedPopoverEl.style.display = "none";
-      seedPopoverEl.setAttribute("aria-hidden", "true");
-      seedToggleBtn.classList?.remove?.("active");
-    }
-    
+    if (isTechDrawerOpen) closeTechDrawer();
+    if (isSeedPopoverOpen) closeSeedPopover();
+    if (isSavePopoverOpen) closeSavePopover();
+
     if (isInfoDrawerOpen) {
       infoToggleBtn.classList?.add?.("active");
     } else {
       infoToggleBtn.classList?.remove?.("active");
+    }
+  });
+
+  saveToggleBtn.addEventListener("click", () => {
+    isSavePopoverOpen = !isSavePopoverOpen;
+    savePopoverEl.style.display = isSavePopoverOpen ? "" : "none";
+    savePopoverEl.setAttribute("aria-hidden", isSavePopoverOpen ? "false" : "true");
+    saveToggleBtn.setAttribute("aria-expanded", isSavePopoverOpen ? "true" : "false");
+
+    // Close other popovers if open
+    if (isTechDrawerOpen) closeTechDrawer();
+    if (isSeedPopoverOpen) closeSeedPopover();
+    if (isInfoDrawerOpen) closeInfoDrawer();
+
+    if (isSavePopoverOpen) {
+      saveToggleBtn.classList?.add?.("active");
+    } else {
+      saveToggleBtn.classList?.remove?.("active");
     }
   });
 
@@ -571,6 +682,13 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
     setMuted(muted: boolean): void {
       applyMutedState(muted);
+    },
+
+    setBestSpm(bestSpm: number): void {
+      const normalized = Number.isFinite(bestSpm) ? Math.max(0, Math.round(bestSpm * 10) / 10) : 0;
+      const text = `このシード最高 SPM: ${normalized}`;
+      bestSpmEl.textContent = text;
+      rankEl.title = text;
     },
 
     update(world: WorldState): void {
@@ -787,7 +905,11 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     destroy(): void {
       // Remove outside click listener
       doc.removeEventListener?.("click", handleOutsideClick);
-      
+      closeTechDrawer();
+      closeSeedPopover();
+      closeInfoDrawer();
+      closeSavePopover();
+
       if (hudEl.parentNode === container) {
         container.removeChild(hudEl);
       }
@@ -799,6 +921,9 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
       }
       if (infoDrawerEl.parentNode === container) {
         container.removeChild(infoDrawerEl);
+      }
+      if (savePopoverEl.parentNode === container) {
+        container.removeChild(savePopoverEl);
       }
     },
   };

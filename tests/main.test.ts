@@ -107,11 +107,36 @@ import {
   initGame,
   getWebMcpHandle,
   formatActionErrorJa,
+  AUTOSAVE_STORAGE_KEY,
+  BEST_SPM_STORAGE_KEY,
+  saveWorldToStorage,
+  loadWorldFromStorage,
+  loadBestSpmMap,
+  updateBestSpmForSeed,
 } from "../src/main";
 import { FactoryScene } from "../src/game/FactoryScene";
 import { placeBuilding } from "../src/sim/actions";
+import { createWorld } from "../src/sim/world";
+import { serializeWorld } from "../src/sim/save";
+import { grantTestStockpile } from "./helpers";
 import type { WorldState } from "../src/sim/types";
 import type { InputState } from "../src/game/input";
+
+beforeEach(() => {
+  try {
+    (globalThis as { localStorage?: { clear?: () => void } }).localStorage?.clear?.();
+  } catch {
+    // ignore
+  }
+});
+
+afterEach(() => {
+  try {
+    (globalThis as { localStorage?: { clear?: () => void } }).localStorage?.clear?.();
+  } catch {
+    // ignore
+  }
+});
 
 describe("Game Loop Functions", () => {
   beforeEach(() => {
@@ -1139,6 +1164,10 @@ describe("Phase 0 main.ts P0 regressions", () => {
     public value = "";
     public disabled = false;
     public title = "";
+    public type = "";
+    public accept = "";
+    public files: Array<{ text?: () => Promise<string> }> | null = null;
+    public click: () => void = vi.fn();
     public style: Record<string, string> = {};
     public children: RichMockElement[] = [];
     public parentNode: RichMockElement | null = null;
@@ -1494,5 +1523,402 @@ describe("Phase 0 main.ts P0 regressions", () => {
     highlightSpy.mockClear();
     await handle.invokeTool("place_building", { x: 31, y: 31, type: "belt", direction: "E" }); // fails OCCUPIED
     expect(highlightSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("Phase 5 persistence, autosave, import/export, and best SPM", () => {
+  class MemoryStorage {
+    private map = new Map<string, string>();
+    getItem(key: string): string | null {
+      return this.map.get(key) ?? null;
+    }
+    setItem(key: string, value: string): void {
+      this.map.set(key, value);
+    }
+    removeItem(key: string): void {
+      this.map.delete(key);
+    }
+    clear(): void {
+      this.map.clear();
+    }
+  }
+
+  class SaveMockElement {
+    public tagName: string;
+    public id = "";
+    public className = "";
+    public value = "";
+    public disabled = false;
+    public title = "";
+    public type = "";
+    public accept = "";
+    public href = "";
+    public download = "";
+    public files: Array<{ text?: () => Promise<string> }> | null = null;
+    public click: () => void = vi.fn();
+    public style: Record<string, string> = {};
+    public children: SaveMockElement[] = [];
+    public parentNode: SaveMockElement | null = null;
+    public ownerDocument: SaveMockDocument;
+    public clientWidth = 800;
+    public clientHeight = 600;
+    public attributes = new Map<string, string>();
+    public textContent = "";
+    private listeners: Record<string, Array<(e: unknown) => void>> = {};
+
+    constructor(tagName: string, doc: SaveMockDocument) {
+      this.tagName = tagName.toLowerCase();
+      this.ownerDocument = doc;
+    }
+
+    get innerHTML(): string {
+      return "";
+    }
+    set innerHTML(_v: string) {
+      for (const c of this.children) c.parentNode = null;
+      this.children = [];
+    }
+    appendChild(child: SaveMockElement): SaveMockElement {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+    insertBefore(newNode: SaveMockElement, refNode: SaveMockElement | null): SaveMockElement {
+      newNode.parentNode = this;
+      const idx = refNode ? this.children.indexOf(refNode) : -1;
+      if (idx === -1) this.children.push(newNode);
+      else this.children.splice(idx, 0, newNode);
+      return newNode;
+    }
+    removeChild(child: SaveMockElement): SaveMockElement {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+    remove(): void {
+      this.parentNode?.removeChild(this);
+    }
+    contains(node: unknown): boolean {
+      if (!(node instanceof SaveMockElement)) return false;
+      let cur: SaveMockElement | null = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+    setAttribute(k: string, v: string): void {
+      this.attributes.set(k, v);
+    }
+    getAttribute(k: string): string | null {
+      return this.attributes.get(k) ?? null;
+    }
+    classList = {
+      add: (cls: string) => {
+        if (!this.className.split(/\s+/).includes(cls)) {
+          this.className = this.className ? `${this.className} ${cls}` : cls;
+        }
+      },
+      remove: (cls: string) => {
+        this.className = this.className
+          .split(/\s+/)
+          .filter((c) => c && c !== cls)
+          .join(" ");
+      },
+      contains: (cls: string) => this.className.split(/\s+/).includes(cls),
+      toggle: (cls: string, force?: boolean) => {
+        const has = this.classList.contains(cls);
+        if (force === true || (force === undefined && !has)) this.classList.add(cls);
+        else if (force === false || (force === undefined && has)) this.classList.remove(cls);
+      },
+    };
+    querySelectorAll(sel: string): SaveMockElement[] {
+      const result: SaveMockElement[] = [];
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      const walk = (node: SaveMockElement) => {
+        for (const child of node.children) {
+          if (cls ? child.className.split(/\s+/).includes(cls) : child.tagName === sel) {
+            result.push(child);
+          }
+          walk(child);
+        }
+      };
+      walk(this);
+      return result;
+    }
+    querySelector(sel: string): SaveMockElement | null {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+    addEventListener(event: string, fn: (e: unknown) => void): void {
+      if (!this.listeners[event]) this.listeners[event] = [];
+      this.listeners[event]!.push(fn);
+    }
+    removeEventListener(event: string, fn: (e: unknown) => void): void {
+      const arr = this.listeners[event];
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx !== -1) arr.splice(idx, 1);
+    }
+    dispatchEvent(event: string, payload: unknown = { target: this }): void {
+      for (const fn of [...(this.listeners[event] ?? [])]) {
+        fn(payload);
+      }
+    }
+  }
+
+  class SaveMockDocument {
+    public containers: Record<string, SaveMockElement> = {};
+    public body: SaveMockElement;
+    constructor() {
+      this.body = new SaveMockElement("body", this);
+      for (const id of ["game-container", "hud-container", "palette-container", "webmcp-container"]) {
+        const el = new SaveMockElement("div", this);
+        el.id = id;
+        this.containers[id] = el;
+      }
+    }
+    getElementById(id: string): SaveMockElement | null {
+      return this.containers[id] ?? null;
+    }
+    createElement(tag: string): SaveMockElement {
+      return new SaveMockElement(tag, this);
+    }
+  }
+
+  let originalLocalStorage: PropertyDescriptor | undefined;
+  let originalRequestAnimationFrame: typeof globalThis.requestAnimationFrame;
+  let originalPerformance: typeof globalThis.performance;
+  let storage: MemoryStorage;
+
+  beforeEach(() => {
+    originalLocalStorage = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    originalRequestAnimationFrame = globalThis.requestAnimationFrame;
+    originalPerformance = globalThis.performance;
+    storage = new MemoryStorage();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: storage,
+      configurable: true,
+      writable: true,
+    });
+    resetSimulationState();
+  });
+
+  afterEach(() => {
+    if (originalLocalStorage) {
+      Object.defineProperty(globalThis, "localStorage", originalLocalStorage);
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+    globalThis.requestAnimationFrame = originalRequestAnimationFrame;
+    globalThis.performance = originalPerformance;
+    vi.restoreAllMocks();
+  });
+
+  it("round-trips saveWorldToStorage / loadWorldFromStorage and rejects corrupt JSON", () => {
+    expect(loadWorldFromStorage(storage)).toBeNull();
+
+    const world = createWorld(101);
+    grantTestStockpile(world, 5000);
+    expect(placeBuilding(world, { x: 12, y: 12, type: "belt", direction: "E" }).success).toBe(true);
+    world.tick = 321;
+
+    expect(saveWorldToStorage(world, storage)).toBe(true);
+    expect(storage.getItem(AUTOSAVE_STORAGE_KEY)).toBeTruthy();
+
+    const restored = loadWorldFromStorage(storage);
+    expect(restored).not.toBeNull();
+    expect(restored!.seed).toBe(101);
+    expect(restored!.tick).toBe(321);
+    expect(restored!.tiles[12]![12]!.buildingId).toBe(world.tiles[12]![12]!.buildingId);
+
+    // Corrupt JSON falls back cleanly to null
+    storage.setItem(AUTOSAVE_STORAGE_KEY, "{corrupt-json");
+    expect(loadWorldFromStorage(storage)).toBeNull();
+
+    // Format error helper maps INVALID_SAVE
+    expect(formatActionErrorJa("INVALID_SAVE")).toBe("セーブデータの形式が不正です");
+  });
+
+  it("tracks maximum SPM per seed in updateBestSpmForSeed and filters __proto__", () => {
+    // Raw prototype-pollution payload in BEST_SPM_STORAGE_KEY
+    storage.setItem(
+      BEST_SPM_STORAGE_KEY,
+      '{"42":15,"__proto__":{"polluted":true},"bad":-3,"99":25}'
+    );
+    const loadedMap = loadBestSpmMap(storage);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(Object.prototype.hasOwnProperty.call(loadedMap, "__proto__")).toBe(false);
+    expect(loadedMap["42"]).toBe(15);
+    expect(loadedMap["99"]).toBe(25);
+    expect(loadedMap["bad"]).toBeUndefined();
+
+    // Higher SPM updates stored best; lower SPM never regresses it
+    const w = createWorld(42);
+    w.tick = 1000;
+    w.deliveryHistory = [{ tick: 900, material: "automation_module", amount: 30 }];
+    expect(updateBestSpmForSeed(w, storage)).toBe(30);
+    expect(loadBestSpmMap(storage)["42"]).toBe(30);
+
+    w.deliveryHistory = [{ tick: 900, material: "automation_module", amount: 5 }];
+    expect(updateBestSpmForSeed(w, storage)).toBe(30);
+    expect(loadBestSpmMap(storage)["42"]).toBe(30);
+  });
+
+  it("restores autosave on initGame startup, persists on reset & manual save, and validates JSON import", async () => {
+    globalThis.requestAnimationFrame = vi.fn(() => 1) as unknown as typeof globalThis.requestAnimationFrame;
+    globalThis.performance = { now: vi.fn().mockReturnValue(0) } as unknown as typeof globalThis.performance;
+
+    // Seed autosave + best SPM before calling initGame
+    const savedWorld = createWorld(777);
+    grantTestStockpile(savedWorld, 5000);
+    expect(placeBuilding(savedWorld, { x: 14, y: 14, type: "belt", direction: "E" }).success).toBe(true);
+    savedWorld.tick = 450;
+    expect(saveWorldToStorage(savedWorld, storage)).toBe(true);
+    storage.setItem(BEST_SPM_STORAGE_KEY, JSON.stringify({ "777": 48, "888": 19 }));
+
+    let capturedWorld: WorldState | null = null;
+    const origSetContext = FactoryScene.prototype.setContext;
+    vi.spyOn(FactoryScene.prototype, "setContext").mockImplementation(function (
+      this: FactoryScene,
+      world: WorldState,
+      inputState: InputState
+    ) {
+      capturedWorld = world;
+      return origSetContext.call(this, world, inputState);
+    });
+    vi.spyOn(FactoryScene.prototype, "syncWorld").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "renderTerrainTilemap").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "centerCameraOnHub").mockImplementation(() => {});
+
+    const doc = new SaveMockDocument();
+    initGame(doc as unknown as Document);
+
+    // Restored autosave world + initial best SPM shown in HUD
+    expect(capturedWorld).not.toBeNull();
+    expect(capturedWorld!.seed).toBe(777);
+    expect(capturedWorld!.tick).toBe(450);
+    expect(capturedWorld!.tiles[14]![14]!.buildingId).toBeTruthy();
+
+    const hudEl = doc.containers["hud-container"]!;
+    const paletteEl = doc.containers["palette-container"]!;
+    expect(hudEl.querySelector(".best-spm-display")!.textContent).toBe("このシード最高 SPM: 48");
+
+    // Manual save writes current world and gives feedback
+    hudEl.querySelector(".save-now-btn")!.dispatchEvent("click");
+    expect(paletteEl.querySelector(".palette-feedback")!.textContent).toBe("セーブしました");
+
+    // Import invalid JSON shows INVALID_SAVE error without replacing activeWorld
+    const fileInput = hudEl.querySelector(".save-file-input")!;
+    fileInput.files = [{ text: async () => '{"version":99,"world":{}}' }];
+    fileInput.dispatchEvent("change");
+    await Promise.resolve();
+    expect(paletteEl.querySelector(".palette-feedback")!.textContent).toBe(
+      formatActionErrorJa("INVALID_SAVE")
+    );
+    expect(capturedWorld!.seed).toBe(777);
+
+    // Switch speed to 2x, then import valid JSON -> restores world, resets speed to 1x, updates best SPM & storage
+    const speedBtns = hudEl.querySelectorAll(".speed-btn");
+    speedBtns[2]!.dispatchEvent("click");
+    expect(getSimulationSpeed()).toBe(2);
+
+    const importWorld = createWorld(888);
+    grantTestStockpile(importWorld, 2000);
+    expect(placeBuilding(importWorld, { x: 16, y: 16, type: "belt", direction: "N" }).success).toBe(true);
+    importWorld.tick = 222;
+    const importJson = serializeWorld(importWorld);
+
+    fileInput.files = [{ text: async () => importJson }];
+    fileInput.dispatchEvent("change");
+    await Promise.resolve();
+
+    expect(capturedWorld!.seed).toBe(888);
+    expect(capturedWorld!.tick).toBe(222);
+    expect(capturedWorld!.tiles[16]![16]!.buildingId).toBeTruthy();
+    expect(getSimulationSpeed()).toBe(1);
+    expect(speedBtns[1]!.classList.contains("active")).toBe(true);
+    expect(hudEl.querySelector(".best-spm-display")!.textContent).toBe("このシード最高 SPM: 19");
+    expect(paletteEl.querySelector(".palette-feedback")!.textContent).toBe(
+      "セーブデータを読み込みました"
+    );
+    expect(loadWorldFromStorage(storage)!.seed).toBe(888);
+
+    // Resetting world via random-btn saves the fresh world to AUTOSAVE_STORAGE_KEY
+    hudEl.querySelector(".random-btn")!.dispatchEvent("click");
+    const afterResetStored = loadWorldFromStorage(storage);
+    expect(afterResetStored).not.toBeNull();
+    expect(afterResetStored!.seed).toBe(capturedWorld!.seed);
+    expect(afterResetStored!.tick).toBe(0);
+  });
+
+  it("handles SecurityError from globalThis.localStorage getter and deduplicates beforeunload/pagehide listeners across repeated initGame() calls", () => {
+    globalThis.requestAnimationFrame = vi.fn(() => 1) as unknown as typeof globalThis.requestAnimationFrame;
+    globalThis.performance = { now: vi.fn().mockReturnValue(0) } as unknown as typeof globalThis.performance;
+
+    // 1. Replace globalThis.localStorage with a throwing getter (SecurityError)
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() {
+        throw new Error("SecurityError: access denied");
+      },
+    });
+
+    const w = createWorld(55);
+    expect(saveWorldToStorage(w)).toBe(false);
+    expect(loadWorldFromStorage()).toBeNull();
+    expect(loadBestSpmMap()).toEqual({});
+    expect(updateBestSpmForSeed(w)).toBe(0);
+
+    // Track window addEventListener / removeEventListener across repeated initGame()
+    const origWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+    const listeners = new Map<string, Set<() => void>>();
+    const mockWindow = {
+      innerWidth: 1280,
+      addEventListener: vi.fn((type: string, fn: () => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      }),
+      removeEventListener: vi.fn((type: string, fn: () => void) => {
+        listeners.get(type)?.delete(fn);
+      }),
+    };
+    Object.defineProperty(globalThis, "window", {
+      value: mockWindow,
+      configurable: true,
+      writable: true,
+    });
+
+    vi.spyOn(FactoryScene.prototype, "syncWorld").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "renderTerrainTilemap").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "centerCameraOnHub").mockImplementation(() => {});
+
+    try {
+      const doc1 = new SaveMockDocument();
+      expect(() => initGame(doc1 as unknown as Document)).not.toThrow();
+      expect(listeners.get("beforeunload")?.size).toBe(1);
+      expect(listeners.get("pagehide")?.size).toBe(1);
+
+      const doc2 = new SaveMockDocument();
+      expect(() => initGame(doc2 as unknown as Document)).not.toThrow();
+      expect(listeners.get("beforeunload")?.size).toBe(1);
+      expect(listeners.get("pagehide")?.size).toBe(1);
+
+      // Invoking lifecycle handlers must not throw even when localStorage getter throws SecurityError
+      for (const fn of listeners.get("beforeunload") ?? []) {
+        expect(() => fn()).not.toThrow();
+      }
+      for (const fn of listeners.get("pagehide") ?? []) {
+        expect(() => fn()).not.toThrow();
+      }
+    } finally {
+      if (origWindowDesc) {
+        Object.defineProperty(globalThis, "window", origWindowDesc);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
   });
 });

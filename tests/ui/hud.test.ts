@@ -17,6 +17,11 @@ class MockElement {
   public title: string = "";
   public ariaExpanded: string = "";
   public ariaHidden: string = "";
+  public type: string = "";
+  public accept: string = "";
+  public value: string = "";
+  public files: Array<{ text?: () => Promise<string> }> | null = null;
+  public click: () => void = vi.fn();
 
   appendChild(child: MockElement): void { child.parentNode = this; this.children.push(child); }
   removeChild(child: MockElement): void { const idx = this.children.indexOf(child); if (idx !== -1) { this.children.splice(idx, 1); child.parentNode = null; } }
@@ -162,7 +167,7 @@ describe("mountHud", () => {
 
   it("should cleanup on destroy", () => {
     const handle = mountHud(container as unknown as HTMLElement);
-    expect(container.children).toHaveLength(4); // hud-bar + tech-drawer + seed-popover + info-drawer
+    expect(container.children).toHaveLength(5); // hud-bar + tech-drawer + seed-popover + info-drawer + save-popover
     handle.destroy();
     expect(container.children).toHaveLength(0);
   });
@@ -667,7 +672,7 @@ describe("mountHud", () => {
 
   it("should cleanup on destroy", () => {
     const handle = mountHud(container as unknown as HTMLElement);
-    expect(container.children).toHaveLength(4); // hud-bar + tech-drawer + seed-popover + info-drawer
+    expect(container.children).toHaveLength(5); // hud-bar + tech-drawer + seed-popover + info-drawer + save-popover
     handle.destroy();
     expect(container.children).toHaveLength(0);
   });
@@ -945,7 +950,7 @@ describe("mountHud", () => {
 
   it("should cleanup info drawer on destroy", () => {
     const handle = mountHud(container as unknown as HTMLElement);
-    expect(container.children).toHaveLength(4); // hud-bar + tech-drawer + seed-popover + info-drawer
+    expect(container.children).toHaveLength(5); // hud-bar + tech-drawer + seed-popover + info-drawer + save-popover
     handle.destroy();
     expect(container.children).toHaveLength(0);
   });
@@ -1074,5 +1079,86 @@ describe("mountHud", () => {
     expect(muteBtn.textContent).toBe("音声");
 
     handle.destroy();
+  });
+
+  it("wires Phase 5 save popover controls, mutual exclusion, best SPM display, and file import", async () => {
+    const onSaveNow = vi.fn();
+    const onExportSave = vi.fn();
+    const onImportSave = vi.fn();
+    const handle = mountHud(container as unknown as HTMLElement, {
+      onSaveNow,
+      onExportSave,
+      onImportSave,
+    });
+
+    const saveToggleBtn = container.querySelector(".save-toggle-btn")!;
+    const savePopover = container.querySelector(".save-popover")!;
+    const techToggleBtn = container.querySelector(".tech-toggle-btn")!;
+    const techDrawer = container.querySelector(".tech-drawer")!;
+    const seedToggleBtn = container.querySelector(".seed-toggle-btn")!;
+    const seedPopover = container.querySelector(".seed-popover")!;
+    const infoToggleBtn = container.querySelector(".info-toggle-btn")!;
+    const infoDrawer = container.querySelector(".info-drawer")!;
+
+    expect(savePopover.style.display).toBe("none");
+    expect(savePopover.getAttribute("aria-hidden")).toBe("true");
+    expect(saveToggleBtn.getAttribute("aria-expanded")).toBe("false");
+
+    // Open tech drawer, then open save popover -> tech drawer closes (mutual exclusion)
+    techToggleBtn.dispatchEvent("click");
+    expect(techDrawer.style.display).not.toBe("none");
+    saveToggleBtn.dispatchEvent("click");
+    expect(savePopover.style.display).not.toBe("none");
+    expect(savePopover.getAttribute("aria-hidden")).toBe("false");
+    expect(saveToggleBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(techDrawer.style.display).toBe("none");
+
+    // Opening seed or info drawer closes save popover
+    seedToggleBtn.dispatchEvent("click");
+    expect(seedPopover.style.display).not.toBe("none");
+    expect(savePopover.style.display).toBe("none");
+
+    saveToggleBtn.dispatchEvent("click");
+    expect(savePopover.style.display).not.toBe("none");
+    infoToggleBtn.dispatchEvent("click");
+    expect(infoDrawer.style.display).not.toBe("none");
+    expect(savePopover.style.display).toBe("none");
+
+    // Reopen and close via close button
+    saveToggleBtn.dispatchEvent("click");
+    expect(savePopover.style.display).not.toBe("none");
+    const closeBtn = savePopover.querySelector(".save-close-btn")!;
+    closeBtn.dispatchEvent("click");
+    expect(savePopover.style.display).toBe("none");
+
+    // Best SPM display
+    const bestSpmEl = container.querySelector(".best-spm-display")!;
+    expect(bestSpmEl.textContent).toBe("このシード最高 SPM: 0");
+    handle.setBestSpm?.(42);
+    expect(bestSpmEl.textContent).toBe("このシード最高 SPM: 42");
+    handle.setBestSpm?.(-5);
+    expect(bestSpmEl.textContent).toBe("このシード最高 SPM: 0");
+
+    // Manual save & export callbacks
+    container.querySelector(".save-now-btn")!.dispatchEvent("click");
+    expect(onSaveNow).toHaveBeenCalledTimes(1);
+
+    container.querySelector(".save-export-btn")!.dispatchEvent("click");
+    expect(onExportSave).toHaveBeenCalledTimes(1);
+
+    // Import button triggers hidden file input click; file change forwards JSON
+    const fileInput = container.querySelector(".save-file-input")!;
+    container.querySelector(".save-import-btn")!.dispatchEvent("click");
+    expect(fileInput.click).toHaveBeenCalledTimes(1);
+
+    fileInput.value = "C:\\fakepath\\save.json";
+    fileInput.files = [{ text: async () => '{"version":1,"world":{}}' }];
+    fileInput.dispatchEvent("change");
+    await Promise.resolve();
+    expect(fileInput.value).toBe("");
+    expect(onImportSave).toHaveBeenCalledWith('{"version":1,"world":{}}');
+
+    handle.destroy();
+    expect(container.children).toHaveLength(0);
   });
 });

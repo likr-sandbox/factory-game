@@ -75,7 +75,7 @@ html, body {
   border-top: none;
   padding: 4px 10px;
   position: relative;
-  z-index: 20;
+  z-index: 100;
   overflow: visible;
   display: flex;
   align-items: center;
@@ -215,6 +215,60 @@ html, body {
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
 }
 
+.save-popover {
+  position: absolute;
+  top: 100%;
+  right: 8px;
+  left: auto;
+  background-color: var(--panel-bg);
+  border: 2px solid var(--border-color);
+  border-radius: 6px;
+  padding: 10px;
+  z-index: 80;
+  min-width: 240px;
+  max-width: min(320px, calc(100vw - 16px));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
+.best-spm-display {
+  padding: 6px 8px;
+  background-color: var(--bg-light);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.save-now-btn,
+.save-export-btn,
+.save-import-btn {
+  padding: 6px 10px;
+  background-color: var(--bg-medium);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.save-now-btn:hover,
+.save-export-btn:hover,
+.save-import-btn:hover {
+  background-color: var(--border-color);
+  border-color: var(--accent-color);
+}
+
+.save-file-input {
+  display: none;
+}
+
 .info-section {
   padding: 6px 8px;
   background-color: var(--bg-light);
@@ -226,7 +280,8 @@ html, body {
 }
 
 .tech-close-btn,
-.info-close-btn {
+.info-close-btn,
+.save-close-btn {
   align-self: flex-end;
   min-width: 32px;
   min-height: 32px;
@@ -241,13 +296,15 @@ html, body {
 }
 
 .tech-close-btn:hover,
-.info-close-btn:hover {
+.info-close-btn:hover,
+.save-close-btn:hover {
   border-color: var(--accent-color);
 }
 
 .tech-toggle-btn,
 .seed-toggle-btn,
 .info-toggle-btn,
+.save-toggle-btn,
 .repair-all-btn,
 .xray-btn,
 .mute-btn {
@@ -274,6 +331,7 @@ html, body {
 .tech-toggle-btn:hover:not(:disabled),
 .seed-toggle-btn:hover:not(:disabled),
 .info-toggle-btn:hover:not(:disabled),
+.save-toggle-btn:hover:not(:disabled),
 .xray-btn:hover:not(:disabled),
 .mute-btn:hover:not(:disabled) {
   background-color: var(--border-color);
@@ -287,6 +345,7 @@ html, body {
 .tech-toggle-btn.active,
 .seed-toggle-btn.active,
 .info-toggle-btn.active,
+.save-toggle-btn.active,
 .xray-btn.active,
 .mute-btn.active {
   background-color: var(--accent-color);
@@ -664,6 +723,13 @@ html, body {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.palette-action-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .palette-icon {
@@ -1142,7 +1208,12 @@ html, body {
   .palette-btn,
   .palette-action-btn,
   .palette-preselect-bar select,
-  .inspector-panel select {
+  .inspector-panel select,
+  .save-toggle-btn,
+  .save-now-btn,
+  .save-export-btn,
+  .save-import-btn,
+  .save-close-btn {
     min-width: 44px;
     min-height: 44px;
   }
@@ -1269,6 +1340,11 @@ html, body {
   .inspector-close-btn,
   .tutorial-card-toggle,
   .info-toggle-btn,
+  .save-toggle-btn,
+  .save-now-btn,
+  .save-export-btn,
+  .save-import-btn,
+  .save-close-btn,
   .webmcp-panel-toggle,
   .minimap-toggle-btn,
   .info-close-btn,
@@ -1326,6 +1402,7 @@ html, body {
 
   .palette-btn {
     padding: 6px 10px;
+    flex-shrink: 0;
   }
 
   .palette-icon {
@@ -1340,6 +1417,7 @@ html, body {
   .palette-action-btn {
     padding: 6px 10px;
     font-size: 12px;
+    flex-shrink: 0;
   }
 
   /* Camera controls top-left inside #game-container */
@@ -1462,7 +1540,8 @@ html, body {
   .hud-popover,
   .tech-drawer,
   .seed-popover,
-  .info-drawer {
+  .info-drawer,
+  .save-popover {
     position: fixed !important;
     left: 8px !important;
     right: 8px !important;
