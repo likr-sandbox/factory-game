@@ -187,124 +187,242 @@ describe("World Generator", () => {
     });
   });
 
-  describe("Tiered Resource Distribution (24 seeds)", () => {
-    const seeds = [1, 42, 100, 200, 333, 555, 777, 888, 999, 1112, 2223, 3334, 4444, 5555, 6666, 7777, 8888, 9999, 11111, 13579, 24680, 12121, 34343, 56565];
-    function euclideanDistance(x: number, y: number): number { const dx = x - 31.5; const dy = y - 31.5; return Math.sqrt(dx * dx + dy * dy); }
-    function findConnectedCluster(tiles: any[][], startX: number, startY: number, material: string): { size: number; positions: { x: number; y: number }[] } {
+  describe("3-Tier 14-Cluster Resource Distribution (50 seeds)", () => {
+    const seeds = Array.from({ length: 50 }, (_, i) => i * 137 + 1);
+
+    interface ClusterInfo {
+      material: string;
+      tier: 1 | 2 | 3;
+      tiles: Array<{ x: number; y: number; remaining: number }>;
+      centroid: { x: number; y: number };
+    }
+
+    function distFromHubCenter(x: number, y: number): number {
+      return Math.hypot(x - 31.5, y - 31.5);
+    }
+
+    function angleDiff(a: number, b: number): number {
+      let diff = Math.abs(a - b);
+      if (diff > Math.PI) diff = 2 * Math.PI - diff;
+      return diff;
+    }
+
+    function extractClusters(world: ReturnType<typeof createWorld>): ClusterInfo[] {
       const visited = new Set<string>();
-      const positions: { x: number; y: number }[] = [];
-      const queue: { x: number; y: number }[] = [{ x: startX, y: startY }];
-      visited.add(`${startX},${startY}`);
-      while (queue.length > 0) {
-        const pos = queue.shift()!;
-        positions.push(pos);
-        for (const n of [{ x: pos.x + 1, y: pos.y }, { x: pos.x - 1, y: pos.y }, { x: pos.x, y: pos.y + 1 }, { x: pos.x, y: pos.y - 1 }]) {
-          const key = `${n.x},${n.y}`;
-          if (n.x < 0 || n.x >= 64 || n.y < 0 || n.y >= 64 || visited.has(key)) continue;
-          const tile = tiles[n.y]![n.x]!;
-          if (tile.deposit?.material === material) { visited.add(key); queue.push(n); }
+      const clusters: ClusterInfo[] = [];
+
+      for (let y = 0; y < world.height; y++) {
+        for (let x = 0; x < world.width; x++) {
+          const tile = world.tiles[y]![x]!;
+          if (!tile.deposit || visited.has(`${x},${y}`)) continue;
+
+          const material = tile.deposit.material;
+          const queue: Array<{ x: number; y: number }> = [{ x, y }];
+          const tiles: Array<{ x: number; y: number; remaining: number }> = [];
+          visited.add(`${x},${y}`);
+
+          while (queue.length > 0) {
+            const cur = queue.shift()!;
+            const curTile = world.tiles[cur.y]![cur.x]!;
+            tiles.push({ x: cur.x, y: cur.y, remaining: curTile.deposit!.remaining });
+
+            for (const n of [
+              { x: cur.x + 1, y: cur.y },
+              { x: cur.x - 1, y: cur.y },
+              { x: cur.x, y: cur.y + 1 },
+              { x: cur.x, y: cur.y - 1 },
+            ]) {
+              const key = `${n.x},${n.y}`;
+              if (n.x < 0 || n.x >= world.width || n.y < 0 || n.y >= world.height || visited.has(key)) continue;
+              const nTile = world.tiles[n.y]![n.x]!;
+              if (nTile.deposit?.material === material) {
+                visited.add(key);
+                queue.push(n);
+              }
+            }
+          }
+
+          const cx = tiles.reduce((s, t) => s + t.x, 0) / tiles.length;
+          const cy = tiles.reduce((s, t) => s + t.y, 0) / tiles.length;
+          const d0 = distFromHubCenter(tiles[0]!.x, tiles[0]!.y);
+          const tier: 1 | 2 | 3 = d0 <= 10.0 ? 1 : d0 <= 18.5 ? 2 : 3;
+
+          clusters.push({ material, tier, tiles, centroid: { x: cx, y: cy } });
         }
       }
-      return { size: positions.length, positions };
+
+      return clusters;
     }
-    function bfsReachable(tiles: any[][], starts: { x: number; y: number }[], targets: { x: number; y: number }[]): boolean {
+
+    function bfsGrassReachable(
+      world: ReturnType<typeof createWorld>,
+      starts: Array<{ x: number; y: number }>,
+      targetTiles: Array<{ x: number; y: number }>
+    ): boolean {
+      const targetSet = new Set(targetTiles.map((p) => `${p.x},${p.y}`));
       const visited = new Set<string>();
-      const queue = [...starts.map(p => ({ pos: p }))];
-      for (const start of starts) visited.add(`${start.x},${start.y}`);
-      const targetSet = new Set(targets.map(p => `${p.x},${p.y}`));
-      while (queue.length > 0) {
-        const { pos } = queue.shift()!;
+      const queue = [...starts];
+      for (const s of starts) visited.add(`${s.x},${s.y}`);
+
+      let head = 0;
+      while (head < queue.length) {
+        const pos = queue[head++]!;
         if (targetSet.has(`${pos.x},${pos.y}`)) return true;
-        for (const n of [{ x: pos.x + 1, y: pos.y }, { x: pos.x - 1, y: pos.y }, { x: pos.x, y: pos.y + 1 }, { x: pos.x, y: pos.y - 1 }]) {
+
+        for (const n of [
+          { x: pos.x + 1, y: pos.y },
+          { x: pos.x - 1, y: pos.y },
+          { x: pos.x, y: pos.y + 1 },
+          { x: pos.x, y: pos.y - 1 },
+        ]) {
           const key = `${n.x},${n.y}`;
-          if (n.x < 0 || n.x >= 64 || n.y < 0 || n.y >= 64 || visited.has(key)) continue;
-          const tile = tiles[n.y]![n.x]!;
-          if (tile.terrain === "grass") { visited.add(key); queue.push({ pos: n }); }
+          if (n.x < 0 || n.x >= world.width || n.y < 0 || n.y >= world.height || visited.has(key)) continue;
+          const tile = world.tiles[n.y]![n.x]!;
+          if (targetSet.has(key)) {
+            return true;
+          }
+          if (tile.terrain === "grass" && tile.deposit === null && !isHubTile(world, n.x, n.y)) {
+            visited.add(key);
+            queue.push(n);
+          }
         }
       }
       return false;
     }
-    for (const seed of seeds) {
-      describe(`Seed ${seed}`, () => {
-        it("Hub 2x2 tiles remain grass with buildingId===hub and deposit===null", () => {
-          const world = createWorld(seed);
-          for (const coord of [{ x: 31, y: 31 }, { x: 32, y: 31 }, { x: 31, y: 32 }, { x: 32, y: 32 }]) {
-            const tile = world.tiles[coord.y]![coord.x]!;
-            expect(tile.terrain).toBe("grass");
-            expect(tile.buildingId).toBe("hub");
-            expect(tile.deposit).toBeNull();
+
+    it.each(seeds)("seed %i satisfies all 14-cluster, angle, spacing, gradient, and BFS reachability invariants", (seed) => {
+      const world = createWorld(seed);
+
+      // 1) Hub 2x2 tiles remain grass with buildingId === "hub" and deposit === null
+      for (const coord of [
+        { x: 31, y: 31 },
+        { x: 32, y: 31 },
+        { x: 31, y: 32 },
+        { x: 32, y: 32 },
+      ]) {
+        const tile = world.tiles[coord.y]![coord.x]!;
+        expect(tile.terrain).toBe("grass");
+        expect(tile.buildingId).toBe("hub");
+        expect(tile.deposit).toBeNull();
+      }
+
+      // 2) Exact 14 clusters (2 Tier 1 + 5 Tier 2 + 7 Tier 3)
+      const clusters = extractClusters(world);
+      expect(clusters).toHaveLength(14);
+
+      const t1 = clusters.filter((c) => c.tier === 1);
+      const t2 = clusters.filter((c) => c.tier === 2);
+      const t3 = clusters.filter((c) => c.tier === 3);
+      expect(t1).toHaveLength(2);
+      expect(t2).toHaveLength(5);
+      expect(t3).toHaveLength(7);
+
+      const countMats = (list: ClusterInfo[]) =>
+        list.reduce<Record<string, number>>((acc, c) => {
+          acc[c.material] = (acc[c.material] ?? 0) + 1;
+          return acc;
+        }, {});
+
+      expect(countMats(t1)).toEqual({ iron_ore: 1, copper_ore: 1 });
+      expect(countMats(t2)).toEqual({ iron_ore: 2, copper_ore: 1, coal: 1, silica_sand: 1 });
+      expect(countMats(t3)).toEqual({ iron_ore: 2, copper_ore: 2, coal: 2, silica_sand: 1 });
+
+      // 3) Per-tier distance bands, grass terrain, tile counts, deposit ranges, and richness gradient
+      for (const c of clusters) {
+        for (const t of c.tiles) {
+          const tile = world.tiles[t.y]![t.x]!;
+          expect(tile.terrain).toBe("grass");
+          expect(isHubTile(world, t.x, t.y)).toBe(false);
+          const d = distFromHubCenter(t.x, t.y);
+          if (c.tier === 1) {
+            expect(d).toBeGreaterThanOrEqual(5.5);
+            expect(d).toBeLessThanOrEqual(10.0);
+            expect(t.remaining).toBeGreaterThanOrEqual(450);
+            expect(t.remaining).toBeLessThanOrEqual(750);
+          } else if (c.tier === 2) {
+            expect(d).toBeGreaterThanOrEqual(11.0);
+            expect(d).toBeLessThanOrEqual(18.5);
+            if (c.material === "iron_ore") {
+              expect(t.remaining).toBeGreaterThanOrEqual(1000);
+              expect(t.remaining).toBeLessThanOrEqual(1500);
+            } else if (c.material === "coal") {
+              expect(t.remaining).toBeGreaterThanOrEqual(900);
+              expect(t.remaining).toBeLessThanOrEqual(1400);
+            } else {
+              expect(t.remaining).toBeGreaterThanOrEqual(800);
+              expect(t.remaining).toBeLessThanOrEqual(1300);
+            }
+          } else {
+            expect(d).toBeGreaterThanOrEqual(19.5);
+            expect(d).toBeLessThanOrEqual(29.0);
+            expect(t.remaining).toBeGreaterThanOrEqual(2000);
+            expect(t.remaining).toBeLessThanOrEqual(3500);
           }
-        });
-        it("Near-hub ring (5.5<=dist<=10) has iron_ore and copper_ore clusters with >=4 tiles and 400-700 amount", () => {
-          const world = createWorld(seed);
-          const ironClusters: { size: number; amount: number }[] = [];
-          const copperClusters: { size: number; amount: number }[] = [];
-          const checked = new Set<string>();
-          for (let y = 0; y < 64; y++) {
-            for (let x = 0; x < 64; x++) {
-              const dist = euclideanDistance(x, y);
-              if (dist < 5.5 || dist > 10) continue;
-              const tile = world.tiles[y]![x]!;
-              const key = `${x},${y}`;
-              if (checked.has(key)) continue;
-              if (tile.deposit?.material === "iron_ore") { const c = findConnectedCluster(world.tiles, x, y, "iron_ore"); if (c.size >= 4) ironClusters.push({ size: c.size, amount: tile.deposit.remaining }); for (const p of c.positions) checked.add(`${p.x},${p.y}`); }
-              else if (tile.deposit?.material === "copper_ore") { const c = findConnectedCluster(world.tiles, x, y, "copper_ore"); if (c.size >= 4) copperClusters.push({ size: c.size, amount: tile.deposit.remaining }); for (const p of c.positions) checked.add(`${p.x},${p.y}`); }
+        }
+
+        if (c.tier === 1) {
+          if (c.material === "iron_ore") {
+            expect(c.tiles.length).toBeGreaterThanOrEqual(6);
+            expect(c.tiles.length).toBeLessThanOrEqual(7);
+          } else {
+            expect(c.tiles.length).toBeGreaterThanOrEqual(5);
+            expect(c.tiles.length).toBeLessThanOrEqual(6);
+          }
+        } else if (c.tier === 2) {
+          expect(c.tiles.length).toBeGreaterThanOrEqual(6);
+          expect(c.tiles.length).toBeLessThanOrEqual(8);
+        } else {
+          expect(c.tiles.length).toBeGreaterThanOrEqual(8);
+          expect(c.tiles.length).toBeLessThanOrEqual(12);
+        }
+
+        // Richness gradient: center/richest tile > edge tile
+        const sortedByCentroidDist = [...c.tiles].sort(
+          (a, b) =>
+            Math.hypot(a.x - c.centroid.x, a.y - c.centroid.y) -
+            Math.hypot(b.x - c.centroid.x, b.y - c.centroid.y)
+        );
+        const centerTile = sortedByCentroidDist[0]!;
+        const edgeTile = sortedByCentroidDist[sortedByCentroidDist.length - 1]!;
+        expect(centerTile.remaining).toBeGreaterThan(edgeTile.remaining);
+      }
+
+      // 4) Tier 1 iron_ore and copper_ore angular separation >= 90° (Math.PI / 2)
+      const t1Iron = t1.find((c) => c.material === "iron_ore")!;
+      const t1Copper = t1.find((c) => c.material === "copper_ore")!;
+      const ironAngle = Math.atan2(t1Iron.centroid.y - 31.5, t1Iron.centroid.x - 31.5);
+      const copperAngle = Math.atan2(t1Copper.centroid.y - 31.5, t1Copper.centroid.x - 31.5);
+      expect(angleDiff(ironAngle, copperAngle)).toBeGreaterThanOrEqual(Math.PI / 2);
+
+      // 5) Minimum Euclidean spacing >= 4 between any two distinct clusters
+      for (let i = 0; i < clusters.length; i++) {
+        for (let j = i + 1; j < clusters.length; j++) {
+          for (const a of clusters[i]!.tiles) {
+            for (const b of clusters[j]!.tiles) {
+              expect(Math.hypot(a.x - b.x, a.y - b.y)).toBeGreaterThanOrEqual(4);
             }
           }
-          expect(ironClusters.some(c => c.amount >= 400 && c.amount <= 700)).toBe(true);
-          expect(copperClusters.some(c => c.amount >= 400 && c.amount <= 700)).toBe(true);
-        });
-        it("Both starter iron_ore and copper_ore clusters are reachable from hub perimeter", () => {
-          const world = createWorld(seed);
-          const hubPerimeter: { x: number; y: number }[] = [];
-          for (let dy = -1; dy <= 2; dy++) { for (let dx = -1; dx <= 2; dx++) { const x = 31 + dx, y = 31 + dy; if (x < 0 || x >= 64 || y < 0 || y >= 64) continue; if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) continue; const tile = world.tiles[y]![x]!; if (tile.terrain === "grass" && tile.deposit === null) hubPerimeter.push({ x, y }); } }
-          const ironTargets: { x: number; y: number }[] = [];
-          const copperTargets: { x: number; y: number }[] = [];
-          for (let y = 0; y < 64; y++) { for (let x = 0; x < 64; x++) { const dist = euclideanDistance(x, y); if (dist < 5.5 || dist > 10) continue; const tile = world.tiles[y]![x]!; if (tile.deposit?.material === "iron_ore") ironTargets.push({ x, y }); else if (tile.deposit?.material === "copper_ore") copperTargets.push({ x, y }); } }
-          expect(bfsReachable(world.tiles, hubPerimeter, ironTargets)).toBe(true);
-          expect(bfsReachable(world.tiles, hubPerimeter, copperTargets)).toBe(true);
-        });
-        it("Mid-distance ring (10<=dist<18) has coal and silica_sand clusters with >=4 tiles and 600-1200 amount", () => {
-          const world = createWorld(seed);
-          const coalClusters: { size: number; amount: number }[] = [];
-          const silicaClusters: { size: number; amount: number }[] = [];
-          const checked = new Set<string>();
-          for (let y = 0; y < 64; y++) {
-            for (let x = 0; x < 64; x++) {
-              const dist = euclideanDistance(x, y);
-              if (dist < 10 || dist >= 18) continue;
-              const tile = world.tiles[y]![x]!;
-              const key = `${x},${y}`;
-              if (checked.has(key)) continue;
-              if (tile.deposit?.material === "coal") { const c = findConnectedCluster(world.tiles, x, y, "coal"); if (c.size >= 4) coalClusters.push({ size: c.size, amount: tile.deposit.remaining }); for (const p of c.positions) checked.add(`${p.x},${p.y}`); }
-              else if (tile.deposit?.material === "silica_sand") { const c = findConnectedCluster(world.tiles, x, y, "silica_sand"); if (c.size >= 4) silicaClusters.push({ size: c.size, amount: tile.deposit.remaining }); for (const p of c.positions) checked.add(`${p.x},${p.y}`); }
-            }
+        }
+      }
+
+      // 6) 100% Hub-perimeter grass BFS reachability to all 14 clusters
+      const hubPerimeter: Array<{ x: number; y: number }> = [];
+      for (let dy = -1; dy <= 2; dy++) {
+        for (let dx = -1; dx <= 2; dx++) {
+          const x = 31 + dx;
+          const y = 31 + dy;
+          if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1) continue;
+          const tile = world.tiles[y]![x]!;
+          if (tile.terrain === "grass" && tile.deposit === null) {
+            hubPerimeter.push({ x, y });
           }
-          expect(coalClusters.some(c => c.amount >= 600 && c.amount <= 1200)).toBe(true);
-          expect(silicaClusters.some(c => c.amount >= 600 && c.amount <= 1200)).toBe(true);
-        });
-        it("Outer area (18<=dist<=29) has all 4 resource types with >=6 tiles and 1500-3500 amount", () => {
-          const world = createWorld(seed);
-          const found = { iron_ore: false, copper_ore: false, coal: false, silica_sand: false };
-          const checked = new Set<string>();
-          for (let y = 0; y < 64; y++) {
-            for (let x = 0; x < 64; x++) {
-              const dist = euclideanDistance(x, y);
-              if (dist < 18 || dist > 29) continue;
-              const tile = world.tiles[y]![x]!;
-              const key = `${x},${y}`;
-              if (checked.has(key)) continue;
-              for (const mat of ["iron_ore", "copper_ore", "coal", "silica_sand"] as const) {
-                if (tile.deposit?.material === mat) { const c = findConnectedCluster(world.tiles, x, y, mat); if (c.size >= 6 && tile.deposit.remaining >= 1500 && tile.deposit.remaining <= 3500) found[mat] = true; for (const p of c.positions) checked.add(`${p.x},${p.y}`); }
-              }
-            }
-          }
-          expect(found.iron_ore).toBe(true);
-          expect(found.copper_ore).toBe(true);
-          expect(found.coal).toBe(true);
-          expect(found.silica_sand).toBe(true);
-        });
-      });
-    }
+        }
+      }
+      expect(hubPerimeter.length).toBeGreaterThan(0);
+
+      for (const c of clusters) {
+        expect(bfsGrassReachable(world, hubPerimeter, c.tiles)).toBe(true);
+      }
+    });
   });
 });
