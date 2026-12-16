@@ -3,6 +3,7 @@ import {
   calculateSpm,
   updateSpmStats,
   getSpmSummary,
+  getEndgameRank,
   TICKS_PER_MINUTE,
 } from "../../src/sim/stats";
 import type { WorldState, DeliveryRecord } from "../../src/sim/types";
@@ -41,14 +42,36 @@ describe("SPM Statistics", () => {
       expect(summary.perMaterial.automation_module).toBe(20);
     });
 
-    it("should not count non-final/non-electronic materials", () => {
+    it("counts all materials in perMaterial and totalIpm while isolating spm to automation_module and electronicSpm to electronic/final", () => {
       const history: DeliveryRecord[] = [
         { tick: 100, material: "iron_plate", amount: 100 },
+        { tick: 100, material: "microchip", amount: 5 },
         { tick: 100, material: "automation_module", amount: 3 },
       ];
       const summary = calculateSpm(history, 100);
-      expect(summary.perMaterial.iron_plate).toBeUndefined();
+      expect(summary.perMaterial.iron_plate).toBe(100);
+      expect(summary.perMaterial.microchip).toBe(5);
       expect(summary.perMaterial.automation_module).toBe(3);
+      expect(summary.totalIpm).toBe(108);
+      expect(summary.electronicSpm).toBe(8);
+      expect(summary.totalSpm).toBe(8);
+      expect(summary.spm).toBe(3);
+      expect(summary.endgameRank).toBe("none");
+    });
+
+    it("computes endgameRank thresholds for none (<15), bronze (>=15), silver (>=30), gold (>=60)", () => {
+      expect(getEndgameRank(0)).toBe("none");
+      expect(getEndgameRank(14)).toBe("none");
+      expect(getEndgameRank(15)).toBe("bronze");
+      expect(getEndgameRank(29)).toBe("bronze");
+      expect(getEndgameRank(30)).toBe("silver");
+      expect(getEndgameRank(59)).toBe("silver");
+      expect(getEndgameRank(60)).toBe("gold");
+      expect(getEndgameRank(120)).toBe("gold");
+
+      expect(calculateSpm([{ tick: 100, material: "automation_module", amount: 15 }], 100).endgameRank).toBe("bronze");
+      expect(calculateSpm([{ tick: 100, material: "automation_module", amount: 30 }], 100).endgameRank).toBe("silver");
+      expect(calculateSpm([{ tick: 100, material: "automation_module", amount: 60 }], 100).endgameRank).toBe("gold");
     });
 
     it("should normalize to per-minute rate when windowTicks != TICKS_PER_MINUTE", () => {

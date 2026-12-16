@@ -2,6 +2,8 @@
 import { describe, it, expect } from "vitest";
 import {
   awardResearchPoints, calculateTotalResearchPoints, unlockTech, getMissingPrerequisites,
+  getMissingDeliveries, isEndlessTechId, getEndlessResearchLevel, getEndlessResearchCost,
+  getMiningSpeedMultiplier, getCraftingSpeedMultiplier,
   isBuildingUnlocked, isRecipeUnlocked, getTechTreeStatus,
   startTutorial, getCurrentTutorialStep, completeTutorialStep, getTutorialProgress,
 } from "../../src/sim/progression";
@@ -28,19 +30,19 @@ describe("Research Points", () => {
   it("should award points for iron_plate delivery", () => {
     const w = createWorld();
     const pts = awardResearchPoints(w, "iron_plate", 5);
-    expect(pts).toBe(10); expect(w.researchPoints).toBe(10);
+    expect(pts).toBe(5); expect(w.researchPoints).toBe(5);
   });
 
   it("should award points for copper_plate delivery", () => {
     const w = createWorld();
     const pts = awardResearchPoints(w, "copper_plate", 3);
-    expect(pts).toBe(6); expect(w.researchPoints).toBe(6);
+    expect(pts).toBe(3); expect(w.researchPoints).toBe(3);
   });
 
   it("should award higher points for advanced materials", () => {
     const w = createWorld();
-    expect(awardResearchPoints(w, "microchip", 2)).toBe(150);
-    expect(awardResearchPoints(w, "automation_module", 1)).toBe(240);
+    expect(awardResearchPoints(w, "microchip", 2)).toBe(140);
+    expect(awardResearchPoints(w, "automation_module", 1)).toBe(320);
   });
 
   it("should not award points for slag", () => {
@@ -58,7 +60,7 @@ describe("Research Points", () => {
     awardResearchPoints(w, "iron_plate", 2);
     awardResearchPoints(w, "copper_plate", 3);
     awardResearchPoints(w, "iron_gear", 1);
-    expect(w.researchPoints).toBe(16);
+    expect(w.researchPoints).toBe(9);
   });
 
   it("should calculate total from history", () => {
@@ -67,7 +69,7 @@ describe("Research Points", () => {
       { material: "copper_plate" as MaterialId, amount: 5 },
       { material: "microchip" as MaterialId, amount: 2 },
     ];
-    expect(calculateTotalResearchPoints(h)).toBe(180);
+    expect(calculateTotalResearchPoints(h)).toBe(155);
   });
 });
 
@@ -102,14 +104,16 @@ describe("Tech Tree Unlocks", () => {
     const w = createWorld();
     expect(isRecipeUnlocked(w, "iron_plate")).toBe(true);
     expect(isRecipeUnlocked(w, "iron_plate_high")).toBe(false);
-    // First unlock filter_splitter (prerequisite for high_efficiency)
-    w.researchPoints = 200;
-    unlockTech(w, "filter_splitter");
-    unlockTech(w, "high_efficiency");
+    // Unlock filter_splitter & recycler (prerequisites for high_efficiency)
+    w.researchPoints = 500;
+    expect(unlockTech(w, "filter_splitter")).toBe(true);
+    expect(unlockTech(w, "recycler")).toBe(true);
+    expect(unlockTech(w, "high_efficiency")).toBe(true);
     expect(isRecipeUnlocked(w, "iron_plate_high")).toBe(true);
-    // Unlock advanced_smelting for steel_plate
+    // Unlock advanced_smelting (requires iron_gear: 20 delivery gate)
+    w.delivered = { iron_gear: 20 };
     w.researchPoints = 300;
-    unlockTech(w, "advanced_smelting");
+    expect(unlockTech(w, "advanced_smelting")).toBe(true);
     expect(isRecipeUnlocked(w, "steel_plate")).toBe(true);
   });
 
@@ -128,11 +132,14 @@ describe("Tech Tree Unlocks", () => {
     expect(s.recycler).toBe(false);
     expect(s.electronics.assembler).toBe(true);
     w.researchPoints = 1000;
-    unlockTech(w, "advanced_smelting");
-    unlockTech(w, "electronics");
+    w.delivered = { iron_gear: 20, steel_plate: 10, silicon_wafer: 10 };
+    expect(unlockTech(w, "filter_splitter")).toBe(true);
+    expect(unlockTech(w, "advanced_smelting")).toBe(true);
+    expect(unlockTech(w, "electronics")).toBe(true);
     s = getTechTreeStatus(w);
     expect(s.electronics.assembler).toBe(true);
     expect(s.electronics.microchip).toBe(true);
+    expect(s.endlessResearch).toEqual({ miningLevel: 0, craftingLevel: 0 });
   });
 
   it("should fail-fast: recipe not unlocked if building is locked", () => {
@@ -196,50 +203,106 @@ describe("Prerequisites Validation", () => {
 
   it("should succeed when prerequisites are met and points are sufficient", () => {
     const w = createWorld();
-    w.researchPoints = 200;
-    unlockTech(w, "filter_splitter"); // cost 60
-    expect(w.researchPoints).toBe(140);
-    // Now unlock recycler (cost 100, requires filter_splitter)
+    w.researchPoints = 250;
+    expect(unlockTech(w, "filter_splitter")).toBe(true); // cost 80
+    expect(w.researchPoints).toBe(170);
+    // Now unlock recycler (cost 140, requires filter_splitter)
     expect(unlockTech(w, "recycler")).toBe(true);
-    expect(w.researchPoints).toBe(40);
+    expect(w.researchPoints).toBe(30);
     expect(w.unlockedTechs).toContain("recycler");
   });
 
   it("should reject electronics without advanced_smelting prerequisite", () => {
     const w = createWorld();
     w.researchPoints = 500;
+    w.delivered = { steel_plate: 10, silicon_wafer: 10 };
     expect(unlockTech(w, "electronics")).toBe(false); // Missing advanced_smelting
     expect(w.unlockedTechs).not.toContain("electronics");
   });
 
-  it("should succeed for electronics after unlocking advanced_smelting", () => {
+  it("should reject advanced_smelting/electronics/automation when delivery gates are unmet", () => {
     const w = createWorld();
-    w.researchPoints = 500;
-    unlockTech(w, "advanced_smelting"); // cost 150
-    expect(w.researchPoints).toBe(350);
-    // Now unlock electronics (cost 220, requires advanced_smelting)
-    expect(unlockTech(w, "electronics")).toBe(true);
-    expect(w.researchPoints).toBe(130);
+    w.researchPoints = 2000;
+    w.unlockedTechs = ["filter_splitter"];
+    expect(getMissingDeliveries(w, "advanced_smelting")).toEqual([
+      { material: "iron_gear", required: 20, delivered: 0 },
+    ]);
+    expect(unlockTech(w, "advanced_smelting")).toBe(false);
+
+    w.delivered = { iron_gear: 20 };
+    expect(unlockTech(w, "advanced_smelting")).toBe(true);
+    expect(unlockTech(w, "electronics")).toBe(false); // missing steel_plate & silicon_wafer
+    expect(getMissingDeliveries(w, "electronics")).toHaveLength(2);
+  });
+
+  it("should succeed for electronics after unlocking advanced_smelting and meeting delivery gates", () => {
+    const w = createWorld();
+    w.researchPoints = 800;
+    w.unlockedTechs = ["filter_splitter"];
+    w.delivered = { iron_gear: 20, steel_plate: 10, silicon_wafer: 10 };
+    expect(unlockTech(w, "advanced_smelting")).toBe(true); // cost 240 -> 560
+    expect(w.researchPoints).toBe(560);
+    expect(unlockTech(w, "electronics")).toBe(true); // cost 460 -> 100
+    expect(w.researchPoints).toBe(100);
     expect(w.unlockedTechs).toContain("electronics");
   });
 
   it("should reject automation without electronics prerequisite", () => {
     const w = createWorld();
     w.researchPoints = 1000;
+    w.delivered = { microchip: 10 };
     expect(unlockTech(w, "automation")).toBe(false); // Missing electronics
     expect(w.unlockedTechs).not.toContain("automation");
   });
 
-  it("should succeed for automation after unlocking electronics", () => {
+  it("should succeed for automation after unlocking electronics and meeting microchip gate", () => {
     const w = createWorld();
-    w.researchPoints = 1000;
-    unlockTech(w, "advanced_smelting");
-    unlockTech(w, "electronics"); // cost 220
-    expect(w.researchPoints).toBe(630);
-    // Now unlock automation (cost 400, requires electronics)
-    expect(unlockTech(w, "automation")).toBe(true);
-    expect(w.researchPoints).toBe(230);
+    w.researchPoints = 2000;
+    w.unlockedTechs = ["filter_splitter"];
+    w.delivered = { iron_gear: 20, steel_plate: 10, silicon_wafer: 10, microchip: 10 };
+    expect(unlockTech(w, "advanced_smelting")).toBe(true); // -240 -> 1760
+    expect(unlockTech(w, "electronics")).toBe(true); // -460 -> 1300
+    expect(w.researchPoints).toBe(1300);
+    expect(unlockTech(w, "automation")).toBe(true); // -900 -> 400
+    expect(w.researchPoints).toBe(400);
     expect(w.unlockedTechs).toContain("automation");
+  });
+
+  it("should support endless_mining and endless_crafting after automation with 300*(level+1) RP and +10% speed", () => {
+    const w = createWorld();
+    w.researchPoints = 2000;
+    expect(isEndlessTechId("endless_mining")).toBe(true);
+    expect(isEndlessTechId("endless_crafting")).toBe(true);
+    expect(isEndlessTechId("automation")).toBe(false);
+
+    // Locked before automation
+    expect(getMissingPrerequisites(w, "endless_mining")).toEqual(["automation"]);
+    expect(unlockTech(w, "endless_mining")).toBe(false);
+
+    w.unlockedTechs.push("automation");
+    expect(getMissingPrerequisites(w, "endless_mining")).toEqual([]);
+    expect(getEndlessResearchCost(w, "endless_mining")).toBe(300);
+    expect(getMiningSpeedMultiplier(w)).toBe(1);
+    expect(getCraftingSpeedMultiplier(w)).toBe(1);
+
+    // Level 0 -> 1 costs 300 RP
+    expect(unlockTech(w, "endless_mining")).toBe(true);
+    expect(w.researchPoints).toBe(1700);
+    expect(getEndlessResearchLevel(w, "endless_mining")).toBe(1);
+    expect(getEndlessResearchCost(w, "endless_mining")).toBe(600);
+    expect(getMiningSpeedMultiplier(w)).toBeCloseTo(1.1, 6);
+
+    // Level 1 -> 2 costs 600 RP
+    expect(unlockTech(w, "endless_mining")).toBe(true);
+    expect(w.researchPoints).toBe(1100);
+    expect(getEndlessResearchLevel(w, "endless_mining")).toBe(2);
+    expect(getMiningSpeedMultiplier(w)).toBeCloseTo(1.2, 6);
+
+    // Crafting level 0 -> 1 costs 300 RP
+    expect(unlockTech(w, "endless_crafting")).toBe(true);
+    expect(w.researchPoints).toBe(800);
+    expect(getEndlessResearchLevel(w, "endless_crafting")).toBe(1);
+    expect(getCraftingSpeedMultiplier(w)).toBeCloseTo(1.1, 6);
   });
 });
 
@@ -314,34 +377,54 @@ describe("Tutorial Phases", () => {
     expect(getCurrentTutorialStep(w)?.id).toBe("p2_batch_building");
   });
 
-  it("should handle phase 2", () => {
+  it("should handle phase 2 (manual and WebMCP dual routes)", () => {
+    // Route A: manual buildings (miner >= 4, smelter >= 2, splitter >= 1)
     const w = createWorld(); w.tutorialPhase = 2;
     w.buildings = {};
     for (let i = 0; i < 4; i++) w.buildings[`m${i}`] = { ...emptyBs, id: `m${i}`, type: "miner", x: 10 + i, y: 10 };
     for (let i = 0; i < 2; i++) w.buildings[`s${i}`] = { ...emptyBs, id: `s${i}`, type: "smelter", x: 15 + i, y: 10 };
+    w.buildings["sp1"] = { ...emptyBs, id: "sp1", type: "splitter", x: 18, y: 10 };
     expect(getCurrentTutorialStep(w)?.id).toBe("p2_batch_building");
     expect(completeTutorialStep(w, "p2_batch_building")).toBe(true);
+
+    // Route B: WebMCP mutate action (webmcpActionCount >= 1)
+    const wMcp = createWorld(); wMcp.tutorialPhase = 2;
+    wMcp.webmcpActionCount = 1;
+    expect(completeTutorialStep(wMcp, "p2_batch_building")).toBe(true);
+
+    // p2_underground_belt accepts either underground_belt or coal_generator
+    const wGen = createWorld(); wGen.tutorialPhase = 2;
+    wGen.buildings = { cg: { ...emptyBs, id: "cg", type: "coal_generator", x: 10, y: 10 } };
+    expect(completeTutorialStep(wGen, "p2_underground_belt")).toBe(true);
   });
 
-  it("should handle phase 3", () => {
-    const w = createWorld(); w.tutorialPhase = 3; w.researchPoints = 600;
+  it("should handle phase 3 (undergroundMovedTotal > 0 or filterMaterial set)", () => {
+    const w = createWorld(); w.tutorialPhase = 3; w.researchPoints = 1000;
+    w.unlockedTechs = ["filter_splitter"];
+    w.delivered = { iron_gear: 20, steel_plate: 10, silicon_wafer: 10 };
     unlockTech(w, "advanced_smelting");
     unlockTech(w, "electronics");
-    w.buildings = { a: { ...emptyBs, id: "a", type: "assembler", x: 10, y: 10 } };
     completeTutorialStep(w, "p3_electronics_unlock");
     expect(getCurrentTutorialStep(w)?.id).toBe("p3_circuit_board_line");
+
+    // Fails when neither undergroundMovedTotal > 0 nor filterMaterial is configured
+    w.buildings = { a: { ...emptyBs, id: "a", type: "assembler", x: 10, y: 10 } };
+    expect(completeTutorialStep(w, "p3_circuit_board_line")).toBe(false);
+
+    // Passes once undergroundMovedTotal > 0
+    w.undergroundMovedTotal = 1;
     expect(completeTutorialStep(w, "p3_circuit_board_line")).toBe(true);
   });
 
-  it("should handle phase 4", () => {
+  it("should handle phase 4 (recycledSlagTotal >= 10, 3x3 non-faulted sensor, automation_module >= 5)", () => {
     const w = createWorld(); w.tutorialPhase = 4; w.researchPoints = 2000;
-    unlockTech(w, "advanced_smelting"); unlockTech(w, "electronics");
-    unlockTech(w, "automation"); unlockTech(w, "recycler"); unlockTech(w, "sensor");
+    w.unlockedTechs = ["filter_splitter", "recycler", "sensor", "advanced_smelting", "electronics", "automation"];
     w.buildings = {
       r: { ...emptyBs, id: "r", type: "recycler", x: 10, y: 10 },
-      s: { ...emptyBs, id: "s", type: "sensor", x: 12, y: 10 },
+      s: { ...emptyBs, id: "s", type: "sensor", x: 11, y: 11 }, // within 3x3 of recycler (10, 10)
     };
-    w.delivered = { microchip: 10, automation_module: 3 };
+    w.recycledSlagTotal = 10;
+    w.delivered = { microchip: 10, automation_module: 5 };
     completeTutorialStep(w, "p4_advanced_technology");
     completeTutorialStep(w, "p4_slag_handling");
     completeTutorialStep(w, "p4_sensor_deploy");
@@ -388,10 +471,10 @@ describe("Tutorial Phases", () => {
     w.buildings = minerBs;
     expect(w.researchPoints).toBe(0);
     completeTutorialStep(w, "p1_manual_mining");
-    expect(w.researchPoints).toBe(15); // p1_manual_mining rewardPoints
+    expect(w.researchPoints).toBe(10); // p1_manual_mining rewardPoints
   });
 
-  it("should award cumulative bonus RP for all phase 1 steps", () => {
+  it("should award cumulative bonus RP for all phase 1 steps (50 RP)", () => {
     const w = createWorld(); startTutorial(w);
     w.buildings = { ...minerBs, ...smelterBs };
     w.delivered = { iron_plate: 10, copper_plate: 10 };
@@ -399,62 +482,77 @@ describe("Tutorial Phases", () => {
     completeTutorialStep(w, "p1_manual_smelting");
     completeTutorialStep(w, "p1_first_delivery");
     completeTutorialStep(w, "p1_copper_delivery");
-    // 15 + 15 + 20 + 25 = 75 RP from bonus
-    expect(w.researchPoints).toBe(75);
+    // 10 + 10 + 15 + 15 = 50 RP from phase 1 bonus
+    expect(w.researchPoints).toBe(50);
   });
 
   it("should award bonus RP on first step completion in phase 2", () => {
     const w = createWorld(); w.tutorialPhase = 2;
-    w.buildings = {};
-    for (let i = 0; i < 4; i++) w.buildings[`m${i}`] = { ...emptyBs, id: `m${i}`, type: "miner", x: 10 + i, y: 10 };
-    for (let i = 0; i < 2; i++) w.buildings[`s${i}`] = { ...emptyBs, id: `s${i}`, type: "smelter", x: 15 + i, y: 10 };
+    w.webmcpActionCount = 1;
     expect(w.researchPoints).toBe(0);
     completeTutorialStep(w, "p2_batch_building");
     expect(w.researchPoints).toBe(30); // p2_batch_building rewardPoints
   });
 
   it("should award bonus RP on first step completion in phase 3", () => {
-    const w = createWorld(); w.tutorialPhase = 3; w.researchPoints = 500;
-    unlockTech(w, "advanced_smelting"); // prerequisite for electronics (costs 150 RP), leaves 350
-    unlockTech(w, "electronics"); // costs 220 RP, leaves 130
-    w.buildings = { a: { ...emptyBs, id: "a", type: "assembler", x: 10, y: 10 } };
-    completeTutorialStep(w, "p3_electronics_unlock"); // adds 60 bonus RP
-    expect(w.researchPoints).toBe(190); // 500 - 150 - 220 + 60 = 190
+    const w = createWorld(); w.tutorialPhase = 3; w.researchPoints = 1000;
+    w.unlockedTechs = ["filter_splitter"];
+    w.delivered = { iron_gear: 20, steel_plate: 10, silicon_wafer: 10 };
+    unlockTech(w, "advanced_smelting"); // costs 240 RP, leaves 760
+    unlockTech(w, "electronics"); // costs 460 RP, leaves 300
+    completeTutorialStep(w, "p3_electronics_unlock"); // adds 70 bonus RP
+    expect(w.researchPoints).toBe(370);
   });
 
   it("should award bonus RP on first step completion in phase 4", () => {
     const w = createWorld(); w.tutorialPhase = 4; w.researchPoints = 0;
-    w.buildings = { r: { ...emptyBs, id: "r", type: "recycler", x: 10, y: 10 } };
+    w.recycledSlagTotal = 10;
     completeTutorialStep(w, "p4_slag_handling");
-    expect(w.researchPoints).toBe(100); // p4_slag_handling rewardPoints
+    expect(w.researchPoints).toBe(75); // p4_slag_handling rewardPoints
   });
 
   it("should not double-award bonus RP for already completed step", () => {
     const w = createWorld(); startTutorial(w);
     w.buildings = minerBs;
     completeTutorialStep(w, "p1_manual_mining");
-    expect(w.researchPoints).toBe(15);
+    expect(w.researchPoints).toBe(10);
     // Call again with same step - should not add more RP
     completeTutorialStep(w, "p1_manual_mining");
-    expect(w.researchPoints).toBe(15); // Still 15, no double award
+    expect(w.researchPoints).toBe(10); // Still 10, no double award
   });
 
-  it("should reach underground_belt cost (150 RP) after completing phase 1", () => {
+  it("should total 640 RP across all Tutorial Phases 1-4", () => {
     const w = createWorld(); startTutorial(w);
-    w.buildings = { ...minerBs, ...smelterBs };
-    // Simulate delivery RP from iron_plate (2 RP each) and copper_plate (2 RP each)
-    // 10 iron_plate = 20 RP, 10 copper_plate = 20 RP from deliveries
-    awardResearchPoints(w, "iron_plate", 10);
-    awardResearchPoints(w, "copper_plate", 10);
-    // Now complete all phase 1 steps for bonus RP
-    w.delivered = { iron_plate: 10, copper_plate: 10 };
-    completeTutorialStep(w, "p1_manual_mining");
-    completeTutorialStep(w, "p1_manual_smelting");
-    completeTutorialStep(w, "p1_first_delivery");
-    completeTutorialStep(w, "p1_copper_delivery");
-    // Total: 20 (iron) + 20 (copper) + 75 (bonus) = 115 RP
-    expect(w.researchPoints).toBe(115);
-    expect(w.researchPoints).toBeLessThan(150); // Not enough for underground_belt yet
+    w.unlockedTechs = ["filter_splitter", "advanced_smelting", "electronics", "automation"];
+    w.buildings = {
+      ...minerBs,
+      ...smelterBs,
+      sp: { ...emptyBs, id: "sp", type: "splitter", x: 14, y: 10 },
+      ug: { ...emptyBs, id: "ug", type: "underground_belt", x: 15, y: 10 },
+      r: { ...emptyBs, id: "r", type: "recycler", x: 20, y: 20 },
+      se: { ...emptyBs, id: "se", type: "sensor", x: 21, y: 21 },
+    };
+    w.webmcpActionCount = 1;
+    w.undergroundMovedTotal = 1;
+    w.recycledSlagTotal = 10;
+    w.delivered = {
+      iron_plate: 50,
+      copper_plate: 50,
+      copper_wire: 20,
+      circuit_board: 5,
+      microchip: 10,
+      automation_module: 5,
+    };
+
+    for (const id of [
+      "p1_manual_mining", "p1_manual_smelting", "p1_first_delivery", "p1_copper_delivery",
+      "p2_batch_building", "p2_parallelization", "p2_underground_belt",
+      "p3_electronics_unlock", "p3_circuit_board_line", "p3_delivery_target",
+      "p4_advanced_technology", "p4_slag_handling", "p4_sensor_deploy", "p4_master_delivery",
+    ]) {
+      expect(completeTutorialStep(w, id)).toBe(true);
+    }
+    expect(w.researchPoints).toBe(640);
   });
 
   it("should not double-charge RP when unlockTech is called on an already-unlocked tech", () => {

@@ -19,13 +19,13 @@ interface DynamicQuestState extends ActiveQuestState {
 
 /**
  * Calculate scaled target amount and reward points based on progression.
- * scale = 1 + (unlockedTechs.length * 0.25) + (tutorialPhase * 0.25)
+ * scale = min(2.65, 1 + (unlockedTechs.length * 0.25) + (tutorialPhase * 0.25))
  */
 function calculateScaledValues(baseAmount: number, baseReward: number, world: WorldState): { target: number; reward: number } {
   const techCount = world.unlockedTechs?.length ?? 0;
   const phase = world.tutorialPhase ?? 0;
-  const scale = 1 + techCount * 0.25 + phase * 0.25;
-  
+  const scale = Math.min(2.65, 1 + techCount * 0.25 + phase * 0.25);
+
   return {
     target: Math.round(baseAmount * scale),
     reward: Math.round(baseReward * scale),
@@ -221,10 +221,7 @@ export function processQuests(world: WorldState): void {
 
     if (completed) {
       completeQuest(world, quest);
-    } else if (expired) {
-      // Discard expired but not completed quests without rewards
-      // Do nothing - just don't add to remaining
-    } else {
+    } else if (!expired && !(world.completedQuests?.includes(quest.questId) ?? false)) {
       remaining.push(quest);
     }
   }
@@ -238,6 +235,10 @@ export function processQuests(world: WorldState): void {
 }
 
 export function completeQuest(world: WorldState, quest: ActiveQuestState): void {
+  awardResearchPoints(world, quest);
+}
+
+export function awardResearchPoints(world: WorldState, quest: ActiveQuestState): number {
   const dynQuest = quest as DynamicQuestState;
 
   // Fail-fast: throw error if rewardPoints is missing
@@ -249,21 +250,10 @@ export function completeQuest(world: WorldState, quest: ActiveQuestState): void 
 
   // Prevent double-reward if quest was already completed
   if (world.completedQuests.includes(quest.questId)) {
-    return;
+    return 0;
   }
 
   world.completedQuests.push(quest.questId);
-  world.researchPoints = (world.researchPoints ?? 0) + dynQuest.rewardPoints;
-}
-
-export function awardResearchPoints(world: WorldState, quest: ActiveQuestState): number {
-  const dynQuest = quest as DynamicQuestState;
-  
-  // Fail-fast: throw error if rewardPoints is missing
-  if (dynQuest.rewardPoints === undefined) {
-    throw new Error(`Quest ${quest.questId} is missing rewardPoints field`);
-  }
-  
   const points = dynQuest.rewardPoints;
   world.researchPoints = (world.researchPoints ?? 0) + points;
   return points;

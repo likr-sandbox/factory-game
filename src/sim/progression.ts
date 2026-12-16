@@ -1,13 +1,29 @@
-// Progression: Tech Tree, research points, Tutorial Phases 1-4
-import type { WorldState, MaterialId, BuildingType, RecipeId, TechId } from "./types";
-import { TECH_CATALOG, RECIPE_CATALOG, BUILDING_CATALOG } from "./catalog";
+// Progression: Tech Tree, research points, endless research, Tutorial Phases 1-4
+import type {
+  WorldState,
+  MaterialId,
+  BuildingType,
+  RecipeId,
+  TechId,
+  EndlessTechId,
+  AnyTechId,
+  EndlessResearchState,
+} from "./types";
+import { TECH_CATALOG, RECIPE_CATALOG, BUILDING_CATALOG, ENDLESS_RESEARCH_BASE_COST } from "./catalog";
 
-export type { TechId };
+export type { TechId, EndlessTechId, AnyTechId };
 
 export const RESEARCH_POINTS: Partial<Record<MaterialId, number>> = {
-  iron_plate: 2, copper_plate: 2, iron_gear: 6, copper_wire: 2,
-  steel_plate: 10, silicon_wafer: 10, circuit_board: 24, microchip: 75,
-  automation_module: 240, slag: 0,
+  iron_plate: 1,
+  copper_plate: 1,
+  copper_wire: 1,
+  iron_gear: 4,
+  steel_plate: 10,
+  silicon_wafer: 8,
+  circuit_board: 20,
+  microchip: 70,
+  automation_module: 320,
+  slag: 0,
 };
 
 export function awardResearchPoints(world: WorldState, material: MaterialId, amount: number): number {
@@ -20,11 +36,49 @@ export function calculateTotalResearchPoints(history: Array<{ material: Material
   return history.reduce((s, d) => s + ((RESEARCH_POINTS[d.material] ?? 0) * d.amount), 0);
 }
 
-export function getMissingPrerequisites(world: WorldState, techId: TechId): TechId[] {
+export function isEndlessTechId(id: string): id is EndlessTechId {
+  return id === "endless_mining" || id === "endless_crafting";
+}
+
+export function getEndlessResearchLevel(world: WorldState, techId: EndlessTechId): number {
+  return techId === "endless_mining"
+    ? (world.endlessResearch?.miningLevel ?? 0)
+    : (world.endlessResearch?.craftingLevel ?? 0);
+}
+
+export function getEndlessResearchCost(world: WorldState, techId: EndlessTechId): number {
+  const level = getEndlessResearchLevel(world, techId);
+  return ENDLESS_RESEARCH_BASE_COST * (level + 1);
+}
+
+export function getMissingDeliveries(
+  world: WorldState,
+  techId: TechId
+): Array<{ material: MaterialId; required: number; delivered: number }> {
+  const tech = Object.prototype.hasOwnProperty.call(TECH_CATALOG, techId) ? TECH_CATALOG[techId] : undefined;
+  if (!tech) throw new Error(`Unknown tech ID: ${techId}`);
+  if (!tech.requiredDeliveries) return [];
+
+  const missing: Array<{ material: MaterialId; required: number; delivered: number }> = [];
+  for (const [mat, req] of Object.entries(tech.requiredDeliveries)) {
+    const required = req ?? 0;
+    const delivered = world.delivered?.[mat as MaterialId] ?? 0;
+    if (delivered < required) {
+      missing.push({ material: mat as MaterialId, required, delivered });
+    }
+  }
+  return missing;
+}
+
+export function getMissingPrerequisites(world: WorldState, techId: AnyTechId): TechId[] {
+  const unlocked = new Set(world.unlockedTechs || []);
+  if (isEndlessTechId(techId)) {
+    return unlocked.has("automation") ? [] : ["automation"];
+  }
+
   const tech = Object.prototype.hasOwnProperty.call(TECH_CATALOG, techId) ? TECH_CATALOG[techId] : undefined;
   if (!tech) throw new Error(`Unknown tech ID: ${techId}`);
   const prereqs = tech.prerequisites || [];
-  const unlocked = new Set(world.unlockedTechs || []);
   const missing: TechId[] = [];
   for (const prereq of prereqs) {
     if (!unlocked.has(prereq)) {
@@ -40,7 +94,25 @@ function getTechUnlocks(techId: TechId): string[] {
   return cat.unlocks;
 }
 
-export function unlockTech(world: WorldState, techId: TechId): boolean {
+export function unlockTech(world: WorldState, techId: AnyTechId): boolean {
+  if (isEndlessTechId(techId)) {
+    const missingPrereqs = getMissingPrerequisites(world, techId);
+    if (missingPrereqs.length > 0) return false;
+
+    const cost = getEndlessResearchCost(world, techId);
+    const pts = world.researchPoints ?? 0;
+    if (pts < cost) return false;
+
+    world.researchPoints = pts - cost;
+    world.endlessResearch ??= { miningLevel: 0, craftingLevel: 0 };
+    if (techId === "endless_mining") {
+      world.endlessResearch.miningLevel += 1;
+    } else {
+      world.endlessResearch.craftingLevel += 1;
+    }
+    return true;
+  }
+
   const tech = Object.prototype.hasOwnProperty.call(TECH_CATALOG, techId) ? TECH_CATALOG[techId] : undefined;
   if (!tech) throw new Error(`Unknown tech ID: ${techId}`);
 
@@ -51,6 +123,9 @@ export function unlockTech(world: WorldState, techId: TechId): boolean {
   const missingPrereqs = getMissingPrerequisites(world, techId);
   if (missingPrereqs.length > 0) return false;
 
+  // Check delivery gates
+  if (getMissingDeliveries(world, techId).length > 0) return false;
+
   // Check research points
   const cost = tech.cost;
   const pts = world.researchPoints ?? 0;
@@ -60,6 +135,14 @@ export function unlockTech(world: WorldState, techId: TechId): boolean {
   world.unlockedTechs = world.unlockedTechs || [];
   world.unlockedTechs.push(techId);
   return true;
+}
+
+export function getMiningSpeedMultiplier(world: WorldState): number {
+  return 1 + 0.1 * (world.endlessResearch?.miningLevel ?? 0);
+}
+
+export function getCraftingSpeedMultiplier(world: WorldState): number {
+  return 1 + 0.1 * (world.endlessResearch?.craftingLevel ?? 0);
 }
 
 export function isBuildingUnlocked(world: WorldState, bt: BuildingType): boolean {
@@ -85,6 +168,7 @@ export interface TechTreeStatus {
   advancedSmelting: { steelPlate: boolean; siliconWafer: boolean };
   electronics: { assembler: boolean; circuitBoard: boolean; microchip: boolean };
   automation: { automationModule: boolean };
+  endlessResearch: EndlessResearchState;
 }
 
 export function getTechTreeStatus(world: WorldState): TechTreeStatus {
@@ -97,6 +181,10 @@ export function getTechTreeStatus(world: WorldState): TechTreeStatus {
     advancedSmelting: { steelPlate: isRecipeUnlocked(world, "steel_plate"), siliconWafer: isRecipeUnlocked(world, "silicon_wafer") },
     electronics: { assembler: isBuildingUnlocked(world, "assembler"), circuitBoard: isRecipeUnlocked(world, "circuit_board"), microchip: isRecipeUnlocked(world, "microchip") },
     automation: { automationModule: isRecipeUnlocked(world, "automation_module") },
+    endlessResearch: {
+      miningLevel: world.endlessResearch?.miningLevel ?? 0,
+      craftingLevel: world.endlessResearch?.craftingLevel ?? 0,
+    },
   };
 }
 
@@ -105,37 +193,57 @@ export type TutorialPhase = 0 | 1 | 2 | 3 | 4;
 export interface TutorialStep { id: string; titleJa: string; descriptionJa: string; phase: TutorialPhase; rewardPoints: number; check: (w: WorldState) => boolean; }
 
 const hasType = (buildings: Record<string, { type: string }>, t: string) => Object.values(buildings).some(b => b.type === t);
+const countType = (buildings: Record<string, { type: string }>, t: string) => Object.values(buildings).filter(b => b.type === t).length;
+const SENSOR_MONITORED_TYPES: ReadonlySet<BuildingType> = new Set([
+  "miner",
+  "smelter",
+  "assembler",
+  "recycler",
+  "coal_generator",
+]);
 
-// Phase 1: Manual mining/smelting/delivery (15-25 RP each, total 75 RP + delivery RP = ~150+ RP for underground_belt)
+// Phase 1: Manual mining/smelting/delivery (50 RP total)
 const P1: TutorialStep[] = [
-  { id: "p1_manual_mining", titleJa: "手動採掘", descriptionJa: "鉱石を採掘しましょう", phase: 1, rewardPoints: 15, check: w => hasType(w.buildings, "miner") },
-  { id: "p1_manual_smelting", titleJa: "手動製錬", descriptionJa: "溶鉱炉で鉄板を製造しましょう", phase: 1, rewardPoints: 15, check: w => hasType(w.buildings, "smelter") },
-  { id: "p1_first_delivery", titleJa: "最初の納品", descriptionJa: "鉄板を 10 個ハブに納品しましょう", phase: 1, rewardPoints: 20, check: w => (w.delivered?.iron_plate ?? 0) >= 10 },
-  { id: "p1_copper_delivery", titleJa: "銅の納品", descriptionJa: "銅板を 10 個ハブに納品しましょう", phase: 1, rewardPoints: 25, check: w => (w.delivered?.copper_plate ?? 0) >= 10 },
+  { id: "p1_manual_mining", titleJa: "手動採掘", descriptionJa: "鉱石を採掘しましょう", phase: 1, rewardPoints: 10, check: w => hasType(w.buildings, "miner") },
+  { id: "p1_manual_smelting", titleJa: "手動製錬", descriptionJa: "溶鉱炉で鉄板を製造しましょう", phase: 1, rewardPoints: 10, check: w => hasType(w.buildings, "smelter") },
+  { id: "p1_first_delivery", titleJa: "最初の納品", descriptionJa: "鉄板を 10 個ハブに納品しましょう", phase: 1, rewardPoints: 15, check: w => (w.delivered?.iron_plate ?? 0) >= 10 },
+  { id: "p1_copper_delivery", titleJa: "銅の納品", descriptionJa: "銅板を 10 個ハブに納品しましょう", phase: 1, rewardPoints: 15, check: w => (w.delivered?.copper_plate ?? 0) >= 10 },
 ];
 
-// Phase 2: WebMCP/batch line building and parallelization (30-50 RP each)
+// Phase 2: Dual-route line building, parallelization, logistics/power (90 RP total)
 const P2: TutorialStep[] = [
-  { id: "p2_batch_building", titleJa: "バッチ建設", descriptionJa: "採掘ドリル 4 基と溶鉱炉 2 基を設置しましょう", phase: 2, rewardPoints: 30,
-    check: w => { const bs = w.buildings; return Object.values(bs).filter(b => b.type === "miner").length >= 4 && Object.values(bs).filter(b => b.type === "smelter").length >= 2; } },
-  { id: "p2_parallelization", titleJa: "並列化", descriptionJa: "安定した生産ラインを構築しましょう", phase: 2, rewardPoints: 40, check: w => (w.delivered?.iron_plate ?? 0) >= 50 && (w.delivered?.copper_plate ?? 0) >= 50 },
-  { id: "p2_underground_belt", titleJa: "交差ブリッジ活用", descriptionJa: "地下ベルト（交差ブリッジ）を使用しましょう", phase: 2, rewardPoints: 50, check: w => hasType(w.buildings, "underground_belt") },
+  { id: "p2_batch_building", titleJa: "バッチ建設", descriptionJa: "WebMCP構築操作または採掘ドリル 4・溶鉱炉 2・分配機 1 を設置しましょう", phase: 2, rewardPoints: 30,
+    check: w => (w.webmcpActionCount ?? 0) >= 1 || (countType(w.buildings, "miner") >= 4 && countType(w.buildings, "smelter") >= 2 && countType(w.buildings, "splitter") >= 1) },
+  { id: "p2_parallelization", titleJa: "並列化", descriptionJa: "鉄板 50 個と銅板 50 個を納品しましょう", phase: 2, rewardPoints: 30, check: w => (w.delivered?.iron_plate ?? 0) >= 50 && (w.delivered?.copper_plate ?? 0) >= 50 },
+  { id: "p2_underground_belt", titleJa: "交差ブリッジ・発電", descriptionJa: "交差ブリッジまたは石炭火力発電所を設置しましょう", phase: 2, rewardPoints: 30, check: w => hasType(w.buildings, "underground_belt") || hasType(w.buildings, "coal_generator") },
 ];
 
-// Phase 3: Electronics and circuit board line (60-80 RP each)
+// Phase 3: Electronics and logistics verification (200 RP total)
 const P3: TutorialStep[] = [
-  { id: "p3_electronics_unlock", titleJa: "電子工業アンロック", descriptionJa: "電子工業技術を研究しましょう", phase: 3, rewardPoints: 60, check: w => w.unlockedTechs.includes("electronics") },
-  { id: "p3_circuit_board_line", titleJa: "電子基板ライン", descriptionJa: "電子基板を製造するラインを構築しましょう", phase: 3, rewardPoints: 70, check: w => hasType(w.buildings, "assembler") },
-  { id: "p3_filter_splitter", titleJa: "フィルター分配機", descriptionJa: "フィルター分配機を使用して物質を選別しましょう", phase: 3, rewardPoints: 75, check: w => hasType(w.buildings, "filter_splitter") },
-  { id: "p3_delivery_target", titleJa: "電子部品納品", descriptionJa: "銅線 20 個と電子基板 5 個を納品しましょう", phase: 3, rewardPoints: 80, check: w => (w.delivered?.copper_wire ?? 0) >= 20 && (w.delivered?.circuit_board ?? 0) >= 5 },
+  { id: "p3_electronics_unlock", titleJa: "電子工業アンロック", descriptionJa: "高度精錬技術と電子工業を研究しましょう", phase: 3, rewardPoints: 70, check: w => w.unlockedTechs.includes("advanced_smelting") && w.unlockedTechs.includes("electronics") },
+  { id: "p3_circuit_board_line", titleJa: "選別・交差物流", descriptionJa: "交差ブリッジを通過させるかフィルター分配機に選別物質を設定しましょう", phase: 3, rewardPoints: 60,
+    check: w => (w.undergroundMovedTotal ?? 0) > 0 || Object.values(w.buildings).some(b => b.type === "filter_splitter" && b.filterMaterial !== undefined) },
+  { id: "p3_delivery_target", titleJa: "電子部品納品", descriptionJa: "銅線 20 個と電子基板 5 個を納品しましょう", phase: 3, rewardPoints: 70, check: w => (w.delivered?.copper_wire ?? 0) >= 20 && (w.delivered?.circuit_board ?? 0) >= 5 },
 ];
 
-// Phase 4: Advanced tech, slag handling, fault recovery (100 RP each)
+// Phase 4: Advanced tech, slag recycling, sensor protection, final delivery (300 RP total)
 const P4: TutorialStep[] = [
-  { id: "p4_advanced_technology", titleJa: "高度技術の研究", descriptionJa: "高度精錬技術と自動化研究をアンロックしましょう", phase: 4, rewardPoints: 100, check: w => w.unlockedTechs.includes("advanced_smelting") && w.unlockedTechs.includes("automation") },
-  { id: "p4_slag_handling", titleJa: "スラグ処理", descriptionJa: "不純物処理炉（リサイクラー）を使用してスラグを処理しましょう", phase: 4, rewardPoints: 100, check: w => hasType(w.buildings, "recycler") },
-  { id: "p4_sensor_deploy", titleJa: "センサー設置", descriptionJa: "流量・異常センサーを配置してライン監視を行いましょう", phase: 4, rewardPoints: 100, check: w => hasType(w.buildings, "sensor") },
-  { id: "p4_master_delivery", titleJa: "完全自動化納品", descriptionJa: "マイクロチップ 10 個と自動化モジュール 3 個を納品しましょう", phase: 4, rewardPoints: 100, check: w => (w.delivered?.microchip ?? 0) >= 10 && (w.delivered?.automation_module ?? 0) >= 3 },
+  { id: "p4_advanced_technology", titleJa: "自動化研究", descriptionJa: "自動化研究をアンロックしましょう", phase: 4, rewardPoints: 75, check: w => w.unlockedTechs.includes("automation") },
+  { id: "p4_slag_handling", titleJa: "スラグ処理", descriptionJa: "不純物処理炉でスラグを 10 個処理しましょう", phase: 4, rewardPoints: 75, check: w => (w.recycledSlagTotal ?? 0) >= 10 },
+  { id: "p4_sensor_deploy", titleJa: "センサー設置", descriptionJa: "稼働施設の周囲 3×3 に正常なセンサーを配置しましょう", phase: 4, rewardPoints: 75,
+    check: w => {
+      const buildings = Object.values(w.buildings);
+      const sensors = buildings.filter(b => b.type === "sensor" && !b.faulted);
+      return sensors.some(s =>
+        buildings.some(b =>
+          b.id !== s.id &&
+          !b.faulted &&
+          SENSOR_MONITORED_TYPES.has(b.type) &&
+          Math.max(Math.abs(b.x - s.x), Math.abs(b.y - s.y)) <= 1
+        )
+      );
+    } },
+  { id: "p4_master_delivery", titleJa: "完全自動化納品", descriptionJa: "マイクロチップ 10 個と自動化モジュール 5 個を納品しましょう", phase: 4, rewardPoints: 75, check: w => (w.delivered?.microchip ?? 0) >= 10 && (w.delivered?.automation_module ?? 0) >= 5 },
 ];
 
 const ALL_STEPS: TutorialStep[] = [...P1, ...P2, ...P3, ...P4];

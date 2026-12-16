@@ -1,7 +1,7 @@
 // SPM (Science/Modules Per Minute) statistics module
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
-import type { MaterialId, DeliveryRecord, WorldState } from "./types";
+import type { MaterialId, DeliveryRecord, WorldState, EndgameRank } from "./types";
 import { MATERIAL_CATALOG } from "./catalog";
 import { TICKS_PER_MINUTE } from "./constants";
 
@@ -10,9 +10,20 @@ export { TICKS_PER_MINUTE };
 
 export interface SpmSummary {
   totalSpm: number;
+  totalIpm: number;
+  spm: number;
+  electronicSpm: number;
+  endgameRank: EndgameRank;
   perMaterial: Partial<Record<MaterialId, number>>;
   windowStartTick: number;
   windowEndTick: number;
+}
+
+export function getEndgameRank(spm: number): EndgameRank {
+  if (spm >= 60) return "gold";
+  if (spm >= 30) return "silver";
+  if (spm >= 15) return "bronze";
+  return "none";
 }
 
 /**
@@ -48,21 +59,31 @@ export function calculateSpm(
   // Normalize to per-minute rate using scale factor
   const scale = TICKS_PER_MINUTE / windowTicks;
   const perMaterial: Partial<Record<MaterialId, number>> = {};
-  let totalSpm = 0;
+  let totalIpm = 0;
+  let electronicSpm = 0;
 
   for (const materialStr of Object.keys(windowDeliveries)) {
     const material = materialStr as MaterialId;
     const value = windowDeliveries[material] || 0;
-    // Count "final" and "electronic" category materials as science points
+    const rate = Math.round(value * scale);
+    perMaterial[material] = rate;
+    totalIpm += rate;
     const matInfo = MATERIAL_CATALOG[material];
     if (matInfo && (matInfo.category === "final" || matInfo.category === "electronic")) {
-      perMaterial[material] = Math.round(value * scale);
-      totalSpm += Math.round(value * scale);
+      electronicSpm += rate;
     }
   }
 
+  const spm = perMaterial.automation_module ?? 0;
+  const totalSpm = electronicSpm;
+  const endgameRank = getEndgameRank(spm);
+
   return {
     totalSpm,
+    totalIpm,
+    spm,
+    electronicSpm,
+    endgameRank,
     perMaterial,
     windowStartTick,
     windowEndTick,
@@ -74,8 +95,12 @@ export function calculateSpm(
  */
 export function updateSpmStats(world: WorldState, windowTicks?: number): void {
   const summary = calculateSpm(world.deliveryHistory, world.tick, windowTicks);
-  world.spm = summary.perMaterial as Partial<Record<string, number>>;
-  (world.spm as Record<string, number>).total = summary.totalSpm;
+  world.spm = {
+    ...(summary.perMaterial as Partial<Record<string, number>>),
+    total: summary.totalSpm,
+    totalIpm: summary.totalIpm,
+    spm: summary.spm,
+  };
 }
 
 /**

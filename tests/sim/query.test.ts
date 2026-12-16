@@ -81,8 +81,14 @@ describe("Query Functions", () => {
       world.tick = TICKS_PER_MINUTE; // Set to 3600
 
       const summary = getFactorySummary(world);
-      // Both materials are in the window [0, 3600], total = 30 + 20 = 50 spm
-      expect(summary.spm).toBe(50);
+      // spm tracks automation_module/min (30); electronicSpm/totalIpm include microchip (20)
+      expect(summary.spm).toBe(30);
+      expect(summary.electronicSpm).toBe(50);
+      expect(summary.totalIpm).toBe(50);
+      expect(summary.endgameRank).toBe("silver");
+      expect(summary.power).toBeDefined();
+      expect(summary.stockpile).toBeDefined();
+      expect(summary.endlessResearch).toEqual({ miningLevel: 0, craftingLevel: 0 });
     });
 
     it("excludes deliveries outside the 3600 tick window", () => {
@@ -303,8 +309,12 @@ describe("Query Functions", () => {
       world.tick = TICKS_PER_MINUTE;
 
       const metrics = getMetrics(world);
-      // Both materials in window, normalized to per-minute
-      expect(metrics.spm).toBe(50);
+      // spm tracks automation_module/min (30); electronicSpm & totalIpm include microchip (20)
+      expect(metrics.spm).toBe(30);
+      expect(metrics.electronicSpm).toBe(50);
+      expect(metrics.totalIpm).toBe(50);
+      expect(metrics.endgameRank).toBe("silver");
+      expect(metrics.power.supplyKw).toBe(100);
       expect(metrics.deliveriesPerMinute.automation_module).toBe(30);
       expect(metrics.deliveriesPerMinute.microchip).toBe(20);
     });
@@ -361,10 +371,12 @@ describe("Query Functions", () => {
       // windowTicks=1800, scale = 3600/1800 = 2
       const metrics = getMetrics(world, { windowTicks: 1800 });
       
-      // 60 * 2 = 120, 30 * 2 = 60, total = 180
+      // 60 * 2 = 120 automation_module, 30 * 2 = 60 microchip
       expect(metrics.deliveriesPerMinute.automation_module).toBe(120);
       expect(metrics.deliveriesPerMinute.microchip).toBe(60);
-      expect(metrics.spm).toBe(180);
+      expect(metrics.spm).toBe(120);
+      expect(metrics.electronicSpm).toBe(180);
+      expect(metrics.endgameRank).toBe("gold");
     });
   });
 
@@ -643,7 +655,8 @@ describe("Query Functions", () => {
       const metrics2 = getMetrics(world2);
 
       expect(metrics1.spm).toBe(50);
-      expect(metrics2.spm).toBe(25);
+      expect(metrics2.spm).toBe(0);
+      expect(metrics2.electronicSpm).toBe(25);
       expect(metrics1.deliveriesPerMinute.automation_module).toBe(50);
       expect(metrics1.deliveriesPerMinute.microchip).toBeUndefined();
       expect(metrics2.deliveriesPerMinute.automation_module).toBeUndefined();

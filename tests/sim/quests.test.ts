@@ -552,5 +552,37 @@ describe("Dynamic Delivery Quests", () => {
       expect(world.researchPoints).toBe(expectedReward);
       expect(world.completedQuests).toEqual([quest.questId]);
     });
+
+    it("awardResearchPoints is idempotent and caps quest scaling at 2.65x", () => {
+      const world = createTestWorld();
+      const quest = generateDynamicQuest(world)!;
+      const expectedReward = (quest as unknown as { rewardPoints: number }).rewardPoints;
+
+      expect(awardResearchPoints(world, quest)).toBe(expectedReward);
+      expect(awardResearchPoints(world, quest)).toBe(0);
+      expect(world.researchPoints).toBe(expectedReward);
+
+      // Extreme tech count + phase 4 should cap scale at 2.65x
+      const cappedWorld = createTestWorld();
+      cappedWorld.tutorialPhase = 4;
+      cappedWorld.unlockedTechs = [
+        "filter_splitter", "underground_belt", "sensor", "recycler",
+        "high_efficiency", "advanced_smelting", "electronics", "automation",
+      ];
+      type ExtendedQuest = NonNullable<typeof quest> & { questCatalogId?: string; rewardPoints?: number; targets?: Record<string, number> };
+      let ironQuest: ExtendedQuest | null = null;
+      for (let i = 0; i < 40; i++) {
+        cappedWorld.activeQuests = [];
+        const q = generateDynamicQuest(cappedWorld) as ExtendedQuest | null;
+        if (q?.questCatalogId === "iron_plate") {
+          ironQuest = q;
+          break;
+        }
+      }
+      expect(ironQuest).not.toBeNull();
+      // Base iron_plate quest: deliver 20, reward 30 -> 2.65x = 53 target, 80 reward
+      expect(ironQuest!.targets!.iron_plate).toBe(Math.round(20 * 2.65));
+      expect(ironQuest!.rewardPoints).toBe(Math.round(30 * 2.65));
+    });
   });
 });

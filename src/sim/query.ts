@@ -1,10 +1,18 @@
 // Query layer for simulation inspection and analysis
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
-import type { WorldState, MaterialId, RecipeId } from "./types";
-import { RECIPE_CATALOG, TECH_CATALOG } from "./catalog";
+import type {
+  WorldState,
+  MaterialId,
+  RecipeId,
+  PowerGridState,
+  EndlessResearchState,
+  EndgameRank,
+} from "./types";
+import { RECIPE_CATALOG } from "./catalog";
 import { HUB_ORIGIN } from "./world";
 import { collectSensorAlerts } from "./reliability";
+import { calculatePowerGrid } from "./power";
 import { isRecipeUnlocked, getTechTreeStatus, getTutorialProgress } from "./progression";
 import { getActiveQuests } from "./quests";
 import { TICKS_PER_MINUTE } from "./constants";
@@ -20,6 +28,12 @@ export interface FactorySummary {
   tick: number;
   hubOrigin: { x: number; y: number };
   delivered: Partial<Record<MaterialId, number>>;
+  stockpile: Partial<Record<MaterialId, number>>;
+  power: PowerGridState;
+  endlessResearch: EndlessResearchState;
+  endgameRank: EndgameRank;
+  totalIpm: number;
+  electronicSpm: number;
   spm: number;
   buildingCount: number;
   activeCount: number;
@@ -88,6 +102,10 @@ export interface Alert {
 
 export interface Metrics {
   spm: number;
+  totalIpm: number;
+  electronicSpm: number;
+  endgameRank: EndgameRank;
+  power: PowerGridState;
   deliveriesPerMinute: Partial<Record<MaterialId, number>>;
   bottlenecks: BottleneckCandidate[];
   alerts: Alert[];
@@ -116,7 +134,6 @@ export function getFactorySummary(world: WorldState): FactorySummary {
 
   // Calculate SPM from delivery history using pure calculateSpm function
   const summary = calculateSpm(world.deliveryHistory, world.tick);
-  const spm = summary.totalSpm;
 
   return {
     width: world.width,
@@ -124,7 +141,16 @@ export function getFactorySummary(world: WorldState): FactorySummary {
     tick: world.tick,
     hubOrigin: world.hubOrigin,
     delivered: { ...world.delivered },
-    spm,
+    stockpile: { ...(world.stockpile ?? {}) },
+    power: world.power ?? calculatePowerGrid(world),
+    endlessResearch: {
+      miningLevel: world.endlessResearch?.miningLevel ?? 0,
+      craftingLevel: world.endlessResearch?.craftingLevel ?? 0,
+    },
+    endgameRank: summary.endgameRank,
+    totalIpm: summary.totalIpm,
+    electronicSpm: summary.electronicSpm,
+    spm: summary.spm,
     buildingCount: buildings.length,
     activeCount,
     faultedCount,
@@ -304,7 +330,6 @@ export function getMetrics(
   // Calculate SPM using pure calculateSpm function with proper normalization
   const summary = calculateSpm(world.deliveryHistory, world.tick, windowTicks);
   const deliveriesByMaterial = summary.perMaterial;
-  const spm = summary.totalSpm;
 
   // Find bottleneck candidates
   const bottlenecks: BottleneckCandidate[] = [];
@@ -369,7 +394,11 @@ export function getMetrics(
   }
 
   return {
-    spm,
+    spm: summary.spm,
+    totalIpm: summary.totalIpm,
+    electronicSpm: summary.electronicSpm,
+    endgameRank: summary.endgameRank,
+    power: world.power ?? calculatePowerGrid(world),
     deliveriesPerMinute: deliveriesByMaterial,
     bottlenecks,
     alerts,
