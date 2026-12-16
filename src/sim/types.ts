@@ -83,6 +83,13 @@ export interface ResourceDeposit {
   initialAmount: number;
 }
 
+export type UndergroundMode = "in" | "out";
+
+export interface UndergroundTransitItem {
+  material: MaterialId;
+  readyAtTick: number;
+}
+
 export interface BeltItem {
   material: MaterialId;
   movedAtTick: number;
@@ -105,6 +112,9 @@ export interface BuildingState {
   load: number;
   idleTicks: number;
   blockedTicks: number;
+  lastSentTick?: number;
+  undergroundMode?: UndergroundMode;
+  undergroundTransit?: UndergroundTransitItem[];
 }
 
 export interface Tile {
@@ -178,6 +188,7 @@ export interface PlaceBuildingInput {
   direction: Direction;
   recipeId?: RecipeId;
   filterMaterial?: MaterialId;
+  undergroundMode?: UndergroundMode;
 }
 
 export interface PlaceBeltLineInput {
@@ -202,6 +213,7 @@ export interface SetRecipeInput {
   recipeId?: RecipeId;
   filterMaterial?: MaterialId | null;
   repair?: boolean;
+  undergroundMode?: UndergroundMode;
 }
 
 export interface RotateBuildingInput {

@@ -1,10 +1,10 @@
 // Symmetric action engine for manual UI and WebMCP
 // Pure headless TypeScript - ZERO imports of Phaser, window, document
 
-import type { WorldState, Tile, BuildingState, ActionResult, ActionError, Direction, MaterialId, RecipeId } from "./types";
+import type { WorldState, Tile, BuildingState, ActionResult, ActionError, Direction, MaterialId, RecipeId, UndergroundMode } from "./types";
 import type { PlaceBuildingInput, PlaceBeltLineInput, RemoveAreaInput, SetRecipeInput, RotateBuildingInput, BatchActionsInput, BatchActionItem } from "./types";
-import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG } from "./catalog";
-import { inBounds, getTile, isHubTile } from "./world";
+import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG, UNDERGROUND_RANGE } from "./catalog";
+import { inBounds, getTile, isHubTile, directionDelta } from "./world";
 import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, getMissingPrerequisites, type TechId } from "./progression";
 
 function hasOwn<T extends object>(obj: T, key: unknown): key is keyof T {
@@ -25,6 +25,58 @@ function rotateClockwise(dir: Direction): Direction {
 }
 
 // ============================================================================
+// inferUndergroundMode
+// ============================================================================
+
+export function inferUndergroundMode(
+  world: WorldState,
+  x: number,
+  y: number,
+  direction: Direction
+): UndergroundMode {
+  const { dx, dy } = directionDelta(direction);
+
+  for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
+    const px = x - dx * step;
+    const py = y - dy * step;
+    if (!inBounds(world, px, py)) break;
+
+    const tile = getTile(world, px, py);
+    if (!tile?.buildingId) continue;
+
+    const b = world.buildings[tile.buildingId];
+    if (!b || b.type !== "underground_belt" || b.direction !== direction) continue;
+
+    if (b.undergroundMode === "out") {
+      return "in";
+    }
+
+    let firstForward: BuildingState | undefined;
+    for (let k = 1; k <= UNDERGROUND_RANGE; k++) {
+      const fx = b.x + dx * k;
+      const fy = b.y + dy * k;
+      if (!inBounds(world, fx, fy)) break;
+
+      const fTile = getTile(world, fx, fy);
+      if (!fTile?.buildingId) continue;
+
+      const f = world.buildings[fTile.buildingId];
+      if (f && f.type === "underground_belt" && f.direction === direction && (f.x !== x || f.y !== y)) {
+        firstForward = f;
+        break;
+      }
+    }
+
+    if (firstForward && firstForward.undergroundMode === "out") {
+      return "in";
+    }
+    return "out";
+  }
+
+  return "in";
+}
+
+// ============================================================================
 // placeBuilding
 // ============================================================================
 
@@ -32,7 +84,7 @@ export function placeBuilding(
   world: WorldState,
   input: PlaceBuildingInput
 ): ActionResult {
-  const { x, y, type, direction, recipeId, filterMaterial } = input;
+  const { x, y, type, direction, recipeId, filterMaterial, undergroundMode } = input;
 
   // Validate coordinates are integers
   if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
@@ -111,6 +163,14 @@ export function placeBuilding(
     return { success: false, error: { code: "TECH_LOCKED", message: `Recipe ${recipeId} is not unlocked`, details: { x, y, recipeId } } };
   }
 
+  let resolvedUndergroundMode: UndergroundMode | undefined;
+  if (type === "underground_belt") {
+    if (undergroundMode !== undefined && undergroundMode !== "in" && undergroundMode !== "out") {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Invalid undergroundMode: ${undergroundMode}`, details: { x, y, undergroundMode } } };
+    }
+    resolvedUndergroundMode = undergroundMode ?? inferUndergroundMode(world, x, y, direction);
+  }
+
   // Create building state
   const buildingId = `b${world.nextBuildingId++}`;
   const building: BuildingState = {
@@ -131,6 +191,11 @@ export function placeBuilding(
     idleTicks: 0,
     blockedTicks: 0,
   };
+
+  if (type === "underground_belt") {
+    building.undergroundMode = resolvedUndergroundMode;
+    building.undergroundTransit = [];
+  }
 
   world.buildings[buildingId] = building;
   tile.buildingId = buildingId;
@@ -347,7 +412,7 @@ export function setRecipe(
   world: WorldState,
   input: SetRecipeInput
 ): ActionResult {
-  const { x, y, recipeId, filterMaterial, repair } = input;
+  const { x, y, recipeId, filterMaterial, repair, undergroundMode } = input;
 
   // Validate coordinates are integers
   if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
@@ -398,6 +463,20 @@ export function setRecipe(
     }
   }
 
+  if (undergroundMode !== undefined) {
+    if (building.type !== "underground_belt") {
+      return { success: false, error: { code: "INCOMPATIBLE_BUILDING", message: `Building ${building.type} cannot have an undergroundMode`, details: { buildingType: building.type } } };
+    }
+
+    if (undergroundMode !== "in" && undergroundMode !== "out") {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Invalid undergroundMode: ${undergroundMode}`, details: { undergroundMode } } };
+    }
+
+    if ((building.undergroundMode ?? "in") === "in" && undergroundMode === "out" && (building.undergroundTransit?.length ?? 0) > 0) {
+      return { success: false, error: { code: "INVALID_STATE", message: `Cannot switch underground_belt to 'out' while items are in transit`, details: { x, y, transitCount: building.undergroundTransit!.length } } };
+    }
+  }
+
   // All validations passed - apply mutations
   const changes: Record<string, unknown> = {};
 
@@ -434,6 +513,14 @@ export function setRecipe(
       building.filterMaterial = filterMaterial;
       changes.filterMaterial = filterMaterial;
     }
+  }
+
+  if (undergroundMode !== undefined) {
+    building.undergroundMode = undergroundMode;
+    if (undergroundMode === "in" && !building.undergroundTransit) {
+      building.undergroundTransit = [];
+    }
+    changes.undergroundMode = building.undergroundMode;
   }
 
   return { success: true, worldTick: world.tick, changes };
@@ -531,6 +618,11 @@ export function batchActions(
         inputBuffer: { ...b.inputBuffer },
         outputBuffer: { ...b.outputBuffer },
         beltItems: b.beltItems.map(item => ({ ...item })),
+        ...(b.lastSentTick !== undefined ? { lastSentTick: b.lastSentTick } : {}),
+        ...(b.undergroundMode !== undefined ? { undergroundMode: b.undergroundMode } : {}),
+        ...(b.undergroundTransit !== undefined
+          ? { undergroundTransit: b.undergroundTransit.map(t => ({ ...t })) }
+          : {}),
       };
     }
     snapshot = {

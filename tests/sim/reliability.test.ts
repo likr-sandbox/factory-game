@@ -122,152 +122,218 @@ describe("processFilterSplitters", () => {
 // ============================================================================
 
 describe("processUndergroundBelts", () => {
-  it("transfers items from source.inputBuffer to target's inputBuffer", () => {
-    const world = createTestWorld(10, 5);
+  it("transits items from 'in' to 'out' with delay Math.max(10, step * 5) for step=1..4 and does not pair at step=5", () => {
+    const expectedDelays: Array<{ step: number; delay: number }> = [
+      { step: 1, delay: 10 },
+      { step: 2, delay: 10 },
+      { step: 3, delay: 15 },
+      { step: 4, delay: 20 },
+    ];
 
-    // First underground belt at (1, 2) facing E with items in inputBuffer
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
-    ub1.inputBuffer = { iron_plate: 5 };
+    for (const { step, delay } of expectedDelays) {
+      const world = createTestWorld(12, 5);
+      const ubIn = addBuilding(world, "underground_belt", 1, 2, "E");
+      ubIn.undergroundMode = "in";
+      ubIn.undergroundTransit = [];
+      const ubOut = addBuilding(world, "underground_belt", 1 + step, 2, "E");
+      ubOut.undergroundMode = "out";
 
-    // Connect through belts
-    addBuilding(world, "belt", 2, 2, "E");
-    addBuilding(world, "belt", 3, 2, "E");
+      ubIn.beltItems = [{ material: "iron_plate", movedAtTick: 0 }];
 
-    // Second underground belt at (4, 2) facing E (3 tiles away, within range of 4)
-    const ub2 = addBuilding(world, "underground_belt", 4, 2, "E");
+      world.tick = 1;
+      processUndergroundBelts(world);
+      expect(ubIn.beltItems).toHaveLength(0);
+      expect(ubIn.undergroundTransit).toEqual([{ material: "iron_plate", readyAtTick: 1 + delay }]);
 
-    processUndergroundBelts(world);
+      // Before readyAtTick: remains in undergroundTransit
+      world.tick = delay;
+      processUndergroundBelts(world);
+      expect(ubIn.undergroundTransit).toHaveLength(1);
+      expect(ubOut.beltItems).toHaveLength(0);
 
-    // Items should be transferred to ub2's input buffer
-    expect(ub2.inputBuffer.iron_plate).toBeDefined();
-    expect(ub2.inputBuffer.iron_plate!).toBeGreaterThan(0);
-    // Source inputBuffer should be depleted
-    expect(ub1.inputBuffer.iron_plate).toBe(0);
-  });
-
-  it("moves belt items without duplication", () => {
-    const world = createTestWorld(10, 5);
-
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
-    ub1.beltItems = [{ material: "iron_plate", movedAtTick: 0 }];
-
-    addBuilding(world, "belt", 2, 2, "E");
-    addBuilding(world, "belt", 3, 2, "E");
-
-    const ub2 = addBuilding(world, "underground_belt", 4, 2, "E");
-
-    const originalCount = ub1.beltItems.length;
-
-    processUndergroundBelts(world);
-
-    // ub1 should have no belt items (moved)
-    expect(ub1.beltItems.length).toBe(0);
-    // ub2 should have the belt item
-    expect(ub2.beltItems.length).toBe(1);
-    expect(ub2.beltItems[0]!.material).toBe("iron_plate");
-    // Total count should remain the same (no duplication)
-    expect(ub1.beltItems.length + ub2.beltItems.length).toBe(originalCount);
-  });
-
-  it("outputs forward from underground belt exit to adjacent building", () => {
-    const world = createTestWorld(10, 5);
-
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
-    ub1.inputBuffer = { iron_plate: 3 };
-
-    addBuilding(world, "belt", 2, 2, "E");
-    addBuilding(world, "belt", 3, 2, "E");
-
-    const ub2 = addBuilding(world, "underground_belt", 4, 2, "E");
-    // Add a belt in front of ub2 to receive forward output
-    const forwardBelt = addBuilding(world, "belt", 5, 2, "E");
-
-    processUndergroundBelts(world);
-
-    // ub1 transfers items to ub2, then ub2 pushes forward to the belt in front
-    expect(ub1.inputBuffer.iron_plate).toBe(0); // Items left ub1
-    
-    // Items should end up in either ub2's buffer or forwarded to forwardBelt
-    // Since we push forward after transfer, items go to forwardBelt's beltItems
-    expect(forwardBelt.beltItems.length).toBeGreaterThan(0);
-    expect(forwardBelt.beltItems[0]!.material).toBe("iron_plate");
-  });
-
-  it("stops at max range of 4 tiles", () => {
-    const world = createTestWorld(10, 5);
-
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
-    ub1.inputBuffer = { iron_plate: 3 };
-
-    // Fill with belts up to range limit
-    for (let x = 2; x <= 5; x++) {
-      addBuilding(world, "belt", x, 2, "E");
+      // At readyAtTick: arrives on ubOut without duplication
+      world.tick = 1 + delay;
+      processUndergroundBelts(world);
+      expect(ubIn.undergroundTransit).toHaveLength(0);
+      expect(ubOut.beltItems).toHaveLength(1);
+      expect(ubOut.beltItems[0]!.material).toBe("iron_plate");
     }
 
-    // Underground belt beyond range (should not connect)
-    const ub2 = addBuilding(world, "underground_belt", 6, 2, "E");
+    // step = 5 exceeds UNDERGROUND_RANGE (4): does not pair or move item into transit
+    const world5 = createTestWorld(12, 5);
+    const ubIn5 = addBuilding(world5, "underground_belt", 1, 2, "E");
+    ubIn5.undergroundMode = "in";
+    ubIn5.undergroundTransit = [];
+    const ubOut5 = addBuilding(world5, "underground_belt", 6, 2, "E");
+    ubOut5.undergroundMode = "out";
+    ubIn5.beltItems = [{ material: "iron_plate", movedAtTick: 0 }];
 
-    processUndergroundBelts(world);
-
-    // ub2 should not receive items (beyond range)
-    expect(ub2.inputBuffer.iron_plate).toBeUndefined();
+    world5.tick = 1;
+    processUndergroundBelts(world5);
+    expect(ubIn5.beltItems).toHaveLength(1);
+    expect(ubIn5.undergroundTransit).toHaveLength(0);
+    expect(ubOut5.beltItems).toHaveLength(0);
   });
 
-  it("pushes items forward when underground belt has no pair (standalone configuration)", () => {
+  it("crosses belts, smelters/assemblers, rock/water, and perpendicular underground_belts transparently", () => {
+    const world = createTestWorld(12, 5);
+    const ubIn = addBuilding(world, "underground_belt", 1, 2, "E");
+    ubIn.undergroundMode = "in";
+    ubIn.undergroundTransit = [];
+
+    // Obstacles between (1,2) and (5,2) (step=4): rock, perpendicular underground_belt, smelter
+    world.tiles[2]![2]!.terrain = "rock";
+    const perp = addBuilding(world, "underground_belt", 3, 2, "N");
+    perp.undergroundMode = "in";
+    addBuilding(world, "smelter", 4, 2, "S");
+
+    const ubOut = addBuilding(world, "underground_belt", 5, 2, "E");
+    ubOut.undergroundMode = "out";
+    const fwdBelt = addBuilding(world, "belt", 6, 2, "E");
+
+    ubIn.beltItems = [{ material: "copper_plate", movedAtTick: 0 }];
+    world.tick = 1;
+    processUndergroundBelts(world);
+    expect(ubIn.undergroundTransit).toHaveLength(1);
+
+    // Exits at tick 21 and forwards immediately onto fwdBelt
+    world.tick = 21;
+    processUndergroundBelts(world);
+    expect(ubIn.undergroundTransit).toHaveLength(0);
+    expect(fwdBelt.beltItems.map((i) => i.material)).toEqual(["copper_plate"]);
+  });
+
+  it("enforces 6.0 items/s (10-tick pacing) through tunnel and prevents 3rd-belt chaining", () => {
+    // 1) 10-tick send pacing through tunnel
     const world = createTestWorld(10, 5);
+    const ubIn = addBuilding(world, "underground_belt", 1, 2, "E");
+    ubIn.undergroundMode = "in";
+    ubIn.undergroundTransit = [];
+    const ubOut = addBuilding(world, "underground_belt", 3, 2, "E");
+    ubOut.undergroundMode = "out";
+    ubIn.beltItems = [
+      { material: "iron_plate", movedAtTick: 0 },
+      { material: "iron_plate", movedAtTick: 0 },
+      { material: "iron_plate", movedAtTick: 0 },
+    ];
 
-    // Single underground belt at (1, 2) facing E with items
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
-    ub1.inputBuffer = { iron_plate: 5 };
-
-    // No matching underground belt - just belts and a smelter in front
-    const belt1 = addBuilding(world, "belt", 2, 2, "E");
-    const belt2 = addBuilding(world, "belt", 3, 2, "E");
-    
-    // Smelter in front to receive items
-    const smelter = addBuilding(world, "smelter", 4, 2, "E");
-    smelter.recipeId = "iron_plate";
-
+    world.tick = 1;
     processUndergroundBelts(world);
+    expect(ubIn.beltItems).toHaveLength(2);
+    expect(ubIn.undergroundTransit).toHaveLength(1);
 
-    // Items should be pushed from ub1's inputBuffer to belt1's beltItems
-    // Belts use beltItems array, not inputBuffer
-    expect(belt1.beltItems.length).toBeGreaterThan(0);
-    expect(belt1.beltItems[0]!.material).toBe("iron_plate");
-    
-    // After underground belt processing, items are in belt1's beltItems
-    // They will be moved to belt2 and then smelter by subsequent belt processing
-    // For this test, verify the immediate result of underground belt processing
+    // Tick 10: still on 10-tick cooldown (lastSentTick=1)
+    world.tick = 10;
+    processUndergroundBelts(world);
+    expect(ubIn.beltItems).toHaveLength(2);
+
+    // Tick 11: 2nd item enters transit and 1st item exits to ubOut
+    world.tick = 11;
+    processUndergroundBelts(world);
+    expect(ubIn.beltItems).toHaveLength(1);
+    expect(ubOut.beltItems).toHaveLength(1);
+
+    // 2) No 3rd-belt chaining: in -> out -> out and in -> in -> out
+    const wChain1 = createTestWorld(10, 5);
+    const in1 = addBuilding(wChain1, "underground_belt", 1, 2, "E");
+    in1.undergroundMode = "in";
+    in1.undergroundTransit = [];
+    const out1 = addBuilding(wChain1, "underground_belt", 2, 2, "E");
+    out1.undergroundMode = "out";
+    const out2 = addBuilding(wChain1, "underground_belt", 4, 2, "E");
+    out2.undergroundMode = "out";
+    in1.beltItems = [{ material: "iron_plate", movedAtTick: 0 }];
+
+    wChain1.tick = 1;
+    processUndergroundBelts(wChain1);
+    wChain1.tick = 11;
+    processUndergroundBelts(wChain1);
+    // out1 holds item and does NOT push into out2 (surface input rejected by "out")
+    expect(out1.beltItems.map((i) => i.material)).toEqual(["iron_plate"]);
+    expect(out2.beltItems).toHaveLength(0);
+
+    const wChain2 = createTestWorld(10, 5);
+    const e1 = addBuilding(wChain2, "underground_belt", 1, 2, "E");
+    e1.undergroundMode = "in";
+    e1.undergroundTransit = [];
+    const e2 = addBuilding(wChain2, "underground_belt", 2, 2, "E");
+    e2.undergroundMode = "in";
+    e2.undergroundTransit = [];
+    const e3 = addBuilding(wChain2, "underground_belt", 4, 2, "E");
+    e3.undergroundMode = "out";
+    e1.beltItems = [{ material: "copper_plate", movedAtTick: 0 }];
+
+    wChain2.tick = 1;
+    processUndergroundBelts(wChain2);
+    // e1 stops at e2 ("in") and does NOT pair over e2 to e3
+    expect(e1.beltItems).toHaveLength(1);
+    expect(e1.undergroundTransit).toHaveLength(0);
+    expect(e3.beltItems).toHaveLength(0);
   });
 
-  it("continuously outputs from paired underground belts to forward building", () => {
-    const world = createTestWorld(15, 5);
+  it("preserves items with zero loss when unpaired, when 'out' is demolished mid-transit, or when downstream backs up", () => {
+    // 1) Unpaired "in" keeps items safely in beltItems
+    const wUnpaired = createTestWorld(10, 5);
+    const solo = addBuilding(wUnpaired, "underground_belt", 1, 2, "E");
+    solo.undergroundMode = "in";
+    solo.beltItems = [{ material: "iron_plate", movedAtTick: 0 }];
+    wUnpaired.tick = 1;
+    processUndergroundBelts(wUnpaired);
+    expect(solo.beltItems).toHaveLength(1);
 
-    // Entry underground belt at (1, 2) facing E
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
-    ub1.inputBuffer = { copper_plate: 10 };
+    // 2) "out" demolished mid-transit -> items stay in undergroundTransit until new "out" is placed
+    const wDemolish = createTestWorld(10, 5);
+    const ubIn = addBuilding(wDemolish, "underground_belt", 1, 2, "E");
+    ubIn.undergroundMode = "in";
+    ubIn.undergroundTransit = [];
+    const ubOut = addBuilding(wDemolish, "underground_belt", 4, 2, "E");
+    ubOut.undergroundMode = "out";
+    ubIn.beltItems = [{ material: "steel_plate", movedAtTick: 0 }];
 
-    // Connect through belts
-    addBuilding(world, "belt", 2, 2, "E");
-    addBuilding(world, "belt", 3, 2, "E");
+    wDemolish.tick = 1;
+    processUndergroundBelts(wDemolish);
+    expect(ubIn.undergroundTransit).toHaveLength(1);
 
-    // Exit underground belt at (4, 2) facing E
-    const ub2 = addBuilding(world, "underground_belt", 4, 2, "E");
-    
-    // Add a belt and splitter in front of ub2
-    addBuilding(world, "belt", 5, 2, "E");
-    const splitter = addBuilding(world, "splitter", 6, 2, "E");
+    // Demolish exit before readyAtTick
+    delete wDemolish.buildings[ubOut.id];
+    wDemolish.tiles[2]![4]!.buildingId = null;
 
-    processUndergroundBelts(world);
+    wDemolish.tick = 20;
+    processUndergroundBelts(wDemolish);
+    expect(ubIn.undergroundTransit).toHaveLength(1);
 
-    // ub1 transfers to ub2, then ub2 pushes forward
-    expect(ub1.inputBuffer.copper_plate).toBe(0);
-    expect(ub2.inputBuffer.copper_plate).toBeGreaterThan(0);
-    
-    // After transfer, ub2 should push items forward to the belt/splitter
-    // The items will be in either ub2's buffer or forwarded
-    const forwardHasItems = (splitter.inputBuffer.copper_plate || 0) > 0;
-    expect(forwardHasItems || ub2.inputBuffer.copper_plate! > 0).toBe(true);
+    // Replace exit -> item finishes delivery immediately
+    const ubOutNew = addBuilding(wDemolish, "underground_belt", 4, 2, "E");
+    ubOutNew.undergroundMode = "out";
+    wDemolish.tick = 21;
+    processUndergroundBelts(wDemolish);
+    expect(ubIn.undergroundTransit).toHaveLength(0);
+    expect(ubOutNew.beltItems.map((i) => i.material)).toEqual(["steel_plate"]);
+
+    // 3) Downstream belt full -> ubOut holds up to 3 items and transit holds remaining without loss
+    const wBackpressure = createTestWorld(10, 5);
+    const bpIn = addBuilding(wBackpressure, "underground_belt", 1, 2, "E");
+    bpIn.undergroundMode = "in";
+    bpIn.undergroundTransit = [{ material: "iron_plate", readyAtTick: 1 }];
+    const bpOut = addBuilding(wBackpressure, "underground_belt", 3, 2, "E");
+    bpOut.undergroundMode = "out";
+    bpOut.beltItems = [
+      { material: "iron_plate", movedAtTick: 0 },
+      { material: "iron_plate", movedAtTick: 0 },
+      { material: "iron_plate", movedAtTick: 0 },
+    ];
+    const fullBelt = addBuilding(wBackpressure, "belt", 4, 2, "E");
+    fullBelt.beltItems = [
+      { material: "coal", movedAtTick: 0 },
+      { material: "coal", movedAtTick: 0 },
+      { material: "coal", movedAtTick: 0 },
+    ];
+
+    wBackpressure.tick = 10;
+    processUndergroundBelts(wBackpressure);
+    expect(bpOut.beltItems).toHaveLength(3);
+    expect(bpIn.undergroundTransit).toHaveLength(1);
+    expect(fullBelt.beltItems).toHaveLength(3);
   });
 });
 
@@ -659,22 +725,22 @@ describe("Per-material buffer caps for smelter/assembler", () => {
   it("accepts items for multi-material recipes even when total inputBuffer exceeds 10, up to per-material limit Math.max(6, requiredAmount * 3)", () => {
     const world = createTestWorld(10, 5);
 
-    // Underground belt with multiple materials (standalone, no pair)
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
-    ub1.inputBuffer = { iron_ore: 15, copper_ore: 15 };
+    // Unfiltered filter_splitter pushing into smelter
+    const fs = addBuilding(world, "filter_splitter", 1, 2, "E");
+    fs.inputBuffer = { iron_ore: 15, copper_ore: 15 };
 
-    // Smelter directly in front (no intermediate belts)
+    // Smelter directly in front
     const smelter = addBuilding(world, "smelter", 2, 2, "E");
     smelter.recipeId = "iron_plate"; // Requires iron_ore: 2
 
-    processUndergroundBelts(world);
+    processFilterSplitters(world);
 
     // iron_ore should be accepted up to its per-material limit (max(6, 2*3) = 6)
     expect(smelter.inputBuffer.iron_ore).toBe(6);
     // copper_ore is not in recipe, should be rejected (0 transferred)
     expect(smelter.inputBuffer.copper_ore).toBeUndefined();
-    // Remaining iron_ore stays in underground belt's inputBuffer
-    expect(ub1.inputBuffer.iron_ore).toBe(9); // 15 - 6 = 9
+    // Remaining iron_ore stays in filter_splitter's inputBuffer
+    expect(fs.inputBuffer.iron_ore).toBe(9); // 15 - 6 = 9
   });
 
   it("stops accepting once the per-material limit is reached", () => {
@@ -685,58 +751,57 @@ describe("Per-material buffer caps for smelter/assembler", () => {
     smelter.recipeId = "iron_plate";
     smelter.inputBuffer = { iron_ore: 5 }; // Already has 5, limit is 6, so only 1 more can be accepted
 
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
-    ub1.inputBuffer = { iron_ore: 10 };
+    const fs = addBuilding(world, "filter_splitter", 1, 2, "E");
+    fs.inputBuffer = { iron_ore: 10 };
 
-    processUndergroundBelts(world);
+    processFilterSplitters(world);
 
     // Should only accept 1 more iron_ore to reach limit of 6
     expect(smelter.inputBuffer.iron_ore).toBe(6);
-    // ub1 should have 9 remaining
-    expect(ub1.inputBuffer.iron_ore).toBe(9);
+    // fs should have 9 remaining
+    expect(fs.inputBuffer.iron_ore).toBe(9);
   });
 
   it("rejects materials not in the recipe", () => {
     const world = createTestWorld(10, 5);
 
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
-    ub1.inputBuffer = { iron_ore: 10, copper_ore: 10, slag: 10 };
+    const fs = addBuilding(world, "filter_splitter", 1, 2, "E");
+    fs.inputBuffer = { iron_ore: 10, copper_ore: 10, slag: 10 };
 
     // Smelter with iron_plate recipe - only accepts iron_ore
     const smelter = addBuilding(world, "smelter", 2, 2, "E");
     smelter.recipeId = "iron_plate";
 
-    processUndergroundBelts(world);
+    processFilterSplitters(world);
 
     // copper_ore and slag are not in recipe, should be rejected
     expect(smelter.inputBuffer.copper_ore).toBeUndefined();
     expect(smelter.inputBuffer.slag).toBeUndefined();
     // iron_ore should be accepted up to limit
     expect(smelter.inputBuffer.iron_ore).toBe(6);
-    // Remaining items stay in ub1
-    expect(ub1.inputBuffer.iron_ore).toBe(4); // 10 - 6
-    expect(ub1.inputBuffer.copper_ore).toBe(10);
-    expect(ub1.inputBuffer.slag).toBe(10);
+    // Remaining items stay in fs
+    expect(fs.inputBuffer.iron_ore).toBe(4); // 10 - 6
+    expect(fs.inputBuffer.copper_ore).toBe(10);
+    expect(fs.inputBuffer.slag).toBe(10);
   });
 
   it("fail-fast rejects all items when recipeId is unset", () => {
     const world = createTestWorld(10, 5);
 
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
-    ub1.inputBuffer = { iron_ore: 10, copper_ore: 5 };
+    const fs = addBuilding(world, "filter_splitter", 1, 2, "E");
+    fs.inputBuffer = { iron_ore: 10, copper_ore: 5 };
 
     // Smelter without recipeId set
     const smelter = addBuilding(world, "smelter", 2, 2, "E");
-    // recipeId is undefined
 
-    processUndergroundBelts(world);
+    processFilterSplitters(world);
 
     // No items should be accepted without a recipe
     expect(smelter.inputBuffer.iron_ore).toBeUndefined();
     expect(smelter.inputBuffer.copper_ore).toBeUndefined();
-    // All items remain in ub1
-    expect(ub1.inputBuffer.iron_ore).toBe(10);
-    expect(ub1.inputBuffer.copper_ore).toBe(5);
+    // All items remain in fs
+    expect(fs.inputBuffer.iron_ore).toBe(10);
+    expect(fs.inputBuffer.copper_ore).toBe(5);
   });
 
   it("processFilterSplitters respects per-material limits when transferring to smelter", () => {
@@ -764,24 +829,24 @@ describe("Per-material buffer caps for smelter/assembler", () => {
   it("assembler respects per-material limits for multi-input recipes", () => {
     const world = createTestWorld(10, 5);
 
-    const ub1 = addBuilding(world, "underground_belt", 1, 2, "E");
+    const fs = addBuilding(world, "filter_splitter", 1, 2, "E");
     // circuit_board recipe needs: iron_plate: 1, copper_wire: 3
     // Limits: iron_plate = max(6, 1*3) = 6, copper_wire = max(6, 3*3) = 9
-    ub1.inputBuffer = { iron_plate: 20, copper_wire: 20 };
+    fs.inputBuffer = { iron_plate: 20, copper_wire: 20 };
 
-    // Assembler directly in front (no intermediate belts)
+    // Assembler directly in front
     const assembler = addBuilding(world, "assembler", 2, 2, "E");
     assembler.recipeId = "circuit_board";
 
-    processUndergroundBelts(world);
+    processFilterSplitters(world);
 
     // iron_plate up to limit 6
     expect(assembler.inputBuffer.iron_plate).toBe(6);
     // copper_wire up to limit 9
     expect(assembler.inputBuffer.copper_wire).toBe(9);
-    // Remaining stays in ub1
-    expect(ub1.inputBuffer.iron_plate).toBe(14); // 20 - 6
-    expect(ub1.inputBuffer.copper_wire).toBe(11); // 20 - 9
+    // Remaining stays in fs
+    expect(fs.inputBuffer.iron_plate).toBe(14); // 20 - 6
+    expect(fs.inputBuffer.copper_wire).toBe(11); // 20 - 9
   });
 });
 
@@ -884,27 +949,42 @@ describe("Phase 0 reliability & logistics P0 regressions", () => {
     // Non-belt crossing
     const w1 = createTestWorld(8, 5);
     const ub1 = addBuilding(w1, "underground_belt", 1, 2, "E");
+    ub1.undergroundMode = "in";
+    ub1.undergroundTransit = [];
     addBuilding(w1, "smelter", 2, 2, "N");
     const ub2 = addBuilding(w1, "underground_belt", 3, 2, "E");
-    ub1.inputBuffer = { iron_plate: 2 };
+    ub2.undergroundMode = "out";
+    ub1.beltItems = [{ material: "iron_plate", movedAtTick: 0 }];
+    w1.tick = 1;
     processUndergroundBelts(w1);
-    expect(ub1.inputBuffer.iron_plate).toBe(0);
-    expect(ub2.inputBuffer.iron_plate).toBe(2);
+    expect(ub1.beltItems).toHaveLength(0);
+    expect(ub1.undergroundTransit).toHaveLength(1);
+    w1.tick = 11;
+    processUndergroundBelts(w1);
+    expect(ub1.undergroundTransit).toHaveLength(0);
+    expect(ub2.beltItems.map((i) => i.material)).toEqual(["iron_plate"]);
 
-    // No 3-belt chaining in reverse insertion order
+    // No 3-belt chaining in reverse insertion order (in -> out -> out)
     const w2 = createTestWorld(10, 5);
     const exit3 = addBuilding(w2, "underground_belt", 6, 2, "E");
+    exit3.undergroundMode = "out";
     const mid2 = addBuilding(w2, "underground_belt", 4, 2, "E");
+    mid2.undergroundMode = "out";
     const entry1 = addBuilding(w2, "underground_belt", 2, 2, "E");
-    entry1.inputBuffer = { copper_plate: 1 };
+    entry1.undergroundMode = "in";
+    entry1.undergroundTransit = [];
+    entry1.beltItems = [{ material: "copper_plate", movedAtTick: 0 }];
+    w2.tick = 1;
     processUndergroundBelts(w2);
-    expect(entry1.inputBuffer.copper_plate).toBe(0);
-    expect(mid2.inputBuffer.copper_plate).toBe(1);
-    expect(exit3.inputBuffer.copper_plate).toBeUndefined();
+    w2.tick = 11;
+    processUndergroundBelts(w2);
+    expect(mid2.beltItems.map((i) => i.material)).toEqual(["copper_plate"]);
+    expect(exit3.beltItems).toHaveLength(0);
 
-    // Preserves unpaired beltItems when forward belt is full
+    // Preserves unpaired items when forward belt is full
     const w3 = createTestWorld(6, 5);
     const solo = addBuilding(w3, "underground_belt", 1, 2, "E");
+    solo.undergroundMode = "in";
     const fullBelt = addBuilding(w3, "belt", 2, 2, "E");
     fullBelt.beltItems = [
       { material: "coal", movedAtTick: 0 },
@@ -912,6 +992,7 @@ describe("Phase 0 reliability & logistics P0 regressions", () => {
       { material: "coal", movedAtTick: 0 },
     ];
     solo.beltItems = [{ material: "iron_ore", movedAtTick: 0 }];
+    w3.tick = 1;
     processUndergroundBelts(w3);
     expect(solo.beltItems).toHaveLength(1);
     expect(fullBelt.beltItems).toHaveLength(3);

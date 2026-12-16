@@ -6,7 +6,7 @@ import {
   transferItem,
   addItemToBuilding,
 } from "../../src/sim/buffers";
-import { MATERIAL_CATALOG, MAX_OUTPUT_BUFFER } from "../../src/sim/catalog";
+import { MATERIAL_CATALOG, MAX_OUTPUT_BUFFER, BELT_CAPACITY } from "../../src/sim/catalog";
 import { oppositeDirection } from "../../src/sim/world";
 import type { BuildingState, BuildingType, Direction, MaterialId, RecipeId } from "../../src/sim/types";
 
@@ -88,6 +88,16 @@ describe("buffers directional port rules & capacity", () => {
         }
       }
     );
+
+    it("rejects surface inputs from all 4 directions for underground_belt with undergroundMode='out'", () => {
+      for (const facing of ALL_DIRECTIONS) {
+        const exitUg = makeBuilding("underground_belt", facing);
+        exitUg.undergroundMode = "out";
+        for (const moveDir of ALL_DIRECTIONS) {
+          expect(canAcceptFromDirection(exitUg, moveDir)).toBe(false);
+        }
+      }
+    });
   });
 
   describe("canAcceptItem and canAcceptBeltItem", () => {
@@ -163,7 +173,7 @@ describe("buffers directional port rules & capacity", () => {
       }
     });
 
-    it.each(["splitter", "filter_splitter", "underground_belt"] as const)(
+    it.each(["splitter", "filter_splitter"] as const)(
       "%s rejects front-face backflow and respects MAX_OUTPUT_BUFFER",
       (type) => {
         const building = makeBuilding(type, "W");
@@ -176,6 +186,31 @@ describe("buffers directional port rules & capacity", () => {
         expect(canAcceptItem(building, "iron_plate", "W")).toBe(false);
       }
     );
+
+    it("underground_belt 'in' accepts up to BELT_CAPACITY (3) FIFO from non-front sides; 'out' rejects all surface pushes", () => {
+      const ugIn = makeBuilding("underground_belt", "W");
+      ugIn.undergroundMode = "in";
+      expect(canAcceptItem(ugIn, "iron_plate", "E")).toBe(false);
+      expect(canAcceptItem(ugIn, "iron_plate", "W")).toBe(true);
+      expect(canAcceptItem(ugIn, "iron_plate", "N")).toBe(true);
+      expect(canAcceptItem(ugIn, "iron_plate", "S")).toBe(true);
+
+      ugIn.beltItems = [
+        { material: "iron_plate", movedAtTick: 1 },
+        { material: "iron_plate", movedAtTick: 2 },
+        { material: "iron_plate", movedAtTick: 3 },
+      ];
+      expect(canAcceptItem(ugIn, "iron_plate", "W")).toBe(false);
+      expect(canAcceptBeltItem(ugIn, "iron_plate", "N")).toBe(false);
+
+      const ugOut = makeBuilding("underground_belt", "W");
+      ugOut.undergroundMode = "out";
+      expect(canAcceptItem(ugOut, "iron_plate")).toBe(false);
+      for (const dir of ALL_DIRECTIONS) {
+        expect(canAcceptItem(ugOut, "iron_plate", dir)).toBe(false);
+        expect(canAcceptBeltItem(ugOut, "iron_plate", dir)).toBe(false);
+      }
+    });
   });
 
   describe("transferItem and addItemToBuilding", () => {
@@ -228,6 +263,23 @@ describe("buffers directional port rules & capacity", () => {
       const belt = makeBuilding("belt", "N");
       addItemToBuilding(belt, "coal", 42);
       expect(belt.beltItems).toEqual([{ material: "coal", movedAtTick: 42 }]);
+
+      // underground_belt "in" pushes FIFO into beltItems capped at BELT_CAPACITY
+      const ugIn = makeBuilding("underground_belt", "E");
+      ugIn.undergroundMode = "in";
+      const ugSrc: Partial<Record<MaterialId, number>> = { copper_ore: 5 };
+      expect(transferItem(ugSrc, ugIn, "copper_ore", 5, 20, "E")).toBe(BELT_CAPACITY);
+      expect(ugSrc.copper_ore).toBe(2);
+      expect(ugIn.beltItems).toHaveLength(BELT_CAPACITY);
+
+      // underground_belt "out" rejects both transferItem and addItemToBuilding
+      const ugOut = makeBuilding("underground_belt", "E");
+      ugOut.undergroundMode = "out";
+      expect(transferItem(ugSrc, ugOut, "copper_ore", 2, 20, "E")).toBe(0);
+      expect(ugSrc.copper_ore).toBe(2);
+      addItemToBuilding(ugOut, "copper_ore", 20);
+      expect(ugOut.beltItems).toHaveLength(0);
+      expect(ugOut.inputBuffer).toEqual({});
     });
   });
 });

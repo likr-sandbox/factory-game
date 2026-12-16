@@ -4,12 +4,20 @@
 import type { WorldState, BuildingState, Tile, Direction, MaterialId, RecipeId } from "./types";
 import { RECIPE_CATALOG, MINING_INTERVAL, BELT_MOVE_INTERVAL, MAX_OUTPUT_BUFFER } from "./catalog";
 import { directionDelta, oppositeDirection, inBounds, nextRandom } from "./world";
-import { processFilterSplitters, processRecyclers, processUndergroundBelts, updateReliabilityAndOverload } from "./reliability";
+import {
+  processFilterSplitters,
+  processRecyclers,
+  findUndergroundPairs,
+  stepUndergroundIn,
+  stepUndergroundOut,
+  updateReliabilityAndOverload,
+  type UndergroundPair,
+} from "./reliability";
 import { awardResearchPoints, getCurrentTutorialStep, completeTutorialStep, getTutorialStepsForPhase, type TutorialPhase } from "./progression";
 import { updateQuestProgress, processQuests } from "./quests";
 import { updateSpmStats } from "./stats";
 import { TICKS_PER_MINUTE } from "./constants";
-import { canAcceptItem, canAcceptBeltItem, addItemToBuilding, addToBuffer, countBufferItems, transferItem } from "./buffers";
+import { canAcceptItem, canAcceptBeltItem, canAcceptFromDirection, addItemToBuilding, addToBuffer, countBufferItems, transferItem } from "./buffers";
 
 const MAX_DELIVERY_HISTORY_TICKS = TICKS_PER_MINUTE * 10;
 
@@ -222,51 +230,153 @@ function processSplitters(world: WorldState): void {
   }
 }
 
+function processSingleBelt(world: WorldState, building: BuildingState): void {
+  if (building.blockedTicks === undefined) building.blockedTicks = 0;
+  if (building.beltItems.length === 0) return;
+
+  // Enforce strict 6.0/s send pacing (1 item per BELT_MOVE_INTERVAL ticks)
+  if (world.tick - (building.lastSentTick ?? -BELT_MOVE_INTERVAL) < BELT_MOVE_INTERVAL) return;
+
+  const item = building.beltItems[0]!;
+  // Enforce BELT_MOVE_INTERVAL dwell time on belt
+  if (world.tick - item.movedAtTick < BELT_MOVE_INTERVAL) return;
+
+  const { dx, dy } = directionDelta(building.direction);
+  const targetX = building.x + dx;
+  const targetY = building.y + dy;
+
+  if (!inBounds(world, targetX, targetY)) return;
+
+  const targetTile = world.tiles[targetY]![targetX]!;
+  if (!targetTile.buildingId) return;
+
+  const targetBuilding = world.buildings[targetTile.buildingId];
+  if (!targetBuilding) return;
+
+  if (canAcceptBeltItem(targetBuilding, item.material, building.direction)) {
+    addItemToBuilding(targetBuilding, item.material, world.tick);
+    building.beltItems.shift();
+    building.lastSentTick = world.tick;
+  }
+}
+
 /**
- * Process belts - move items forward
+ * Process belts - downstream-first topological post-order DFS (standalone helper for belt-only tests)
  */
-function processBelts(world: WorldState): void {
-  for (const building of Object.values(world.buildings)) {
-    if (building.type !== "belt") continue;
+export function processBelts(world: WorldState): void {
+  const belts = Object.values(world.buildings)
+    .filter((b) => b.type === "belt")
+    .sort((a, b) => a.y * world.width + a.x - (b.y * world.width + b.x));
 
-    // Only process once per tick per belt
-    if (building.blockedTicks === undefined) building.blockedTicks = 0;
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
 
-    // Try to move first belt item
-    if (building.beltItems.length === 0) continue;
+  const getDownstreamBelt = (node: BuildingState): BuildingState | undefined => {
+    const { dx, dy } = directionDelta(node.direction);
+    const nx = node.x + dx;
+    const ny = node.y + dy;
+    if (!inBounds(world, nx, ny)) return undefined;
 
-    const item = building.beltItems[0]!;
-    
-    // Enforce BELT_MOVE_INTERVAL: skip moving while world.tick - item.movedAtTick < BELT_MOVE_INTERVAL
-    if (world.tick - item.movedAtTick < BELT_MOVE_INTERVAL) continue;
+    const tile = world.tiles[ny]![nx]!;
+    if (!tile.buildingId) return undefined;
 
-    const { dx, dy } = directionDelta(building.direction);
-    const targetX = building.x + dx;
-    const targetY = building.y + dy;
+    const target = world.buildings[tile.buildingId];
+    if (!target || target.type !== "belt") return undefined;
+    if (!canAcceptFromDirection(target, node.direction)) return undefined;
 
-    if (!inBounds(world, targetX, targetY)) continue;
+    return target;
+  };
 
-    const targetTile = world.tiles[targetY]![targetX]!;
-    if (!targetTile.buildingId) continue;
+  const visit = (node: BuildingState): void => {
+    if (visited.has(node.id) || visiting.has(node.id)) return;
+    visiting.add(node.id);
 
-    const targetBuilding = world.buildings[targetTile.buildingId];
-    if (!targetBuilding) continue;
+    const downstream = getDownstreamBelt(node);
+    if (downstream && !visited.has(downstream.id) && !visiting.has(downstream.id)) {
+      visit(downstream);
+    }
 
-    // Check if target can accept the item
-    if (canAcceptBeltItem(targetBuilding, item.material, building.direction)) {
-      // Move item to target
-      item.movedAtTick = world.tick;
-      
-      // If target is also a belt, transfer item to it
-      if (targetBuilding.type === "belt") {
-        // Add to target belt's items and remove from source
-        targetBuilding.beltItems.push({ material: item.material, movedAtTick: world.tick });
-        building.beltItems.shift();
-      } else {
-        // Transfer to target building's input buffer or belt items
-        addItemToBuilding(targetBuilding, item.material, world.tick);
-        building.beltItems.shift();
-      }
+    visiting.delete(node.id);
+    visited.add(node.id);
+    processSingleBelt(world, node);
+  };
+
+  for (const belt of belts) {
+    if (!visited.has(belt.id)) {
+      visit(belt);
+    }
+  }
+}
+
+/**
+ * Process unified transport chain (belts + underground_belt) in downstream-first topological post-order DFS.
+ */
+function processTransportChain(world: WorldState): void {
+  const nodes = Object.values(world.buildings)
+    .filter((b) => b.type === "belt" || b.type === "underground_belt")
+    .sort((a, b) => a.y * world.width + a.x - (b.y * world.width + b.x));
+
+  const pairs: Map<string, UndergroundPair> = findUndergroundPairs(world);
+  const exitToIn = new Map<string, BuildingState>();
+  for (const [inId, pair] of pairs.entries()) {
+    const inBelt = world.buildings[inId];
+    if (inBelt) {
+      exitToIn.set(pair.exit.id, inBelt);
+    }
+  }
+
+  const getDownstreamNode = (node: BuildingState): BuildingState | undefined => {
+    if (node.type === "underground_belt" && (node.undergroundMode ?? "in") === "in") {
+      return pairs.get(node.id)?.exit;
+    }
+
+    const { dx, dy } = directionDelta(node.direction);
+    const nx = node.x + dx;
+    const ny = node.y + dy;
+    if (!inBounds(world, nx, ny)) return undefined;
+
+    const tile = world.tiles[ny]![nx]!;
+    if (!tile.buildingId) return undefined;
+
+    const target = world.buildings[tile.buildingId];
+    if (!target) return undefined;
+
+    const isTransportTarget =
+      target.type === "belt" ||
+      (target.type === "underground_belt" && target.undergroundMode !== "out");
+    if (!isTransportTarget) return undefined;
+    if (!canAcceptFromDirection(target, node.direction)) return undefined;
+
+    return target;
+  };
+
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+
+  const visit = (node: BuildingState): void => {
+    if (visited.has(node.id) || visiting.has(node.id)) return;
+    visiting.add(node.id);
+
+    const downstream = getDownstreamNode(node);
+    if (downstream && !visited.has(downstream.id) && !visiting.has(downstream.id)) {
+      visit(downstream);
+    }
+
+    visiting.delete(node.id);
+    visited.add(node.id);
+
+    if (node.type === "belt") {
+      processSingleBelt(world, node);
+    } else if (node.undergroundMode === "out") {
+      stepUndergroundOut(world, node, exitToIn.get(node.id));
+    } else {
+      stepUndergroundIn(world, node, pairs.get(node.id));
+    }
+  };
+
+  for (const node of nodes) {
+    if (!visited.has(node.id)) {
+      visit(node);
     }
   }
 }
@@ -405,8 +515,8 @@ export function stepTick(world: WorldState): void {
   // 5. Process filter splitters
   processFilterSplitters(world);
 
-  // 6. Process belts
-  processBelts(world);
+  // 6. Process transport chain (belts + underground belts in unified downstream-first order)
+  processTransportChain(world);
 
   // 7. Process hubs (accept deliveries)
   processHubs(world);
@@ -414,19 +524,16 @@ export function stepTick(world: WorldState): void {
   // 8. Process recyclers
   processRecyclers(world);
 
-  // 9. Process underground belts
-  processUndergroundBelts(world);
-
-  // 10. Update reliability and overload
+  // 9. Update reliability and overload
   updateReliabilityAndOverload(world);
 
-  // 11. Process quests (check for completion/expiry and generate new ones)
+  // 10. Process quests (check for completion/expiry and generate new ones)
   processQuests(world);
 
-  // 12. Update SPM stats
+  // 11. Update SPM stats
   updateSpmStats(world);
 
-  // 13. Auto-advance completed tutorial steps when tutorialPhase > 0
+  // 12. Auto-advance completed tutorial steps when tutorialPhase > 0
   if ((world.tutorialPhase ?? 0) > 0) {
     const phase = world.tutorialPhase as TutorialPhase;
     const completedSet = new Set(world.completedTutorialSteps || []);

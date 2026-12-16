@@ -2,7 +2,7 @@
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
 import type { BuildingState, Direction, MaterialId, RecipeId } from "./types";
-import { RECIPE_CATALOG, MAX_OUTPUT_BUFFER, MIN_INPUT_BUFFER_PER_MATERIAL, INPUT_BUFFER_MULTIPLIER } from "./catalog";
+import { RECIPE_CATALOG, MAX_OUTPUT_BUFFER, MIN_INPUT_BUFFER_PER_MATERIAL, INPUT_BUFFER_MULTIPLIER, BELT_CAPACITY } from "./catalog";
 import { oppositeDirection } from "./world";
 
 // ============================================================================
@@ -20,6 +20,9 @@ export function canAcceptFromDirection(target: BuildingState, moveDirection: Dir
   }
   if (target.type === "hub") {
     return true;
+  }
+  if (target.type === "underground_belt" && target.undergroundMode === "out") {
+    return false;
   }
   return moveDirection !== oppositeDirection(target.direction);
 }
@@ -87,7 +90,14 @@ export function canAcceptItem(
   }
 
   if (building.type === "belt") {
-    return building.beltItems.length < 3;
+    return building.beltItems.length < BELT_CAPACITY;
+  }
+
+  if (building.type === "underground_belt") {
+    if (building.undergroundMode === "out") {
+      return false;
+    }
+    return building.beltItems.length < BELT_CAPACITY;
   }
 
   if (building.type === "smelter" || building.type === "assembler") {
@@ -153,7 +163,10 @@ export function addItemToBuilding(
   if (building.type === "miner" || building.type === "sensor" || (building.type === "hub" && material === "slag")) {
     return;
   }
-  if (building.type === "belt") {
+  if (building.type === "underground_belt" && building.undergroundMode === "out") {
+    return;
+  }
+  if (building.type === "belt" || (building.type === "underground_belt" && building.undergroundMode !== "out")) {
     building.beltItems.push({ material, movedAtTick: tick ?? 0 });
   } else {
     addToBuffer(building.inputBuffer, material, 1);
@@ -185,6 +198,9 @@ export function transferItem(
   if (targetBuilding.type === "hub" && material === "slag") {
     return 0;
   }
+  if (targetBuilding.type === "underground_belt" && targetBuilding.undergroundMode === "out") {
+    return 0;
+  }
   // Fail-fast: for smelter/assembler, reject invalid/non-recipe materials immediately
   if (targetBuilding.type === "smelter" || targetBuilding.type === "assembler") {
     const limit = getInputBufferLimit(targetBuilding, material);
@@ -206,10 +222,10 @@ export function transferItem(
     return actualTransfer;
   }
 
-  // For belts and other buffer buildings
-  if (targetBuilding.type === "belt") {
+  // For belts and underground_belt ("in" / undefined)
+  if (targetBuilding.type === "belt" || (targetBuilding.type === "underground_belt" && targetBuilding.undergroundMode !== "out")) {
     const sourceAmount = sourceBuffer[material] || 0;
-    const actualTransfer = Math.min(maxAmount, sourceAmount, 3 - targetBuilding.beltItems.length);
+    const actualTransfer = Math.min(maxAmount, sourceAmount, BELT_CAPACITY - targetBuilding.beltItems.length);
     if (actualTransfer <= 0) {
       return 0;
     }

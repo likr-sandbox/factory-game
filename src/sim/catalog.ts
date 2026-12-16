@@ -9,6 +9,8 @@ import type { MaterialId, BuildingType, RecipeId, TechId } from "./types";
 
 export const MINING_INTERVAL = 60;
 export const BELT_MOVE_INTERVAL = 10;
+export const BELT_CAPACITY = 3;
+export const UNDERGROUND_RANGE = 4;
 export const MAX_OUTPUT_BUFFER = 10;
 export const MIN_INPUT_BUFFER_PER_MATERIAL = 6;
 export const INPUT_BUFFER_MULTIPLIER = 3;
@@ -105,9 +107,9 @@ export const RECIPE_CATALOG: Record<RecipeId, RecipeEntry> = {
     building: "smelter",
     inputs: { iron_ore: 3 },
     outputs: { iron_plate: 2 },
-    craftTicks: 75,
+    craftTicks: 60,
     unlockedByDefault: false,
-    slagChance: 0.15,
+    slagChance: 0.2,
   },
   copper_plate_high: {
     id: "copper_plate_high",
@@ -115,9 +117,9 @@ export const RECIPE_CATALOG: Record<RecipeId, RecipeEntry> = {
     building: "smelter",
     inputs: { copper_ore: 3 },
     outputs: { copper_plate: 2 },
-    craftTicks: 75,
+    craftTicks: 60,
     unlockedByDefault: false,
-    slagChance: 0.15,
+    slagChance: 0.2,
   },
   iron_gear: {
     id: "iron_gear",
@@ -163,7 +165,7 @@ export const RECIPE_CATALOG: Record<RecipeId, RecipeEntry> = {
     building: "assembler",
     inputs: { iron_plate: 1, copper_wire: 3 },
     outputs: { circuit_board: 1 },
-    craftTicks: 90,
+    craftTicks: 120,
     unlockedByDefault: false,
   },
   microchip: {

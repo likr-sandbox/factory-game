@@ -97,27 +97,63 @@ describe("Phase 0 End-to-End simulation tests", () => {
     expect(world.delivered.slag ?? 0).toBe(0);
   });
 
-  it("underground_belt crosses a smelter, does not chain 3 belts in 1 tick (both placement orders), and preserves items when unpaired & blocked", () => {
-    // 1) Crossing a smelter (non-belt building)
+  it("underground_belt crosses smelter/terrain/perpendicular tunnels, maintains 60 items/600 ticks steady-state, prevents 3-belt chaining, and preserves items on demolition/backpressure", () => {
+    // 1) Crossing a smelter, rock, and perpendicular underground_belt with exact transit latency (step=4 -> 20t)
     {
       const world = createWorld(42);
       world.tick = 0;
       clearGrassArea(world, 5, 5, 12, 7);
 
-      const ubIn = addDirectBuilding(world, 5, 5, "underground_belt", "E");
+      const ubIn = addDirectBuilding(world, 5, 5, "underground_belt", "E", { undergroundMode: "in", undergroundTransit: [] });
       addDirectBuilding(world, 6, 5, "smelter", "N", { recipeId: "iron_plate" });
-      const ubOut = addDirectBuilding(world, 7, 5, "underground_belt", "E");
-      const outBelt = addDirectBuilding(world, 8, 5, "belt", "E");
+      world.tiles[5]![7]!.terrain = "rock";
+      addDirectBuilding(world, 8, 5, "underground_belt", "N", { undergroundMode: "in", undergroundTransit: [] });
+      const ubOut = addDirectBuilding(world, 9, 5, "underground_belt", "E", { undergroundMode: "out" });
+      const outBelt = addDirectBuilding(world, 10, 5, "belt", "E");
 
-      ubIn.inputBuffer.copper_plate = 1;
+      ubIn.beltItems = [{ material: "copper_plate", movedAtTick: 0 }];
       stepTick(world);
+      expect(ubIn.beltItems).toHaveLength(0);
+      expect(ubIn.undergroundTransit).toHaveLength(1);
 
-      expect(ubIn.inputBuffer.copper_plate ?? 0).toBe(0);
+      stepTicks(world, 19);
+      expect(outBelt.beltItems).toHaveLength(0);
+
+      stepTick(world); // tick 21 = 1 + 20
+      expect(ubIn.undergroundTransit).toHaveLength(0);
+      expect(ubOut.beltItems).toHaveLength(0);
       expect(outBelt.beltItems.map((i) => i.material)).toEqual(["copper_plate"]);
-      expect(ubOut.inputBuffer.copper_plate ?? 0).toBe(0);
     }
 
-    // 2) Does not chain 3 underground belts in 1 tick (forward and reverse placement orders)
+    // 2) Exact 60 items / 600 ticks steady-state across belt -> ug_in -> ug_out -> belt -> hub
+    {
+      const world = createWorld(42);
+      world.tick = 0;
+      clearGrassArea(world, 22, 30, 30, 32);
+
+      const feeder = addDirectBuilding(world, 24, 31, "smelter", "E", { recipeId: "iron_plate" });
+      addDirectBuilding(world, 25, 31, "belt", "E");
+      addDirectBuilding(world, 26, 31, "underground_belt", "E", { undergroundMode: "in", undergroundTransit: [] });
+      addDirectBuilding(world, 27, 31, "smelter", "N", { recipeId: "iron_plate" });
+      addDirectBuilding(world, 28, 31, "smelter", "S", { recipeId: "iron_plate" });
+      addDirectBuilding(world, 29, 31, "underground_belt", "E", { undergroundMode: "out" });
+      addDirectBuilding(world, 30, 31, "belt", "E");
+
+      // Warm up pipeline until saturated
+      for (let t = 0; t < 120; t++) {
+        if ((feeder.outputBuffer.iron_plate ?? 0) < 10) feeder.outputBuffer.iron_plate = 10;
+        stepTick(world);
+      }
+
+      const deliveredBefore = world.delivered.iron_plate ?? 0;
+      for (let t = 0; t < 600; t++) {
+        if ((feeder.outputBuffer.iron_plate ?? 0) < 10) feeder.outputBuffer.iron_plate = 10;
+        stepTick(world);
+      }
+      expect((world.delivered.iron_plate ?? 0) - deliveredBefore).toBe(60);
+    }
+
+    // 3) Does not chain 3 underground belts (in -> out -> out and in -> in -> out) in either placement order
     for (const reverseOrder of [false, true]) {
       const world = createWorld(42);
       world.tick = 0;
@@ -127,46 +163,51 @@ describe("Phase 0 End-to-End simulation tests", () => {
       let ub2: BuildingState;
       let ub3: BuildingState;
       if (!reverseOrder) {
-        ub1 = addDirectBuilding(world, 5, 5, "underground_belt", "E");
-        ub2 = addDirectBuilding(world, 7, 5, "underground_belt", "E");
-        ub3 = addDirectBuilding(world, 9, 5, "underground_belt", "E");
+        ub1 = addDirectBuilding(world, 5, 5, "underground_belt", "E", { undergroundMode: "in", undergroundTransit: [] });
+        ub2 = addDirectBuilding(world, 7, 5, "underground_belt", "E", { undergroundMode: "out" });
+        ub3 = addDirectBuilding(world, 9, 5, "underground_belt", "E", { undergroundMode: "out" });
       } else {
-        ub3 = addDirectBuilding(world, 9, 5, "underground_belt", "E");
-        ub2 = addDirectBuilding(world, 7, 5, "underground_belt", "E");
-        ub1 = addDirectBuilding(world, 5, 5, "underground_belt", "E");
+        ub3 = addDirectBuilding(world, 9, 5, "underground_belt", "E", { undergroundMode: "out" });
+        ub2 = addDirectBuilding(world, 7, 5, "underground_belt", "E", { undergroundMode: "out" });
+        ub1 = addDirectBuilding(world, 5, 5, "underground_belt", "E", { undergroundMode: "in", undergroundTransit: [] });
       }
 
-      ub1.inputBuffer.iron_plate = 1;
-      stepTick(world);
+      ub1.beltItems = [{ material: "iron_plate", movedAtTick: 0 }];
+      stepTicks(world, 25);
 
-      // Item stops at ub2 (exit of ub1->ub2 tunnel), never teleports to ub3 in the same tick
-      expect(ub1.inputBuffer.iron_plate ?? 0).toBe(0);
-      expect(ub2.inputBuffer.iron_plate).toBe(1);
-      expect(ub3.inputBuffer.iron_plate ?? 0).toBe(0);
+      expect(ub2.beltItems.map((i) => i.material)).toEqual(["iron_plate"]);
+      expect(ub3.beltItems).toHaveLength(0);
     }
 
-    // 3) Preserves unpaired beltItems when forward belt is full
+    // 4) Zero item loss when unpaired, when 'out' is demolished mid-transit & replaced, or when downstream backs up
     {
       const world = createWorld(42);
       world.tick = 0;
-      clearGrassArea(world, 5, 5, 8, 6);
+      clearGrassArea(world, 5, 5, 12, 6);
 
-      const ub = addDirectBuilding(world, 5, 5, "underground_belt", "E");
-      const fullBelt = addDirectBuilding(world, 6, 5, "belt", "E");
-      fullBelt.beltItems = [
-        { material: "coal", movedAtTick: 0 },
-        { material: "coal", movedAtTick: 0 },
-        { material: "coal", movedAtTick: 0 },
-      ];
-      ub.beltItems = [
-        { material: "iron_ore", movedAtTick: 0 },
-        { material: "copper_ore", movedAtTick: 0 },
-      ];
+      const ubIn = addDirectBuilding(world, 5, 5, "underground_belt", "E", { undergroundMode: "in", undergroundTransit: [] });
+      const ubOut = addDirectBuilding(world, 8, 5, "underground_belt", "E", { undergroundMode: "out" });
+      ubIn.beltItems = [{ material: "iron_ore", movedAtTick: 0 }];
 
       stepTick(world);
+      expect(ubIn.undergroundTransit).toHaveLength(1);
 
-      expect(ub.beltItems.map((i) => i.material)).toEqual(["iron_ore", "copper_ore"]);
-      expect(fullBelt.beltItems).toHaveLength(3);
+      // Demolish ubOut mid-transit
+      expect(removeArea(world, { x: 8, y: 5, width: 1, height: 1 }).success).toBe(true);
+      stepTicks(world, 20);
+      expect(ubIn.undergroundTransit).toHaveLength(1);
+
+      // Place replacement ubOut + full downstream belt -> item waits safely and delivers when space opens
+      const ubOut2 = addDirectBuilding(world, 8, 5, "underground_belt", "E", { undergroundMode: "out" });
+      const fwd = addDirectBuilding(world, 9, 5, "belt", "E");
+      fwd.beltItems = [
+        { material: "coal", movedAtTick: 0 },
+        { material: "coal", movedAtTick: 0 },
+        { material: "coal", movedAtTick: 0 },
+      ];
+      stepTick(world);
+      expect(ubIn.undergroundTransit).toHaveLength(0);
+      expect(ubOut2.beltItems.map((i) => i.material)).toEqual(["iron_ore"]);
     }
   });
 

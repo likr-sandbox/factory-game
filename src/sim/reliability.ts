@@ -1,15 +1,15 @@
 // Reliability and specialized logistics mechanics
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
-import type { WorldState, BuildingState, Direction, MaterialId, BeltItem, BuildingType } from "./types";
+import type { WorldState, BuildingState, Direction, MaterialId, BuildingType } from "./types";
 import { directionDelta, oppositeDirection, inBounds, getTile } from "./world";
-import { MAX_OUTPUT_BUFFER, BELT_MOVE_INTERVAL, RECIPE_CATALOG } from "./catalog";
+import { MAX_OUTPUT_BUFFER, BELT_MOVE_INTERVAL, BELT_CAPACITY, UNDERGROUND_RANGE, RECIPE_CATALOG } from "./catalog";
 import { canAcceptItem, canAcceptBeltItem, addItemToBuilding, addToBuffer, countBufferItems, transferItem } from "./buffers";
 
 export const OVERLOAD_THRESHOLD = 10800; // 3 minutes at 60 TPS (45s at 4x)
 export const JAM_ALERT_THRESHOLD = 180; // 3s at 60 TPS
 export const RECYCLER_CRAFT_TICKS = 30;
-const UNDERGROUND_RANGE = 4;
+export const MAX_UNDERGROUND_TRANSIT = 4;
 const RECYCLABLE_MATERIALS: MaterialId[] = ["slag"];
 const HARMLESS_DISPOSAL_MATERIALS: MaterialId[] = ["slag"];
 
@@ -120,127 +120,152 @@ export function processFilterSplitters(world: WorldState): void {
   }
 }
 
-function forwardBuildingItems(world: WorldState, source: BuildingState, target: BuildingState): void {
-  pushOutputToBuilding(world, source, target);
-  for (const [materialStr, amount] of Object.entries(source.inputBuffer)) {
-    if ((amount || 0) <= 0) continue;
-    transferItem(source.inputBuffer, target, materialStr as MaterialId, amount!, world.tick, source.direction);
-  }
-  while (source.beltItems.length > 0) {
-    const item = source.beltItems[0]!;
-    if (!canAcceptBeltItem(target, item.material, source.direction)) {
-      break;
-    }
-    if (target.type === "belt") {
-      target.beltItems.push({ material: item.material, movedAtTick: world.tick });
-    } else {
-      addItemToBuilding(target, item.material, world.tick);
-    }
-    source.beltItems.shift();
-  }
+export interface UndergroundPair {
+  exit: BuildingState;
+  step: number;
 }
 
-/** Process underground belts: bridge up to 4 tiles to matching underground_belt facing same direction. */
-export function processUndergroundBelts(world: WorldState): void {
+/**
+ * Find deterministic 1-to-1 underground belt pairs ("in" -> "out") within UNDERGROUND_RANGE.
+ * Crosses non-underground buildings, perpendicular/opposite underground_belts, deposits, rock, and water transparently.
+ * Stops immediately on same-direction "in" or already-claimed "out" to prevent 3rd-belt chaining.
+ */
+export function findUndergroundPairs(world: WorldState): Map<string, UndergroundPair> {
   const undergroundBelts = Object.values(world.buildings)
-    .filter(b => b.type === "underground_belt")
-    .sort((a, b) => {
-      const da = directionDelta(a.direction);
-      const db = directionDelta(b.direction);
-      const scoreA = a.x * da.dx + a.y * da.dy;
-      const scoreB = b.x * db.dx + b.y * db.dy;
-      if (scoreA !== scoreB) return scoreA - scoreB;
-      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-    });
+    .filter((b) => b.type === "underground_belt")
+    .sort((a, b) => a.y * world.width + a.x - (b.y * world.width + b.x));
 
-  const pairedExitIds = new Set<string>();
+  const pairs = new Map<string, UndergroundPair>();
+  const claimedExits = new Set<string>();
 
   for (const building of undergroundBelts) {
+    if ((building.undergroundMode ?? "in") !== "in") continue;
+
     const { dx, dy } = directionDelta(building.direction);
+    for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
+      const nx = building.x + dx * step;
+      const ny = building.y + dy * step;
+      if (!inBounds(world, nx, ny)) break;
 
-    let foundPair = false;
+      const targetTile = getTile(world, nx, ny);
+      if (!targetTile?.buildingId) continue;
 
-    if (!pairedExitIds.has(building.id)) {
-      for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
-        const targetX = building.x + dx * step;
-        const targetY = building.y + dy * step;
-        if (!inBounds(world, targetX, targetY)) continue;
+      const target = world.buildings[targetTile.buildingId];
+      if (!target) continue;
 
-        const targetTile = getTile(world, targetX, targetY);
-        if (!targetTile?.buildingId) continue;
-
-        const targetBuilding = world.buildings[targetTile.buildingId];
-        if (!targetBuilding) continue;
-
-        if (targetBuilding.type === "underground_belt" && targetBuilding.direction === building.direction) {
-          pairedExitIds.add(targetBuilding.id);
-          transferUndergroundItems(world, building, targetBuilding);
-          foundPair = true;
-          break;
-        }
+      if (target.type !== "underground_belt" || target.direction !== building.direction) {
+        continue;
       }
-    }
 
-    // If no pair found (or already claimed as tunnel exit), push items forward to building in front
-    if (!foundPair) {
-      const forwardX = building.x + dx;
-      const forwardY = building.y + dy;
-      if (inBounds(world, forwardX, forwardY)) {
-        const forwardTile = getTile(world, forwardX, forwardY);
-        if (forwardTile?.buildingId) {
-          const forwardBuilding = world.buildings[forwardTile.buildingId];
-          if (forwardBuilding) {
-            forwardBuildingItems(world, building, forwardBuilding);
-          }
-        }
+      if (target.undergroundMode === "out" && !claimedExits.has(target.id)) {
+        pairs.set(building.id, { exit: target, step });
+        claimedExits.add(target.id);
+        break;
       }
+
+      // Same-direction "in" or already-claimed "out": stop immediately to prevent chaining
+      break;
     }
   }
+
+  return pairs;
 }
 
-function transferUndergroundItems(world: WorldState, source: BuildingState, target: BuildingState): void {
-  // Track if this is a successful pair transfer
-  let transferred = false;
-
-  // Transfer from source.inputBuffer to target's inputBuffer
-  for (const [materialStr, amount] of Object.entries(source.inputBuffer)) {
-    if ((amount || 0) <= 0) continue;
-    const transferredAmount = transferItem(source.inputBuffer, target, materialStr as MaterialId, amount!, world.tick, source.direction);
-    if (transferredAmount > 0) transferred = true;
-  }
-
-  // Move belt items from source to target (not copy - remove from source)
-  const transferredItems: BeltItem[] = [];
-  for (const item of source.beltItems) {
-    if (canAcceptBeltItem(target, item.material, source.direction)) {
-      transferredItems.push(item);
+/** Step an "out" underground_belt terminal: pull ready tunnel items and forward at 6.0/s pacing. */
+export function stepUndergroundOut(
+  world: WorldState,
+  exit: BuildingState,
+  pairedIn: BuildingState | undefined
+): void {
+  const pullReadyFromTunnel = (): void => {
+    while (
+      pairedIn &&
+      (pairedIn.undergroundTransit?.length ?? 0) > 0 &&
+      exit.beltItems.length < BELT_CAPACITY &&
+      pairedIn.undergroundTransit![0]!.readyAtTick <= world.tick
+    ) {
+      const transit = pairedIn.undergroundTransit!.shift()!;
+      exit.beltItems.push({ material: transit.material, movedAtTick: world.tick });
     }
-  }
+  };
 
-  // Remove moved items from source and add to target
-  for (const item of transferredItems) {
-    const idx = source.beltItems.indexOf(item);
-    if (idx !== -1) {
-      source.beltItems.splice(idx, 1);
-      target.beltItems.push({ ...item, movedAtTick: world.tick });
-      transferred = true;
-    }
-  }
+  // 1. Pull items completing tunnel transit on world.tick so they are immediately available on exit
+  pullReadyFromTunnel();
 
-  // Forward output from target: push items from target's outputBuffer/inputBuffer/beltItems to building in front
-  // Only do this if we successfully transferred items
-  if (transferred) {
-    const { dx, dy } = directionDelta(target.direction);
-    const forwardX = target.x + dx;
-    const forwardY = target.y + dy;
+  // 2. Forward front item at 6.0/s pacing if forward tile can accept
+  if (
+    exit.beltItems.length > 0 &&
+    world.tick - (exit.lastSentTick ?? -BELT_MOVE_INTERVAL) >= BELT_MOVE_INTERVAL
+  ) {
+    const item = exit.beltItems[0]!;
+    const { dx, dy } = directionDelta(exit.direction);
+    const forwardX = exit.x + dx;
+    const forwardY = exit.y + dy;
     if (inBounds(world, forwardX, forwardY)) {
       const forwardTile = getTile(world, forwardX, forwardY);
       if (forwardTile?.buildingId) {
         const forwardBuilding = world.buildings[forwardTile.buildingId];
-        if (forwardBuilding) {
-          forwardBuildingItems(world, target, forwardBuilding);
+        if (forwardBuilding && canAcceptBeltItem(forwardBuilding, item.material, exit.direction)) {
+          addItemToBuilding(forwardBuilding, item.material, world.tick);
+          exit.beltItems.shift();
+          exit.lastSentTick = world.tick;
         }
       }
+    }
+  }
+
+  // 3. Immediately pull next ready tunnel item into any freed slot
+  pullReadyFromTunnel();
+}
+
+/** Step an "in" underground_belt terminal: dispatch items into undergroundTransit at 6.0/s pacing when paired. */
+export function stepUndergroundIn(
+  world: WorldState,
+  inBelt: BuildingState,
+  pair: UndergroundPair | undefined
+): void {
+  if (!pair) return;
+
+  inBelt.undergroundTransit ??= [];
+  if (
+    inBelt.beltItems.length > 0 &&
+    inBelt.undergroundTransit.length < MAX_UNDERGROUND_TRANSIT &&
+    world.tick - (inBelt.lastSentTick ?? -BELT_MOVE_INTERVAL) >= BELT_MOVE_INTERVAL
+  ) {
+    const item = inBelt.beltItems.shift()!;
+    const transitTicks = Math.max(BELT_MOVE_INTERVAL, pair.step * 5);
+    inBelt.undergroundTransit.push({
+      material: item.material,
+      readyAtTick: world.tick + transitTicks,
+    });
+    inBelt.lastSentTick = world.tick;
+  }
+}
+
+/** Process underground belts (standalone helper for unit tests): exits first, then entries in spatial order. */
+export function processUndergroundBelts(world: WorldState): void {
+  const undergroundBelts = Object.values(world.buildings)
+    .filter((b) => b.type === "underground_belt")
+    .sort((a, b) => a.y * world.width + a.x - (b.y * world.width + b.x));
+
+  const pairs = findUndergroundPairs(world);
+  const exitToIn = new Map<string, BuildingState>();
+  for (const [inId, pair] of pairs.entries()) {
+    const inBelt = world.buildings[inId];
+    if (inBelt) {
+      exitToIn.set(pair.exit.id, inBelt);
+    }
+  }
+
+  for (const building of undergroundBelts) {
+    if (building.undergroundMode === "out") {
+      stepUndergroundOut(world, building, exitToIn.get(building.id));
+    }
+  }
+
+  for (const building of undergroundBelts) {
+    if ((building.undergroundMode ?? "in") === "in") {
+      stepUndergroundIn(world, building, pairs.get(building.id));
     }
   }
 }
@@ -374,9 +399,33 @@ export function updateReliabilityAndOverload(world: WorldState): void {
       }
     }
     
-    // Check if belt item at front is stagnant (remained at front >= BELT_MOVE_INTERVAL after processBelts)
-    const isFirstItemStagnant = building.beltItems.length > 0 &&
-      (world.tick - building.beltItems[0]!.movedAtTick) >= BELT_MOVE_INTERVAL;
+    // Check if belt/underground_belt item at front is stagnant without false-flagging 9-tick send cooldowns
+    const sendCooldownElapsed =
+      (world.tick - (building.lastSentTick ?? -BELT_MOVE_INTERVAL)) >= BELT_MOVE_INTERVAL;
+
+    let isFirstItemStagnant = false;
+    if (building.type === "underground_belt") {
+      if (building.undergroundMode === "out") {
+        isFirstItemStagnant =
+          building.beltItems.length > 0 &&
+          (world.tick - building.beltItems[0]!.movedAtTick) >= BELT_MOVE_INTERVAL &&
+          sendCooldownElapsed;
+      } else {
+        const entryStagnant =
+          building.beltItems.length > 0 &&
+          (world.tick - building.beltItems[0]!.movedAtTick) >= BELT_MOVE_INTERVAL &&
+          sendCooldownElapsed;
+        const transitStagnant =
+          (building.undergroundTransit?.length ?? 0) >= MAX_UNDERGROUND_TRANSIT &&
+          building.undergroundTransit![0]!.readyAtTick <= world.tick;
+        isFirstItemStagnant = entryStagnant || transitStagnant;
+      }
+    } else {
+      isFirstItemStagnant =
+        building.beltItems.length > 0 &&
+        (world.tick - building.beltItems[0]!.movedAtTick) >= BELT_MOVE_INTERVAL &&
+        sendCooldownElapsed;
+    }
     
     const isBlocked = isOutputFull || isFirstItemStagnant;
 

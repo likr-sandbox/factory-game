@@ -7,6 +7,8 @@ import {
   QUEST_CATALOG,
   MINING_INTERVAL,
   BELT_MOVE_INTERVAL,
+  BELT_CAPACITY,
+  UNDERGROUND_RANGE,
   MAX_OUTPUT_BUFFER,
   MIN_INPUT_BUFFER_PER_MATERIAL,
   INPUT_BUFFER_MULTIPLIER,
@@ -183,8 +185,8 @@ describe("Recipe Catalog", () => {
   });
 
   it("should have slagChance on high-efficiency recipes", () => {
-    expect(RECIPE_CATALOG.iron_plate_high.slagChance).toBe(0.15);
-    expect(RECIPE_CATALOG.copper_plate_high.slagChance).toBe(0.15);
+    expect(RECIPE_CATALOG.iron_plate_high.slagChance).toBe(0.2);
+    expect(RECIPE_CATALOG.copper_plate_high.slagChance).toBe(0.2);
   });
 
   it("should have slagChance on advanced smelting recipes", () => {
@@ -212,6 +214,8 @@ describe("Balance Constants", () => {
   it("should export correct balance constants", () => {
     expect(MINING_INTERVAL).toBe(60);
     expect(BELT_MOVE_INTERVAL).toBe(10);
+    expect(BELT_CAPACITY).toBe(3);
+    expect(UNDERGROUND_RANGE).toBe(4);
     expect(MAX_OUTPUT_BUFFER).toBe(10);
     expect(MIN_INPUT_BUFFER_PER_MATERIAL).toBe(6);
     expect(INPUT_BUFFER_MULTIPLIER).toBe(3);
@@ -228,20 +232,20 @@ describe("Production Ratios at 60 TPS", () => {
     // 2 ores needed per plate, so 2 miners feed 1 smelter
   });
 
-  it("should have clean integer ratios for iron_plate_high (75 ticks = 1.6/s, faster AND more ore-efficient)", () => {
-    expect(RECIPE_CATALOG.iron_plate_high.craftTicks).toBe(75);
+  it("should have clean integer ratios for iron_plate_high (60 ticks = 2.0/s, faster AND more ore-efficient)", () => {
+    expect(RECIPE_CATALOG.iron_plate_high.craftTicks).toBe(60);
     expect(RECIPE_CATALOG.iron_plate_high.inputs.iron_ore).toBe(3);
     expect(RECIPE_CATALOG.iron_plate_high.outputs.iron_plate).toBe(2);
-    // At 60 TPS: 75 ticks = 0.8 crafts/sec = 1.6 plates/sec
+    expect(RECIPE_CATALOG.iron_plate_high.slagChance).toBe(0.2);
+    // At 60 TPS: 60 ticks = 1.0 crafts/sec = 2.0 plates/sec
     // Ore efficiency: 3 ore / 2 plates = 1.5 ore/plate (vs 2 ore/plate for basic)
-    // Faster: 1.6/s vs 1.0/s
-    // More efficient: 1.5 ore/plate vs 2 ore/plate
   });
 
-  it("should have clean integer ratios for copper_plate_high (75 ticks = 1.6/s, faster AND more ore-efficient)", () => {
-    expect(RECIPE_CATALOG.copper_plate_high.craftTicks).toBe(75);
+  it("should have clean integer ratios for copper_plate_high (60 ticks = 2.0/s, faster AND more ore-efficient)", () => {
+    expect(RECIPE_CATALOG.copper_plate_high.craftTicks).toBe(60);
     expect(RECIPE_CATALOG.copper_plate_high.inputs.copper_ore).toBe(3);
     expect(RECIPE_CATALOG.copper_plate_high.outputs.copper_plate).toBe(2);
+    expect(RECIPE_CATALOG.copper_plate_high.slagChance).toBe(0.2);
   });
 
   it("should have clean integer ratios for iron_gear (60 ticks = 1.0/s, 2 basic iron smelters : 1 gear assembler)", () => {
@@ -280,15 +284,12 @@ describe("Production Ratios at 60 TPS", () => {
     // At 60 TPS: 120 ticks = 0.5 crafts/sec = 0.5 silicon_wafer/sec
   });
 
-  it("should have clean integer ratios for circuit_board (90 ticks = 2/3/s, 1 wire assembler feeds 1 circuit_board assembler)", () => {
-    expect(RECIPE_CATALOG.circuit_board.craftTicks).toBe(90);
+  it("should have clean integer ratios for circuit_board (120 ticks = 0.5/s)", () => {
+    expect(RECIPE_CATALOG.circuit_board.craftTicks).toBe(120);
     expect(RECIPE_CATALOG.circuit_board.inputs.iron_plate).toBe(1);
     expect(RECIPE_CATALOG.circuit_board.inputs.copper_wire).toBe(3);
     expect(RECIPE_CATALOG.circuit_board.outputs.circuit_board).toBe(1);
-    // At 60 TPS: 90 ticks = 2/3 crafts/sec = 2/3 circuit_board/sec
-    // 3 copper_wire needed per circuit_board, wire assembler produces 2 wire/sec
-    // 1 wire assembler produces 2 wire/sec, needs 3 wire per circuit_board craft
-    // So 1 wire assembler feeds 1 circuit_board assembler (both run at 2/3 rate)
+    // At 60 TPS: 120 ticks = 0.5 crafts/sec = 0.5 circuit_board/sec
   });
 
   it("should have clean integer ratios for microchip (240 ticks = 0.25/s)", () => {

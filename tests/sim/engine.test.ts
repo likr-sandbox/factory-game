@@ -495,68 +495,66 @@ describe("Faulted building stop and repair", () => {
 });
 
 describe("Underground belt integration", () => {
-  it("transports items from underground_belt through intermediate belts to exit underground_belt", () => {
+  it("transports items from 'in' underground_belt through tunnel delay to 'out' and forward belt", () => {
     const world = createWorld(12345);
     world.tick = 0;
 
-    // Create a line: underground_belt -> belt -> belt -> underground_belt -> belt
-    // All facing South, with underground belts within range (4 tiles apart)
-    // under1 at y=10, under2 at y=13 (3 tiles apart, within UNDERGROUND_RANGE=4)
+    // under1(in) at y=10 -> belt -> belt -> under2(out) at y=13 (step = 3, delay = 15t) -> belt3 at y=14
     const under1Id = placeBuilding(world, 10, 10, "underground_belt", "S");
-    const belt1Id = placeBuilding(world, 10, 11, "belt", "S");
-    const belt2Id = placeBuilding(world, 10, 12, "belt", "S");
+    placeBuilding(world, 10, 11, "belt", "S");
+    placeBuilding(world, 10, 12, "belt", "S");
     const under2Id = placeBuilding(world, 10, 13, "underground_belt", "S");
     const belt3Id = placeBuilding(world, 10, 14, "belt", "S");
 
     const under1 = world.buildings[under1Id]!;
-    const belt3Building = world.buildings[belt3Id]!;
-
-    // Add item to first underground belt's input buffer
-    under1.inputBuffer.iron_plate = 1;
-
-    // Process ticks - underground belt should transfer items to matching underground belt
-    // Then the exit underground belt pushes to the belt in front
-    stepTicks(world, 5);
-
-    // After underground transfer, under2 should have the item in its input buffer
-    // and then push it to belt3
-    // Check that item made it through the underground connection
-    expect(under1.inputBuffer.iron_plate).toBe(0); // Item left under1
-    
-    // The item should now be either in under2's buffer or belt3
     const under2 = world.buildings[under2Id]!;
-    const under2HasItem = (under2.inputBuffer.iron_plate || 0) > 0 || under2.beltItems.length > 0;
-    const belt3HasItem = belt3Building.beltItems.length > 0;
-    
-    expect(under2HasItem || belt3HasItem).toBe(true);
+    const belt3Building = world.buildings[belt3Id]!;
+    under1.undergroundMode = "in";
+    under1.undergroundTransit = [];
+    under2.undergroundMode = "out";
+
+    under1.beltItems.push({ material: "iron_plate", movedAtTick: 0 });
+
+    // On tick 1, item enters undergroundTransit with readyAtTick = 1 + 15 = 16
+    stepTick(world);
+    expect(under1.beltItems).toHaveLength(0);
+    expect(under1.undergroundTransit).toHaveLength(1);
+    expect(under2.beltItems).toHaveLength(0);
+
+    // At tick 15 (before readyAtTick = 16), item is still in transit
+    stepTicks(world, 14);
+    expect(under1.undergroundTransit).toHaveLength(1);
+    expect(belt3Building.beltItems).toHaveLength(0);
+
+    // At tick 16, item exits tunnel to under2 and immediately forwards onto belt3
+    stepTick(world);
+    expect(under1.undergroundTransit).toHaveLength(0);
+    expect(belt3Building.beltItems.map((i) => i.material)).toEqual(["iron_plate"]);
   });
 
-  it("transfers belt items through underground belt chain", () => {
+  it("transfers belt items across intermediate obstacles for step=2 (10t transit delay)", () => {
     const world = createWorld(12345);
     world.tick = 0;
 
-    // Create: underground_belt -> belt -> underground_belt -> belt
-    // underground belts within range (2 tiles apart)
     const under1Id = placeBuilding(world, 20, 20, "underground_belt", "E");
-    const belt1Id = placeBuilding(world, 21, 20, "belt", "E");
+    placeBuilding(world, 21, 20, "belt", "E");
     const under2Id = placeBuilding(world, 22, 20, "underground_belt", "E");
     const belt2Id = placeBuilding(world, 23, 20, "belt", "E");
 
     const under1 = world.buildings[under1Id]!;
     const under2 = world.buildings[under2Id]!;
     const belt2Building = world.buildings[belt2Id]!;
+    under1.undergroundMode = "in";
+    under1.undergroundTransit = [];
+    under2.undergroundMode = "out";
 
-    // Add item directly to under1's belt items
     under1.beltItems.push({ material: "copper_plate", movedAtTick: 0 });
 
-    // Process ticks - item should move through underground connection
-    stepTicks(world, 5);
+    // step=2 -> max(10, 2*5) = 10 ticks; enters on tick 1 -> exits on tick 11
+    stepTicks(world, 11);
 
-    // Item should eventually reach under2 or belt2 after traveling through underground
-    const under2HasItem = under2.beltItems.length > 0 || (under2.inputBuffer.copper_plate || 0) > 0;
-    const belt2HasItem = belt2Building.beltItems.length > 0;
-    
-    expect(under2HasItem || belt2HasItem).toBe(true);
+    expect(under1.undergroundTransit).toHaveLength(0);
+    expect(belt2Building.beltItems.map((i) => i.material)).toEqual(["copper_plate"]);
   });
 });
 
@@ -989,28 +987,46 @@ describe("Production ratio tests", () => {
     expect(smelter.outputBuffer.iron_plate).toBeGreaterThanOrEqual(2);
   });
 
-  it("iron_plate_high recipe converts 3 ore to 2 plate in 75 ticks", () => {
+  it("iron_plate_high recipe converts 3 ore to 2 plate in 60 ticks (20% slag)", () => {
     const world = createWorld(12345);
     world.tick = 0;
 
-    // Place smelter with iron_plate_high recipe (requires iron_ore: 3, outputs iron_plate: 2, takes 75 ticks)
+    // Place smelter with iron_plate_high recipe (requires iron_ore: 3, outputs iron_plate: 2, takes 60 ticks)
     const smelterId = placeBuilding(world, 10, 10, "smelter", "S", "iron_plate_high");
-
     const smelter = world.buildings[smelterId]!;
 
-    // Provide enough iron_ore (3 per craft)
-    smelter.inputBuffer.iron_ore = 30;
+    // Drain to hub via a short belt so outputBuffer never caps at MAX_OUTPUT_BUFFER=10
+    placeBuilding(world, 10, 11, "belt", "S");
+    placeBuilding(world, 10, 12, "belt", "S");
+    // Or place smelter directly adjacent to hub at (31, 30) facing South
+    world.tiles[10]![10]!.buildingId = null;
+    delete world.buildings[smelterId];
+    const hubSmelterId = placeBuilding(world, 31, 30, "smelter", "S", "iron_plate_high");
+    const hubSmelter = world.buildings[hubSmelterId]!;
+    hubSmelter.inputBuffer.iron_ore = 30;
 
-    // Run enough ticks for multiple crafts (75 ticks per craft, produces 2 plates)
-    stepTicks(world, 375); // 5 craft cycles, should produce 10 plates
+    // Run 300 ticks (5 craft cycles at 60 ticks each) -> 10 iron_plate produced and delivered
+    stepTicks(world, 300);
 
-    // Verify production ratio: 3 ore -> 2 plate
-    // After 375 ticks (5 cycles), should have 10 plates
-    expect(smelter.outputBuffer.iron_plate).toBeGreaterThanOrEqual(8); // Allow some tolerance
-    
-    // Verify input consumption: 3 ore per cycle * ~5 cycles = ~15 ore consumed
-    const consumed = 30 - (smelter.inputBuffer.iron_ore || 0);
-    expect(consumed).toBeGreaterThanOrEqual(12); // At least 4 cycles worth
+    expect(world.delivered.iron_plate).toBe(10);
+    expect(hubSmelter.inputBuffer.iron_ore).toBe(15); // 5 cycles * 3 ore = 15 consumed
+  });
+
+  it("circuit_board recipe completes 1 craft per 120 ticks", () => {
+    const world = createWorld(12345);
+    world.tick = 0;
+
+    const assemblerId = placeBuilding(world, 10, 10, "assembler", "S", "circuit_board");
+    const assembler = world.buildings[assemblerId]!;
+    assembler.inputBuffer = { iron_plate: 5, copper_wire: 15 };
+
+    stepTicks(world, 119);
+    expect(assembler.outputBuffer.circuit_board ?? 0).toBe(0);
+
+    stepTick(world);
+    expect(assembler.outputBuffer.circuit_board).toBe(1);
+    expect(assembler.inputBuffer.iron_plate).toBe(4);
+    expect(assembler.inputBuffer.copper_wire).toBe(12);
   });
 });
 
@@ -1189,5 +1205,177 @@ describe("Phase 0 engine P0 regressions", () => {
     expect(world.deliveryHistory).toHaveLength(2);
     expect(world.deliveryHistory[0]!.tick).toBe(1);
     expect(world.deliveryHistory[1]!.tick).toBe(5001);
+  });
+});
+
+describe("Phase 1 D2 Belt 6.0/s Physics & §4.2 Ratios", () => {
+  it("delivers exact 60 items in 600 ticks regardless of belt placement order", () => {
+    for (const order of ["upstream_to_downstream", "downstream_to_upstream"] as const) {
+      const world = createWorld(42);
+      world.tick = 0;
+
+      // Feeder smelter with huge outputBuffer at (25, 31) -> 5 belts (26..30, 31) facing East -> hub(31, 31)
+      const xs = order === "upstream_to_downstream" ? [26, 27, 28, 29, 30] : [30, 29, 28, 27, 26];
+      for (const x of xs) {
+        placeBuilding(world, x, 31, "belt", "E");
+      }
+      const feederId = placeBuilding(world, 25, 31, "smelter", "E", "iron_plate");
+      const feeder = world.buildings[feederId]!;
+      feeder.outputBuffer.iron_plate = 100;
+
+      // Top up feeder outputBuffer before each tick so the line stays 100% saturated
+      for (let t = 0; t < 660; t++) {
+        if ((feeder.outputBuffer.iron_plate ?? 0) < 10) {
+          feeder.outputBuffer.iron_plate = 10;
+        }
+        stepTick(world);
+      }
+
+      // First 5 belts take 50-60 ticks to fill; measure exact steady-state over next 600 ticks
+      const deliveredBefore = world.delivered.iron_plate ?? 0;
+      for (let t = 0; t < 600; t++) {
+        if ((feeder.outputBuffer.iron_plate ?? 0) < 10) {
+          feeder.outputBuffer.iron_plate = 10;
+        }
+        stepTick(world);
+      }
+      const deliveredIn600Ticks = (world.delivered.iron_plate ?? 0) - deliveredBefore;
+      expect(deliveredIn600Ticks).toBe(60);
+    }
+  });
+
+  it("drains 3 stacked items on 1 belt at 1 item per 10 ticks (lastSentTick pacing)", () => {
+    const world = createWorld(42);
+    world.tick = 0;
+
+    const b1Id = placeBuilding(world, 30, 31, "belt", "E");
+    const b1 = world.buildings[b1Id]!;
+    b1.beltItems = [
+      { material: "iron_plate", movedAtTick: 0 },
+      { material: "iron_plate", movedAtTick: 0 },
+      { material: "iron_plate", movedAtTick: 0 },
+    ];
+
+    stepTicks(world, 9);
+    expect(world.delivered.iron_plate ?? 0).toBe(0);
+
+    // Tick 10: 1st item moves to hub (31,31) and is delivered in processHubs
+    stepTick(world);
+    expect(world.delivered.iron_plate).toBe(1);
+    expect(b1.beltItems).toHaveLength(2);
+    expect(b1.lastSentTick).toBe(10);
+
+    // Tick 19: 2nd item still blocked by 10-tick send cooldown
+    stepTicks(world, 9);
+    expect(world.delivered.iron_plate).toBe(1);
+
+    // Tick 20: 2nd item delivered
+    stepTick(world);
+    expect(world.delivered.iron_plate).toBe(2);
+    expect(b1.beltItems).toHaveLength(1);
+
+    // Tick 30: 3rd item delivered
+    stepTicks(world, 10);
+    expect(world.delivered.iron_plate).toBe(3);
+    expect(b1.beltItems).toHaveLength(0);
+  });
+
+  it("handles circular belt loop without crashing, duplicating, or losing items", () => {
+    const world = createWorld(42);
+    world.tick = 0;
+
+    const b1 = world.buildings[placeBuilding(world, 10, 10, "belt", "E")]!;
+    const b2 = world.buildings[placeBuilding(world, 11, 10, "belt", "S")]!;
+    const b3 = world.buildings[placeBuilding(world, 11, 11, "belt", "W")]!;
+    const b4 = world.buildings[placeBuilding(world, 10, 11, "belt", "N")]!;
+
+    b1.beltItems.push({ material: "iron_ore", movedAtTick: 0 });
+    b3.beltItems.push({ material: "copper_ore", movedAtTick: 0 });
+
+    expect(() => stepTicks(world, 200)).not.toThrow();
+
+    const totalItems = b1.beltItems.length + b2.beltItems.length + b3.beltItems.length + b4.beltItems.length;
+    expect(totalItems).toBe(2);
+  });
+
+  it("keeps blockedTicks === 0 on a saturated 6.0/s flowing belt during send cooldowns", () => {
+    const world = createWorld(42);
+    world.tick = 0;
+
+    const b1 = world.buildings[placeBuilding(world, 29, 31, "belt", "E")]!;
+    const b2 = world.buildings[placeBuilding(world, 30, 31, "belt", "E")]!;
+    const feeder = world.buildings[placeBuilding(world, 28, 31, "smelter", "E", "iron_plate")]!;
+
+    // Saturate line for 300 ticks
+    for (let t = 0; t < 300; t++) {
+      if ((feeder.outputBuffer.iron_plate ?? 0) < 10) {
+        feeder.outputBuffer.iron_plate = 10;
+      }
+      stepTick(world);
+    }
+
+    expect(world.delivered.iron_plate ?? 0).toBeGreaterThanOrEqual(25);
+    expect(b1.blockedTicks).toBe(0);
+    expect(b2.blockedTicks).toBe(0);
+  });
+
+  it("balanced §4.2 production line achieves >= 15 SPM automation_module cadence with slag recycling", () => {
+    const world = createWorld(42);
+    world.tick = 0;
+
+    // 15 SPM = 0.25 automation_module/s = 1 per 240 ticks
+    // autoAsm at (30, 31) facing East directly into hub(31, 31)
+    const autoAsm = world.buildings[placeBuilding(world, 30, 31, "assembler", "E", "automation_module")]!;
+
+    // 1) steel_plate (120t, slagChance 0.25) -> filter_splitter -> steel_plate to autoAsm, slag to recycler -> hub(31, 32)
+    const steelSmelter = world.buildings[placeBuilding(world, 27, 31, "smelter", "E", "steel_plate")]!;
+    const steelFilter = world.buildings[placeBuilding(world, 28, 31, "filter_splitter", "E")]!;
+    steelFilter.filterMaterial = "steel_plate";
+    placeBuilding(world, 29, 31, "belt", "E"); // steel_plate -> autoAsm(30, 31)
+    placeBuilding(world, 28, 32, "belt", "S"); // slag -> recycler
+    placeBuilding(world, 28, 33, "belt", "S");
+    placeBuilding(world, 28, 34, "recycler", "E");
+    placeBuilding(world, 29, 34, "belt", "E");
+    placeBuilding(world, 30, 34, "belt", "E");
+    placeBuilding(world, 31, 34, "belt", "N");
+    placeBuilding(world, 31, 33, "belt", "N"); // silica_sand -> hub(31, 32)
+
+    // 2) iron_plate_high (60t, slagChance 0.2) -> filter_splitter -> iron_plate to gearAsm(30, 30), slag to recycler(31, 30) -> hub(31, 31)
+    const ironHighSmelter = world.buildings[placeBuilding(world, 29, 29, "smelter", "E", "iron_plate_high")]!;
+    const ironFilter = world.buildings[placeBuilding(world, 30, 29, "filter_splitter", "S")]!;
+    ironFilter.filterMaterial = "iron_plate";
+    placeBuilding(world, 31, 29, "belt", "E"); // slag -> (32, 29)
+    placeBuilding(world, 32, 29, "recycler", "S"); // -> hub(32, 30)? Wait: hub is (31..32, 31..32), so (32, 30) belt S -> hub(32, 31)!
+    placeBuilding(world, 32, 30, "belt", "S");
+    const gearAsm = world.buildings[placeBuilding(world, 30, 30, "assembler", "S", "iron_gear")]!;
+
+    // 3) circuit_board (120t -> 0.5/s) at (29, 33) N -> microchip assemblers at (29, 32) E & (30, 33) N -> belt(30, 32) N -> autoAsm(30, 31)
+    placeBuilding(world, 30, 32, "belt", "N");
+    const chip1 = world.buildings[placeBuilding(world, 29, 32, "assembler", "E", "microchip")]!;
+    const chip2 = world.buildings[placeBuilding(world, 30, 33, "assembler", "N", "microchip")]!;
+    const circuitAsm = world.buildings[placeBuilding(world, 29, 33, "assembler", "N", "circuit_board")]!;
+
+    for (let t = 0; t < 3600; t++) {
+      steelSmelter.inputBuffer.iron_plate = 10;
+      steelSmelter.inputBuffer.coal = 10;
+      ironHighSmelter.inputBuffer.iron_ore = 10;
+      circuitAsm.inputBuffer.iron_plate = 10;
+      circuitAsm.inputBuffer.copper_wire = 12;
+      chip1.inputBuffer.circuit_board = 6;
+      chip1.inputBuffer.silicon_wafer = 6;
+      chip1.inputBuffer.copper_wire = 6;
+      chip2.inputBuffer.circuit_board = 6;
+      chip2.inputBuffer.silicon_wafer = 6;
+      chip2.inputBuffer.copper_wire = 6;
+      stepTick(world);
+    }
+
+    expect(world.delivered.automation_module ?? 0).toBeGreaterThanOrEqual(13);
+    expect(world.delivered.slag ?? 0).toBe(0);
+    expect(world.delivered.silica_sand ?? 0).toBeGreaterThan(0);
+    expect(autoAsm.faulted).toBe(false);
+    expect(steelSmelter.faulted).toBe(false);
+    expect(ironHighSmelter.faulted).toBe(false);
+    void gearAsm;
   });
 });

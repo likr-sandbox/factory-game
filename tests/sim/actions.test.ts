@@ -147,6 +147,33 @@ describe("placeBuilding", () => {
     expect(r.success).toBe(false);
     expect(getFailureResult(r).error.code).toBe("INVALID_INPUT");
   });
+
+  it("should handle explicit and inferred undergroundMode on placeBuilding", () => {
+    world.unlockedTechs.push("underground_belt");
+    for (let x = 10; x <= 16; x++) {
+      world.tiles[10]![x]!.terrain = "grass";
+    }
+
+    // First underground_belt defaults to "in"
+    const rIn = placeBuilding(world, { x: 10, y: 10, type: "underground_belt", direction: "E" });
+    expect(rIn.success).toBe(true);
+    expect(world.buildings[getSuccessResult(rIn).buildingId!]!.undergroundMode).toBe("in");
+
+    // Second underground_belt 3 tiles ahead auto-infers "out"
+    const rOut = placeBuilding(world, { x: 13, y: 10, type: "underground_belt", direction: "E" });
+    expect(rOut.success).toBe(true);
+    expect(world.buildings[getSuccessResult(rOut).buildingId!]!.undergroundMode).toBe("out");
+
+    // Explicit undergroundMode overrides inference
+    const rExplicit = placeBuilding(world, { x: 15, y: 10, type: "underground_belt", direction: "E", undergroundMode: "out" });
+    expect(rExplicit.success).toBe(true);
+    expect(world.buildings[getSuccessResult(rExplicit).buildingId!]!.undergroundMode).toBe("out");
+
+    // Invalid undergroundMode fails with INVALID_INPUT
+    const rInvalid = placeBuilding(world, { x: 16, y: 10, type: "underground_belt", direction: "E", undergroundMode: "sideways" as any });
+    expect(rInvalid.success).toBe(false);
+    expect(getFailureResult(rInvalid).error.code).toBe("INVALID_INPUT");
+  });
 });
 
 describe("placeBeltLine", () => {
@@ -561,6 +588,53 @@ describe("batchActions", () => {
     
     // Recipe should be rolled back to iron_plate
     expect(world.buildings[successP.buildingId!]!.recipeId).toBe("iron_plate");
+  });
+
+  it("should switch undergroundMode via setRecipe and refuse 'in' -> 'out' when undergroundTransit is non-empty", () => {
+    world.unlockedTechs.push("underground_belt");
+    const p = placeBuilding(world, { x: 10, y: 10, type: "underground_belt", direction: "E" });
+    const ug = world.buildings[getSuccessResult(p).buildingId!]!;
+    expect(ug.undergroundMode).toBe("in");
+
+    // Empty transit: switching "in" -> "out" -> "in" succeeds
+    const s1 = setRecipe(world, { x: 10, y: 10, undergroundMode: "out" });
+    expect(s1.success).toBe(true);
+    expect(ug.undergroundMode).toBe("out");
+    expect(getSuccessResult(s1).changes).toEqual({ undergroundMode: "out" });
+
+    const s2 = setRecipe(world, { x: 10, y: 10, undergroundMode: "in" });
+    expect(s2.success).toBe(true);
+    expect(ug.undergroundMode).toBe("in");
+
+    // Non-empty transit: switching "in" -> "out" fails with INVALID_STATE
+    ug.undergroundTransit = [{ material: "iron_plate", readyAtTick: 20 }];
+    const sFail = setRecipe(world, { x: 10, y: 10, undergroundMode: "out" });
+    expect(sFail.success).toBe(false);
+    expect(getFailureResult(sFail).error.code).toBe("INVALID_STATE");
+    expect(ug.undergroundMode).toBe("in");
+  });
+
+  it("should restore undergroundTransit and lastSentTick on atomic batchActions rollback", () => {
+    world.unlockedTechs.push("underground_belt");
+    const p = placeBuilding(world, { x: 10, y: 10, type: "underground_belt", direction: "E" });
+    const ug = world.buildings[getSuccessResult(p).buildingId!]!;
+    ug.lastSentTick = 42;
+    ug.undergroundTransit = [{ material: "copper_plate", readyAtTick: 55 }];
+
+    // First action switches undergroundMode? Wait - let's mutate ug via set_recipe (after clearing or just test cloning of another building + failing)
+    // Actually: remove_area deletes ug, then second action fails -> rollback must restore deep-cloned undergroundTransit & lastSentTick!
+    const r = batchActions(world, {
+      actions: [
+        { kind: "remove_area", input: { x: 10, y: 10, width: 1, height: 1 } },
+        { kind: "place_building", input: { x: -1, y: 10, type: "belt", direction: "E" } },
+      ],
+      atomic: true,
+    });
+    expect(r.success).toBe(false);
+    const restored = world.buildings[ug.id]!;
+    expect(restored).toBeDefined();
+    expect(restored.lastSentTick).toBe(42);
+    expect(restored.undergroundTransit).toEqual([{ material: "copper_plate", readyAtTick: 55 }]);
   });
 });
 
