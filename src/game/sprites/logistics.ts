@@ -50,11 +50,14 @@ function drawHBeltHorizontal(ctx: CanvasRenderingContext2D, frame: number, dir: 
   }
   fill(ctx, 0, beltYStart + 2, 32, beltHeight - 4, RUBBER_DARK);
   // Chevron arrows scrolling horizontally with direction-aware pointing
-  const scrollX = frame * 4;
+  const dirSign = dir === "E" ? 1 : -1;
+  const scrollX = (frame * 4 * dirSign + 12) % 12;
   const chevronDir = dir === "W" ? "W" : "E";
-  for (let baseX = 0; baseX < 32; baseX += 8) {
-    const xPos = ((baseX + scrollX) % 32) - 4;
-    if (xPos >= -6 && xPos < 32) drawChevron(ctx, chevronDir, xPos + 4, beltYStart + beltHeight / 2, CHEVRON_YELLOW);
+  for (let baseX = -12; baseX <= 36; baseX += 12) {
+    const xPos = baseX + scrollX;
+    if (xPos >= -5 && xPos <= 37) {
+      drawChevron(ctx, chevronDir, xPos, beltYStart + beltHeight / 2, CHEVRON_YELLOW);
+    }
   }
   // Side highlights
   fill(ctx, 0, beltYStart + 1, 32, 2, METAL_HIGHLIGHT);
@@ -73,11 +76,14 @@ function drawBeltVertical(ctx: CanvasRenderingContext2D, frame: number, dir: Dir
   }
   fill(ctx, beltXStart + 2, 0, beltWidth - 4, 32, RUBBER_DARK);
   // Chevron arrows scrolling vertically
-  const scrollY = frame * 4;
+  const dirSign = dir === "S" ? 1 : -1;
+  const scrollY = (frame * 4 * dirSign + 12) % 12;
   const chevronDir = dir === "N" ? "N" : "S";
-  for (let baseY = 0; baseY < 32; baseY += 8) {
-    const yPos = ((baseY + scrollY) % 32) - 4;
-    if (yPos >= -6 && yPos < 32) drawChevron(ctx, chevronDir, beltXStart + beltWidth / 2, yPos + 4, CHEVRON_YELLOW);
+  for (let baseY = -12; baseY <= 36; baseY += 12) {
+    const yPos = baseY + scrollY;
+    if (yPos >= -5 && yPos <= 37) {
+      drawChevron(ctx, chevronDir, beltXStart + beltWidth / 2, yPos, CHEVRON_YELLOW);
+    }
   }
   // Side highlights
   fill(ctx, beltXStart + 1, 0, 2, 32, METAL_HIGHLIGHT);

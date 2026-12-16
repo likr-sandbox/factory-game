@@ -73,14 +73,30 @@ describe("computeBeltItemPosition", () => {
     expect(pos.y).toBe(10 * TILE_SIZE + TILE_SIZE / 2);
   });
 
-  it("should distribute items along direction and apply interpolation", () => {
+  it("should distribute items along direction and apply interpolation within tile bounds", () => {
     const p0 = computeBeltItemPosition({ ...base, direction: "E" }, { material: "iron_plate", movedAtTick: 110 }, 0, 3, 110);
     const p1 = computeBeltItemPosition({ ...base, direction: "E" }, { material: "iron_plate", movedAtTick: 110 }, 1, 3, 110);
     const p2 = computeBeltItemPosition({ ...base, direction: "E" }, { material: "iron_plate", movedAtTick: 110 }, 2, 3, 110);
     expect(p0.y).toBe(p1.y); expect(p1.y).toBe(p2.y);
-    expect(p0.x).toBeLessThan(p1.x); expect(p1.x).toBeLessThan(p2.x);
+    // Index 0 is the front/leading item, so for East (+X) p0.x > p1.x > p2.x
+    expect(p0.x).toBeGreaterThan(p1.x); expect(p1.x).toBeGreaterThan(p2.x);
     const older = computeBeltItemPosition({ ...base, direction: "E" }, { material: "iron_plate", movedAtTick: 100 }, 0, 1, 110);
     expect(older.x).toBeGreaterThan(p1.x);
+
+    // All 3 items stay within the 32x32 tile bounds for every direction, even with max interpolation
+    const minX = base.x * TILE_SIZE;
+    const maxX = (base.x + 1) * TILE_SIZE;
+    const minY = base.y * TILE_SIZE;
+    const maxY = (base.y + 1) * TILE_SIZE;
+    for (const dir of ["N", "E", "S", "W"] as const) {
+      for (let i = 0; i < 3; i++) {
+        const pos = computeBeltItemPosition({ ...base, direction: dir }, { material: "iron_plate", movedAtTick: 100 }, i, 3, 110);
+        expect(pos.x).toBeGreaterThanOrEqual(minX);
+        expect(pos.x).toBeLessThanOrEqual(maxX);
+        expect(pos.y).toBeGreaterThanOrEqual(minY);
+        expect(pos.y).toBeLessThanOrEqual(maxY);
+      }
+    }
   });
 
   it("should handle N/S direction with correct interpolation signs (N=-Y, S=+Y)", () => {
@@ -150,6 +166,7 @@ describe("syncFaultOverlay", () => {
     const map: FaultOverlayMap = new Map();
     syncFaultOverlay(createG, map, createBuilding({ id: "f1", faulted: true }), 100, 200, false, 25);
     const o = map.get("f1"); expect(o).toBeDefined();
+    expect(o?.setDepth).toHaveBeenCalledWith(502);
     expect(o?.clear).toHaveBeenCalled(); expect(o?.fillStyle).toHaveBeenCalled(); expect(o?.beginPath).toHaveBeenCalled();
   });
 
@@ -180,6 +197,7 @@ describe("syncDepletedOverlay", () => {
     const map: DepletedOverlayMap = new Map();
     syncDepletedOverlay(createG, map, "d1", 5, 7, true);
     const o = map.get("d1"); expect(o).toBeDefined();
+    expect(o?.setDepth).toHaveBeenCalledWith(500);
     expect(o?.lineStyle).toHaveBeenCalled(); expect(o?.moveTo).toHaveBeenCalled();
   });
 
@@ -209,6 +227,7 @@ describe("syncBuildingStatusOverlay", () => {
     const createG = () => createMockGraphics();
     const map: StatusOverlayMap = new Map();
     syncBuildingStatusOverlay(createG, map, createBuilding({ id: "sd", recipeId: "iron_plate", craftProgress: 30 }), 160, 160);
+    expect(map.get("sd")?.setDepth).toHaveBeenCalledWith(501);
     expect(map.get("sd")?.fillRect).toHaveBeenCalled(); expect(map.get("sd")?.fillCircle).toHaveBeenCalled();
     syncBuildingStatusOverlay(createG, map, createBuilding({ id: "sb", blockedTicks: BLOCKED_TICKS_THRESHOLD }), 160, 160);
     expect(map.get("sb")?.fillCircle).toHaveBeenCalled();

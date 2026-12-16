@@ -1,7 +1,7 @@
 // Manual input controller for gameplay tool state and action dispatchers
 import type { WorldState, Direction, BuildingState, RecipeId, MaterialId, ActionResult } from "../sim/types";
-import { placeBuilding, placeBeltLine, removeArea, setRecipe } from "../sim/actions";
-import { isHubTile, getTile, oppositeDirection, inBounds } from "../sim/world";
+import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding } from "../sim/actions";
+import { isHubTile, getTile, inBounds } from "../sim/world";
 import { RECIPE_CATALOG } from "../sim/catalog";
 import { isRecipeUnlocked, isBuildingUnlocked } from "../sim/progression";
 
@@ -47,17 +47,7 @@ export function rotateDirection(dir: Direction): Direction {
 }
 
 export function rotateBuildingAt(world: WorldState, x: number, y: number): ActionResult {
-  if (!isHubTile(world, x, y)) {
-    const tile = getTile(world, x, y);
-    if (tile?.buildingId) {
-      const building = world.buildings[tile.buildingId];
-      if (building && building.type !== "hub") {
-        building.direction = rotateDirection(building.direction);
-        return { success: true, worldTick: world.tick };
-      }
-    }
-  }
-  return { success: false, error: { code: "ROTATE_FAILED", message: "Cannot rotate" } };
+  return rotateBuilding(world, { x, y });
 }
 
 /**
@@ -135,6 +125,7 @@ export function endBeltDrag(world: WorldState, state: InputState, endX: number, 
     startY: state.dragStartY,
     endX,
     endY,
+    direction: state.direction,
   });
   state.isDraggingBelt = false;
   state.dragStartX = null;

@@ -71,11 +71,15 @@ describe("PlacementGhost", () => {
     ghost.destroy();
   });
 
-  it("should create a placement ghost sprite", () => {
+  it("should create a placement ghost sprite with _ok texture suffix", () => {
     ghost.show(5, 5, "belt" as BuildingType, "E" as Direction, true);
     
-    expect(scene.add.sprite).toHaveBeenCalled();
+    expect(scene.add.sprite).toHaveBeenCalledWith(0, 0, expect.stringMatching(/_ok$/));
     expect(scene.add.graphics).toHaveBeenCalled();
+
+    vi.clearAllMocks();
+    ghost.show(6, 6, "smelter" as BuildingType, "N" as Direction, false);
+    expect(mockSprite.setTexture).toHaveBeenCalledWith(expect.stringMatching(/_ok$/));
   });
 
   it("should show green highlight frame when valid is true", () => {
@@ -338,5 +342,23 @@ describe("ModeOverlay", () => {
       (c: any[]) => c[1] === 0xFF0000
     );
     expect(redCalls.length).toBe(0);
+  });
+
+  it("should skip redundant redraws when mode, hover, selection, and camera viewport are unchanged", () => {
+    overlay.setMode("place");
+    overlay.setHoveredTile(5, 5);
+    vi.clearAllMocks();
+
+    // Repeated calls with unchanged state and unchanged viewport should not clear/redraw
+    overlay.setMode("place");
+    overlay.setHoveredTile(5, 5);
+    overlay.setSelectedTile(null, null);
+    expect(mockGraphics.clear).not.toHaveBeenCalled();
+
+    // Changing camera viewport in grid mode triggers a redraw even if hovered tile is unchanged
+    mockCamera.scrollX = 128;
+    overlay.setHoveredTile(5, 5);
+    expect(mockGraphics.clear).toHaveBeenCalledTimes(1);
+    mockCamera.scrollX = 0;
   });
 });

@@ -22,8 +22,9 @@ class StubCanvas {
   height = 0;
   className = "";
   style: Record<string, string> = {};
+  boundingRect: { left: number; top: number; right: number; bottom: number; width: number; height: number } | null = null;
   private ctx: StubRenderingContext2D | null = null;
-  eventListeners: Map<string, Set<() => void>> = new Map();
+  eventListeners: Map<string, Set<(e: unknown) => void>> = new Map();
 
   get touchAction(): string {
     return this.style.touchAction ?? "";
@@ -48,18 +49,25 @@ class StubCanvas {
   }
 
   getBoundingClientRect(): { left: number; top: number; right: number; bottom: number; width: number; height: number } {
+    if (this.boundingRect) return this.boundingRect;
     return { left: 0, top: 0, right: this.width, bottom: this.height, width: this.width, height: this.height };
   }
 
-  addEventListener(event: string, handler: () => void): void {
+  addEventListener(event: string, handler: (e: unknown) => void): void {
     if (!this.eventListeners.has(event)) {
       this.eventListeners.set(event, new Set());
     }
     this.eventListeners.get(event)!.add(handler);
   }
 
-  removeEventListener(event: string, handler: () => void): void {
+  removeEventListener(event: string, handler: (e: unknown) => void): void {
     this.eventListeners.get(event)?.delete(handler);
+  }
+
+  dispatchEvent(event: string, payload: unknown = { target: this }): void {
+    for (const h of this.eventListeners.get(event) ?? []) {
+      h(payload);
+    }
   }
 }
 
@@ -140,15 +148,21 @@ class StubElement {
     return null;
   }
 
-  addEventListener(event: string, handler: () => void): void {
+  addEventListener(event: string, handler: (e?: unknown) => void): void {
     if (!this.eventListeners.has(event)) {
       this.eventListeners.set(event, new Set());
     }
     this.eventListeners.get(event)!.add(handler);
   }
 
-  removeEventListener(event: string, handler: () => void): void {
+  removeEventListener(event: string, handler: (e?: unknown) => void): void {
     this.eventListeners.get(event)?.delete(handler);
+  }
+
+  dispatchEvent(event: string, payload?: unknown): void {
+    for (const h of this.eventListeners.get(event) ?? []) {
+      (h as (e?: unknown) => void)(payload);
+    }
   }
 }
 
@@ -156,7 +170,7 @@ class StubHTMLButtonElement extends StubElement {
   constructor() {
     super();
     this.className = "minimap-toggle-btn";
-    this.textContent = "Minimap";
+    this.textContent = "ミニマップ";
   }
 }
 
@@ -303,7 +317,7 @@ describe("mountMinimap", () => {
     const button = header.querySelector("button") as StubHTMLButtonElement;
     expect(button).toBeTruthy();
     expect(button.className).toBe("minimap-toggle-btn");
-    expect(button.textContent).toBe("Minimap");
+    expect(button.textContent).toBe("ミニマップ");
 
     const canvas = minimapContainer.children[1] as unknown as StubCanvas;
     expect(canvas).toBeTruthy();
@@ -1067,5 +1081,60 @@ describe("Scaled Bounding Rect Coordinate Calculation", () => {
       
       expect(tileX).toBe(expectedTile);
     }
+  });
+
+  it("navigates to exact tile on offset getBoundingClientRect click without double rect.left/top subtraction", () => {
+    const world = createTestWorld();
+    const api = mountMinimap(container as unknown as HTMLElement, {
+      visible: true,
+      onNavigate: onNavigateMock,
+    });
+    api.update(world);
+
+    const minimapContainer = container.children[0] as StubElement;
+    const canvas = minimapContainer.children[1] as unknown as StubCanvas;
+    canvas.boundingRect = { left: 100, top: 50, right: 228, bottom: 178, width: 128, height: 128 };
+
+    // Click 20px inside canvas -> canvasPos (20, 20) -> tile (10, 10)
+    canvas.dispatchEvent("pointerdown", { target: canvas, clientX: 120, clientY: 70 });
+    expect(onNavigateMock).toHaveBeenCalledWith(10, 10);
+
+    // Also verify scaled CSS rect (64x64 at offset 200, 100): click 16px inside -> 32px internal -> tile (16, 16)
+    onNavigateMock.mockClear();
+    canvas.boundingRect = { left: 200, top: 100, right: 264, bottom: 164, width: 64, height: 64 };
+    canvas.dispatchEvent("mousedown", { target: canvas, clientX: 216, clientY: 116 });
+    expect(onNavigateMock).toHaveBeenCalledWith(16, 16);
+
+    api.destroy();
+  });
+
+  it("skips redraw while collapsed and immediately renders on first toggle click when initialCollapsed is true", () => {
+    const world = createTestWorld();
+    const api = mountMinimap(container as unknown as HTMLElement, {
+      visible: true,
+      initialCollapsed: true,
+    });
+
+    const minimapContainer = container.children[0] as StubElement;
+    const header = minimapContainer.children[0] as StubElement;
+    const button = header.querySelector("button") as StubHTMLButtonElement;
+    const canvas = minimapContainer.children[1] as unknown as StubCanvas;
+    const ctx = canvas.getContext("2d")!;
+
+    // Update while collapsed: should store world/viewport but skip drawing onto hidden canvas
+    api.update(world, { left: 5, top: 5, width: 10, height: 10 });
+    expect(canvas.style.display).toBe("none");
+    expect(ctx.commands).toHaveLength(0);
+
+    // First toggle click expands canvas and immediately renders stored world
+    button.dispatchEvent("click");
+    expect(canvas.style.display).toBe("block");
+    expect(ctx.commands.length).toBeGreaterThan(0);
+
+    // Second toggle click collapses canvas again
+    button.dispatchEvent("click");
+    expect(canvas.style.display).toBe("none");
+
+    api.destroy();
   });
 });

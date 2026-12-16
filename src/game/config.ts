@@ -30,12 +30,6 @@ export function createPhaserConfig(
       powerPreference: "high-performance",
       preserveDrawingBuffer: false,
     },
-    physics: {
-      default: "arcade",
-      arcade: {
-        debug: false,
-      },
-    },
   };
 
   return config;

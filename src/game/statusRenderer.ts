@@ -99,7 +99,7 @@ export function computeBeltItemPosition(
   worldTick: number
 ): { x: number; y: number; scale: number } {
   const scale = 0.58;
-  const slotSpacing = TILE_SIZE * 0.9;
+  const slotSpacing = TILE_SIZE * 0.25;
 
   const baseX = building.x * TILE_SIZE + TILE_SIZE / 2;
   const baseY = building.y * TILE_SIZE + TILE_SIZE / 2;
@@ -114,20 +114,20 @@ export function computeBeltItemPosition(
       offsetY = positionInLine * slotSpacing;
       break;
     case "E":
-      offsetX = positionInLine * slotSpacing;
+      offsetX = -positionInLine * slotSpacing;
       break;
     case "S":
-      offsetY = positionInLine * slotSpacing;
+      offsetY = -positionInLine * slotSpacing;
       break;
     case "W":
       offsetX = positionInLine * slotSpacing;
       break;
   }
 
-  const ticksSinceMove = worldTick - item.movedAtTick;
+  const ticksSinceMove = Math.max(0, worldTick - item.movedAtTick);
   const interpolationFactor = Math.min(ticksSinceMove / BELT_MOVE_INTERVAL, 1);
 
-  const moveDistance = slotSpacing * 0.3;
+  const moveDistance = TILE_SIZE * 0.15;
   switch (building.direction) {
     case "N":
       offsetY -= interpolationFactor * moveDistance; // N moves up (-Y in Phaser)
@@ -213,6 +213,7 @@ export function syncFaultOverlay(
 
   overlay.x = posX;
   overlay.y = posY;
+  overlay.setDepth(502);
 
   const blinkPhase = (worldTick % 60) < 30;
   if (!blinkPhase) {
@@ -273,6 +274,7 @@ export function syncDepletedOverlay(
 
   overlay.x = tileX * TILE_SIZE + TILE_SIZE / 2;
   overlay.y = tileY * TILE_SIZE + TILE_SIZE / 2;
+  overlay.setDepth(500);
 
   overlay.clear();
 
@@ -317,6 +319,7 @@ export function syncBuildingStatusOverlay(
 
   overlay.x = posX;
   overlay.y = posY;
+  overlay.setDepth(501);
 
   overlay.clear();
 

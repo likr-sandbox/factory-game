@@ -219,6 +219,19 @@ describe("Input Controller", () => {
         expect(world.buildings[t.buildingId!]!.type).toBe("belt");
       }
     });
+
+    it("should respect state.direction for single-tile belt drag", () => {
+      world = createWorld(42);
+      const s = createInputState();
+      s.direction = "N";
+      startBeltDrag(s, 7, 7);
+      const r = endBeltDrag(world, s, 7, 7);
+      expect(r.success).toBe(true);
+      const b = world.buildings[world.tiles[7]![7]!.buildingId!]!;
+      expect(b.type).toBe("belt");
+      expect(b.direction).toBe("N");
+      expect(s.isDraggingBelt).toBe(false);
+    });
   });
 
   describe("rotateBuildingAt - hub guard", () => {
@@ -241,6 +254,17 @@ describe("Input Controller", () => {
     it("should not rotate hub building", () => {
       const r = rotateBuildingAt(world, world.hubOrigin.x, world.hubOrigin.y);
       expect(r.success).toBe(false);
+      if (!r.success) expect(r.error.code).toBe("HUB_PROTECTED");
+    });
+
+    it("should return NO_BUILDING and OUT_OF_BOUNDS via actions.ts rotateBuilding", () => {
+      const emptyRes = rotateBuildingAt(world, 10, 10);
+      expect(emptyRes.success).toBe(false);
+      if (!emptyRes.success) expect(emptyRes.error.code).toBe("NO_BUILDING");
+
+      const oobRes = rotateBuildingAt(world, -1, 10);
+      expect(oobRes.success).toBe(false);
+      if (!oobRes.success) expect(oobRes.error.code).toBe("OUT_OF_BOUNDS");
     });
   });
 

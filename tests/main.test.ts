@@ -97,6 +97,8 @@ vi.mock("../src/style.css", () => ({}));
 // Import functions to test after mocks are set up
 import {
   BASE_TICK_INTERVAL_MS,
+  MAX_FRAME_DELTA_MS,
+  UI_SYNC_INTERVAL_MS,
   setSimulationSpeed,
   getSimulationSpeed,
   getTickAccumulatorMs,
@@ -106,6 +108,10 @@ import {
   getWebMcpHandle,
   formatActionErrorJa,
 } from "../src/main";
+import { FactoryScene } from "../src/game/FactoryScene";
+import { placeBuilding } from "../src/sim/actions";
+import type { WorldState } from "../src/sim/types";
+import type { InputState } from "../src/game/input";
 
 describe("Game Loop Functions", () => {
   beforeEach(() => {
@@ -180,6 +186,18 @@ describe("Game Loop Functions", () => {
       // 100ms / 16.67ms ≈ 6 ticks
       expect(result).toBeGreaterThanOrEqual(5);
       expect(result).toBeLessThanOrEqual(7);
+    });
+
+    it("should clamp large frame deltas to MAX_FRAME_DELTA_MS and ignore negative deltas", () => {
+      resetSimulationState();
+      setSimulationSpeed(1);
+
+      expect(processSimulationTicks(-100)).toBe(0);
+      expect(getTickAccumulatorMs()).toBe(0);
+
+      // Huge delta (e.g. 5000ms after tab switch) is clamped to MAX_FRAME_DELTA_MS (250ms -> 15 ticks at 60 TPS)
+      const ticks = processSimulationTicks(5000);
+      expect(ticks).toBe(Math.round(MAX_FRAME_DELTA_MS / BASE_TICK_INTERVAL_MS));
     });
   });
 
@@ -773,6 +791,26 @@ describe("formatActionErrorJa", () => {
   it("should return correct Japanese message for INSUFFICIENT_POINTS", () => {
     expect(formatActionErrorJa("INSUFFICIENT_POINTS")).toBe("研究ポイントが不足しています");
   });
+
+  it("should return localized Japanese messages for all Phase 0 error codes", () => {
+    const expectedCodes = [
+      "INVALID_INPUT",
+      "MISSING_RECIPE",
+      "INVALID_RECIPE",
+      "INCOMPATIBLE_BUILDING",
+      "NO_BUILDING",
+      "BUILDING_NOT_FOUND",
+      "COLLISION",
+      "INVALID_TECH",
+      "ROTATE_FAILED",
+      "ALREADY_UNLOCKED",
+    ] as const;
+    for (const code of expectedCodes) {
+      const msg = formatActionErrorJa(code);
+      expect(msg).toBeTruthy();
+      expect(msg).not.toBe("操作に失敗しました");
+    }
+  });
 });
 
 describe("initGame canvas resize sync", () => {
@@ -1081,5 +1119,291 @@ describe("initGame failure feedback", () => {
   it("should wire onRepairAll callback in mountHud", () => {
     expect(() => initGame(mockDoc)).not.toThrow();
     expect(getWebMcpHandle()).toBeTruthy();
+  });
+});
+
+describe("Phase 0 main.ts P0 regressions", () => {
+  let originalRequestAnimationFrame: typeof globalThis.requestAnimationFrame;
+  let originalPerformance: typeof globalThis.performance;
+
+  class RichMockElement {
+    public tagName: string;
+    public id = "";
+    public className = "";
+    public value = "";
+    public disabled = false;
+    public title = "";
+    public style: Record<string, string> = {};
+    public children: RichMockElement[] = [];
+    public parentNode: RichMockElement | null = null;
+    public ownerDocument: RichMockDocument;
+    public clientWidth = 800;
+    public clientHeight = 600;
+    public attributes = new Map<string, string>();
+    private _textContent = "";
+    public textWrites = 0;
+    private listeners: Record<string, Array<(e: unknown) => void>> = {};
+
+    constructor(tagName: string, doc: RichMockDocument) {
+      this.tagName = tagName.toLowerCase();
+      this.ownerDocument = doc;
+    }
+
+    get textContent(): string {
+      return this._textContent;
+    }
+    set textContent(v: string) {
+      this._textContent = v;
+      this.textWrites++;
+    }
+
+    get innerHTML(): string {
+      return "";
+    }
+    set innerHTML(_v: string) {
+      for (const c of this.children) c.parentNode = null;
+      this.children = [];
+    }
+
+    appendChild(child: RichMockElement): RichMockElement {
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    }
+
+    insertBefore(newNode: RichMockElement, refNode: RichMockElement | null): RichMockElement {
+      newNode.parentNode = this;
+      const idx = refNode ? this.children.indexOf(refNode) : -1;
+      if (idx === -1) this.children.push(newNode);
+      else this.children.splice(idx, 0, newNode);
+      return newNode;
+    }
+
+    removeChild(child: RichMockElement): RichMockElement {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+
+    remove(): void {
+      this.parentNode?.removeChild(this);
+    }
+
+    contains(node: unknown): boolean {
+      if (!(node instanceof RichMockElement)) return false;
+      let cur: RichMockElement | null = node;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    }
+
+    setAttribute(k: string, v: string): void {
+      this.attributes.set(k, v);
+    }
+    getAttribute(k: string): string | null {
+      return this.attributes.get(k) ?? null;
+    }
+
+    classList = {
+      add: (cls: string) => {
+        if (!this.className.split(/\s+/).includes(cls)) {
+          this.className = this.className ? `${this.className} ${cls}` : cls;
+        }
+      },
+      remove: (cls: string) => {
+        this.className = this.className
+          .split(/\s+/)
+          .filter((c) => c && c !== cls)
+          .join(" ");
+      },
+      contains: (cls: string) => this.className.split(/\s+/).includes(cls),
+      toggle: (cls: string, force?: boolean) => {
+        const has = this.classList.contains(cls);
+        if (force === true || (force === undefined && !has)) this.classList.add(cls);
+        else if (force === false || (force === undefined && has)) this.classList.remove(cls);
+      },
+    };
+
+    querySelectorAll(sel: string): RichMockElement[] {
+      const result: RichMockElement[] = [];
+      const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      const walk = (node: RichMockElement) => {
+        for (const child of node.children) {
+          if (cls ? child.className.split(/\s+/).includes(cls) : child.tagName === sel) {
+            result.push(child);
+          }
+          walk(child);
+        }
+      };
+      walk(this);
+      return result;
+    }
+
+    querySelector(sel: string): RichMockElement | null {
+      return this.querySelectorAll(sel)[0] ?? null;
+    }
+
+    addEventListener(event: string, fn: (e: unknown) => void): void {
+      if (!this.listeners[event]) this.listeners[event] = [];
+      this.listeners[event]!.push(fn);
+    }
+
+    removeEventListener(event: string, fn: (e: unknown) => void): void {
+      const arr = this.listeners[event];
+      if (!arr) return;
+      const idx = arr.indexOf(fn);
+      if (idx !== -1) arr.splice(idx, 1);
+    }
+
+    dispatchEvent(event: string, payload: unknown = { target: this }): void {
+      for (const fn of [...(this.listeners[event] ?? [])]) {
+        fn(payload);
+      }
+    }
+  }
+
+  class RichMockDocument {
+    public containers: Record<string, RichMockElement> = {};
+    constructor() {
+      for (const id of ["game-container", "hud-container", "palette-container", "webmcp-container"]) {
+        const el = new RichMockElement("div", this);
+        el.id = id;
+        this.containers[id] = el;
+      }
+    }
+    getElementById(id: string): RichMockElement | null {
+      return this.containers[id] ?? null;
+    }
+    createElement(tag: string): RichMockElement {
+      return new RichMockElement(tag, this);
+    }
+  }
+
+  beforeEach(() => {
+    originalRequestAnimationFrame = globalThis.requestAnimationFrame;
+    originalPerformance = globalThis.performance;
+    resetSimulationState();
+  });
+
+  afterEach(() => {
+    globalThis.requestAnimationFrame = originalRequestAnimationFrame;
+    globalThis.performance = originalPerformance;
+    vi.restoreAllMocks();
+  });
+
+  it("forwards null from onSetFilter to clear filterMaterial, resets inspectedCoord & speed button on onResetWorld, and throttles gameLoop DOM updates to 10 Hz", async () => {
+    let rafCallback: ((ts: number) => void) | null = null;
+    globalThis.requestAnimationFrame = vi.fn((cb: FrameRequestCallback) => {
+      rafCallback = cb as (ts: number) => void;
+      return 1;
+    }) as unknown as typeof globalThis.requestAnimationFrame;
+    globalThis.performance = {
+      now: vi.fn().mockReturnValue(0),
+    } as unknown as typeof globalThis.performance;
+
+    let capturedWorld: WorldState | null = null;
+    let capturedInputState: InputState | null = null;
+    const origSetContext = FactoryScene.prototype.setContext;
+    vi.spyOn(FactoryScene.prototype, "setContext").mockImplementation(function (
+      this: FactoryScene,
+      world: WorldState,
+      inputState: InputState
+    ) {
+      capturedWorld = world;
+      capturedInputState = inputState;
+      return origSetContext.call(this, world, inputState);
+    });
+
+    const syncSpy = vi.spyOn(FactoryScene.prototype, "syncWorld").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "renderTerrainTilemap").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "centerCameraOnHub").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "getCameraViewport").mockReturnValue({
+      left: 0,
+      right: 10,
+      top: 0,
+      bottom: 10,
+      width: 10,
+      height: 10,
+    });
+
+    const doc = new RichMockDocument();
+    initGame(doc as unknown as Document);
+
+    const handle = getWebMcpHandle()!;
+    expect(handle).toBeTruthy();
+    expect(capturedWorld).not.toBeNull();
+    expect(capturedInputState).not.toBeNull();
+
+    const hudEl = doc.containers["hud-container"]!;
+    const paletteEl = doc.containers["palette-container"]!;
+    const inspectorContainer = paletteEl.children.find((c) => c.id === "inspector-container")!;
+    const inspectorPanel = inspectorContainer.children[0]!;
+
+    // 1) Test onSetFilter(..., null) forwards null to setRecipe and clears filterMaterial
+    capturedWorld!.unlockedTechs.push("filter_splitter");
+    const placeRes = placeBuilding(capturedWorld!, {
+      x: 10,
+      y: 10,
+      type: "filter_splitter",
+      direction: "E",
+      filterMaterial: "slag",
+    });
+    expect(placeRes.success).toBe(true);
+    const fsId = capturedWorld!.tiles[10]![10]!.buildingId!;
+    expect(capturedWorld!.buildings[fsId]!.filterMaterial).toBe("slag");
+
+    capturedInputState!.inspectedCoord = { x: 10, y: 10 };
+    capturedInputState!.isDraggingBelt = true;
+
+    // Verify 10 Hz gameLoop UI throttle: syncWorld runs every frame, HUD DOM writes only every >= 100ms
+    expect(rafCallback).not.toBeNull();
+    const spmEl = hudEl.querySelector(".spm-display")!;
+    const writesAfterInit = spmEl.textWrites;
+    syncSpy.mockClear();
+
+    // Frame at t=30ms (< UI_SYNC_INTERVAL_MS=100): syncWorld runs, HUD DOM does NOT update
+    rafCallback!(30);
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    expect(spmEl.textWrites).toBe(writesAfterInit);
+
+    // Frame at t=60ms (total 60ms < 100ms): syncWorld runs, HUD DOM still does NOT update
+    rafCallback!(60);
+    expect(syncSpy).toHaveBeenCalledTimes(2);
+    expect(spmEl.textWrites).toBe(writesAfterInit);
+
+    // Frame at t=UI_SYNC_INTERVAL_MS (100ms): crosses threshold -> HUD + inspector DOM update once
+    rafCallback!(UI_SYNC_INTERVAL_MS);
+    expect(syncSpy).toHaveBeenCalledTimes(3);
+    expect(spmEl.textWrites).toBeGreaterThan(writesAfterInit);
+    expect(inspectorPanel.style.display).toBe("");
+
+    // Select "- なし -" (value "") in filterSelect -> onSetFilter(10, 10, null) clears filterMaterial
+    const filterSelect = inspectorPanel.querySelectorAll("select")[1]!;
+    expect(filterSelect.value).toBe("slag");
+    filterSelect.value = "";
+    filterSelect.dispatchEvent("change", { target: filterSelect });
+    expect(capturedWorld!.buildings[fsId]!.filterMaterial).toBeUndefined();
+
+    // 2) Test onResetWorld clears inspectedCoord, isDraggingBelt, and resets speed button active class to 1x (index 1)
+    const speedBtns = hudEl.querySelectorAll(".speed-btn");
+    expect(speedBtns.length).toBeGreaterThanOrEqual(4);
+    speedBtns[2]!.dispatchEvent("click"); // Switch to 2x
+    expect(getSimulationSpeed()).toBe(2);
+    expect(speedBtns[2]!.classList.contains("active")).toBe(true);
+
+    // Trigger random-btn in HUD seed popover -> invokes onResetWorld
+    const randomBtn = hudEl.querySelector(".random-btn")!;
+    randomBtn.dispatchEvent("click");
+    expect(getSimulationSpeed()).toBe(1);
+    expect(speedBtns[1]!.classList.contains("active")).toBe(true);
+    expect(speedBtns[2]!.classList.contains("active")).toBe(false);
+    expect(capturedInputState!.inspectedCoord).toBeNull();
+    expect(capturedInputState!.isDraggingBelt).toBe(false);
+    expect(inspectorPanel.style.display).toBe("none");
   });
 });

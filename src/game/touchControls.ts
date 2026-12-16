@@ -41,6 +41,10 @@ export class TouchControls {
   private state: TouchControlsState;
   private onGestureCallback: ((type: "zoom" | "pan", value: number) => void) | null = null;
   private onCancelInteractionCallback: (() => void) | null = null;
+  private boundPointerDown: ((pointer: Phaser.Input.Pointer) => void) | null = null;
+  private boundPointerMove: ((pointer: Phaser.Input.Pointer) => void) | null = null;
+  private boundPointerUp: ((pointer: Phaser.Input.Pointer) => void) | null = null;
+  private boundPointerCancel: ((pointer: Phaser.Input.Pointer) => void) | null = null;
 
   constructor(scene: Scene | null = null) {
     this.scene = scene;
@@ -73,17 +77,27 @@ export class TouchControls {
       return;
     }
 
+    if (this.state.enabled || this.scene) {
+      this.disable();
+    }
+
     this.scene = scene;
     this.state.enabled = true;
 
     // Register for multi-touch (2 pointers)
     scene.input.addPointer?.(2);
 
+    // Store bound listener references for proper cleanup on disable()
+    this.boundPointerDown = this.handlePointerDown.bind(this);
+    this.boundPointerMove = this.handlePointerMove.bind(this);
+    this.boundPointerUp = this.handlePointerUp.bind(this);
+    this.boundPointerCancel = this.handlePointerCancel.bind(this);
+
     // Set up touch event handlers
-    scene.input.on("pointerdown", this.handlePointerDown.bind(this));
-    scene.input.on("pointermove", this.handlePointerMove.bind(this));
-    scene.input.on("pointerup", this.handlePointerUp.bind(this));
-    scene.input.on("pointercancel", this.handlePointerCancel.bind(this));
+    scene.input.on("pointerdown", this.boundPointerDown);
+    scene.input.on("pointermove", this.boundPointerMove);
+    scene.input.on("pointerup", this.boundPointerUp);
+    scene.input.on("pointercancel", this.boundPointerCancel);
   }
 
   /**
@@ -91,7 +105,19 @@ export class TouchControls {
    */
   disable(): void {
     if (!this.scene) return;
-    
+
+    const input = this.scene.input;
+    if (input) {
+      if (this.boundPointerDown) input.off?.("pointerdown", this.boundPointerDown);
+      if (this.boundPointerMove) input.off?.("pointermove", this.boundPointerMove);
+      if (this.boundPointerUp) input.off?.("pointerup", this.boundPointerUp);
+      if (this.boundPointerCancel) input.off?.("pointercancel", this.boundPointerCancel);
+    }
+
+    this.boundPointerDown = null;
+    this.boundPointerMove = null;
+    this.boundPointerUp = null;
+    this.boundPointerCancel = null;
     this.state = this.createInitialState();
     this.scene = null;
   }
@@ -198,6 +224,8 @@ export class TouchControls {
       this.state.tapStartPosition = { x: p.x, y: p.y };
       this.state.initialDistance = null;
       this.state.initialZoom = null;
+      this.state.initialMidpoint = null;
+      this.state.previousMidpoint = null;
     }
   }
 
@@ -216,6 +244,8 @@ export class TouchControls {
         this.state.secondaryPointerId !== null &&
         this.state.initialDistance !== null &&
         this.state.initialZoom !== null) {
+      if (!this.state.initialDistance || this.state.initialDistance <= 0) return;
+
       // Two-finger gesture - pinch zoom or pan
       const p1 = pointers[0];
       const p2 = pointers[1];
@@ -231,21 +261,22 @@ export class TouchControls {
       // Check if primarily pinching (distance changed significantly)
       const distanceRatio = currentDistance / this.state.initialDistance;
       const newZoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, this.state.initialZoom * distanceRatio));
+      const oldZoom = camera.zoom || 1;
 
       // Emit zoom gesture
       if (this.onGestureCallback) {
         this.onGestureCallback("zoom", newZoom);
       }
 
-      // Midpoint-based scroll correction: keep the world point under midpoint stationary
-      // Calculate world coordinates of midpoint before zoom
-      const worldX = (midpoint.x - camera.scrollX) / camera.zoom;
-      const worldY = (midpoint.y - camera.scrollY) / camera.zoom;
-      
-      // After setting new zoom, adjust scroll to keep world coordinates under midpoint
+      // Midpoint-based scroll correction around camera center:
+      // keep the world point under midpoint stationary in Phaser world coordinates
+      const cx = (camera.width || 0) * 0.5;
+      const cy = (camera.height || 0) * 0.5;
+      const prevScrollX = camera.scrollX;
+      const prevScrollY = camera.scrollY;
       camera.zoom = newZoom;
-      camera.scrollX = midpoint.x - worldX * newZoom;
-      camera.scrollY = midpoint.y - worldY * newZoom;
+      camera.scrollX = prevScrollX + (midpoint.x - cx) * (1 / oldZoom - 1 / newZoom);
+      camera.scrollY = prevScrollY + (midpoint.y - cy) * (1 / oldZoom - 1 / newZoom);
 
       // Track previous midpoint for two-finger pan component
       if (this.state.previousMidpoint) {
@@ -293,9 +324,14 @@ export class TouchControls {
     const pointers = this.getActivePointers();
 
     if (pointers.length === 1) {
-      // One finger still down - update primary
+      // One finger still down - update primary and clear two-finger gesture state
       const p = pointers[0]!;
       this.state.primaryPointerId = p.pointerId;
+      this.state.secondaryPointerId = null;
+      this.state.initialDistance = null;
+      this.state.initialZoom = null;
+      this.state.initialMidpoint = null;
+      this.state.previousMidpoint = null;
       this.state.lastPrimaryPos = { x: p.x, y: p.y };
     } else if (pointers.length === 0) {
       // All fingers lifted - check for tap gesture
@@ -324,13 +360,15 @@ export class TouchControls {
       this.state.dragStartPos = null;
       this.state.tapStartTime = null;
       this.state.tapStartPosition = null;
+      this.state.initialMidpoint = null;
+      this.state.previousMidpoint = null;
     }
   }
 
   /**
    * Handle pointer cancel event
    */
-  private handlePointerCancel(pointer: Phaser.Input.Pointer): void {
+  private handlePointerCancel(_pointer: Phaser.Input.Pointer): void {
     // Reset state on cancel
     this.state.primaryPointerId = null;
     this.state.secondaryPointerId = null;
@@ -340,6 +378,8 @@ export class TouchControls {
     this.state.dragStartPos = null;
     this.state.tapStartTime = null;
     this.state.tapStartPosition = null;
+    this.state.initialMidpoint = null;
+    this.state.previousMidpoint = null;
   }
 
   /**

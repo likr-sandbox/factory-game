@@ -130,7 +130,35 @@ export class FactoryScene extends Scene {
     if (!this.cameras?.main) {
       return { left: 0, right: 0, top: 0, bottom: 0, width: 0, height: 0 };
     }
-    const camera = this.cameras.main;
+    const camera = this.cameras.main as {
+      scrollX: number;
+      scrollY: number;
+      width?: number;
+      height?: number;
+      zoom?: number;
+      worldView?: { x: number; y: number; right: number; bottom: number; width: number; height: number };
+    };
+    const wv = camera.worldView;
+    if (
+      wv &&
+      Number.isFinite(wv.width) &&
+      Number.isFinite(wv.height) &&
+      wv.width > 0 &&
+      wv.height > 0
+    ) {
+      const left = Math.floor(wv.x / TILE_SIZE);
+      const top = Math.floor(wv.y / TILE_SIZE);
+      const right = Math.ceil(wv.right / TILE_SIZE);
+      const bottom = Math.ceil(wv.bottom / TILE_SIZE);
+      return {
+        left,
+        right,
+        top,
+        bottom,
+        width: right - left,
+        height: bottom - top,
+      };
+    }
     const zoom = camera.zoom || 1;
     const left = Math.floor(camera.scrollX / TILE_SIZE);
     const top = Math.floor(camera.scrollY / TILE_SIZE);
@@ -230,8 +258,9 @@ export class FactoryScene extends Scene {
 
     // If world is bound, render actual terrain and deposits from world.tiles
     if (this.world && this.world.tiles.length > 0) {
-      // Build terrain grid for edge computation
+      // Build terrain grid for edge computation (hoisted outside loops to avoid O(N^4) churn)
       const terrainGrid = this.world.tiles;
+      const terrainTypesGrid = terrainGrid.map(row => row.map(t => t.terrain));
 
       for (let y = 0; y < this.world.height; y++) {
         for (let x = 0; x < this.world.width; x++) {
@@ -245,7 +274,6 @@ export class FactoryScene extends Scene {
           this.terrainObjects.push(terrainObj);
 
           // Compute and render edge overlays for water and rock
-          const terrainTypesGrid = terrainGrid.map(row => row.map(t => t.terrain));
           const mask = computeExposedEdgeMask(terrainTypesGrid, x, y, tile.terrain);
           if (mask > 0) {
             let edgeKey: string;

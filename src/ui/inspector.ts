@@ -1,7 +1,6 @@
 // Japanese building inspector panel with repair button and recipe selector
 import type { WorldState, BuildingState, RecipeId, MaterialId } from "../sim/types";
 import { RECIPE_CATALOG, MATERIAL_CATALOG } from "../sim/catalog";
-import { setRecipe } from "../sim/actions";
 import { isRecipeUnlocked } from "../sim/progression";
 
 export interface InspectorCallbacks {
@@ -137,11 +136,9 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
     empty.value = ""; empty.textContent = "- なし -";
     filterSelect.appendChild(empty);
     for (const [id, material] of Object.entries(MATERIAL_CATALOG)) {
-      if (material.category === "raw" || material.category === "intermediate" || material.category === "part") {
-        const opt = doc.createElement("option");
-        opt.value = id; opt.textContent = material.nameJa;
-        filterSelect.appendChild(opt);
-      }
+      const opt = doc.createElement("option");
+      opt.value = id; opt.textContent = material.nameJa;
+      filterSelect.appendChild(opt);
     }
   }
 
@@ -188,7 +185,7 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
       return;
     }
     const coordText = coord ? ` (${coord.x}, ${coord.y})` : "";
-    infoDiv.textContent = BUILDING_NAMES[building.type] + coordText + (building.faulted ? ` ${LABELS.faulted}` : "");
+    infoDiv.textContent = (BUILDING_NAMES[building.type] ?? building.type) + coordText + (building.faulted ? ` ${LABELS.faulted}` : "");
     repairBtn.style.display = building.faulted ? "block" : "none";
 
     if (building.type === "smelter" || building.type === "assembler") {
@@ -198,6 +195,16 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
       if (building.type !== lastPopulatedType) {
         populateRecipes(building.type);
         lastPopulatedType = building.type;
+      }
+      if (worldStateForRecipeCheck) {
+        const optionList = (recipeSelect as unknown as {
+          options?: ArrayLike<HTMLOptionElement>;
+          children?: ArrayLike<HTMLOptionElement>;
+        }).options ?? (recipeSelect as unknown as { children?: ArrayLike<HTMLOptionElement> }).children ?? [];
+        for (const opt of Array.from(optionList)) {
+          if (!opt.value) continue;
+          opt.disabled = !isRecipeUnlocked(worldStateForRecipeCheck, opt.value as RecipeId);
+        }
       }
       const desiredValue = building.recipeId ?? "";
       if (recipeSelect.value !== desiredValue) {

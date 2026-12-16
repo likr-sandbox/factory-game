@@ -21,6 +21,8 @@ import { TICKS_PER_SECOND } from "./sim/constants";
 
 // Base tick interval in milliseconds (60 FPS target)
 export const BASE_TICK_INTERVAL_MS = 1000 / TICKS_PER_SECOND;
+export const MAX_FRAME_DELTA_MS = 250;
+export const UI_SYNC_INTERVAL_MS = 100;
 
 // Simulation speed multiplier (default 1x)
 let simulationSpeed: number = 1;
@@ -89,7 +91,8 @@ export function processSimulationTicks(deltaTimeMs: number): number {
     return 0;
   }
 
-  tickAccumulatorMs += deltaTimeMs * simulationSpeed;
+  const clampedDelta = Math.max(0, Math.min(deltaTimeMs, MAX_FRAME_DELTA_MS));
+  tickAccumulatorMs += clampedDelta * simulationSpeed;
 
   let executedTicks = 0;
   while (tickAccumulatorMs >= BASE_TICK_INTERVAL_MS) {
@@ -167,6 +170,21 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     onResetWorld: (seed) => {
       const newWorld = createWorld(seed);
       resetSimulationState(newWorld);
+      inputState.inspectedCoord = null;
+      inputState.isDraggingBelt = false;
+      inputState.dragStartX = null;
+      inputState.dragStartY = null;
+      paletteBar?.setFeedback(null);
+      const speedBtns = hudContainer.querySelectorAll?.(".speed-btn");
+      if (speedBtns) {
+        speedBtns.forEach((btn, idx) => {
+          const btnEl = btn as HTMLElement;
+          btnEl.classList?.remove?.("active");
+          if (idx === 1) {
+            btnEl.classList?.add?.("active");
+          }
+        });
+      }
       scene?.setContext(activeWorld, inputState);
       scene?.renderTerrainTilemap();
       scene?.syncWorld(activeWorld);
@@ -257,7 +275,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       inspector?.update(activeWorld, inputState.inspectedCoord);
     },
     onSetFilter: (x, y, material) => {
-      const result = setRecipe(activeWorld, { x, y, filterMaterial: material ?? undefined });
+      const result = setRecipe(activeWorld, { x, y, filterMaterial: material });
       if (!result.success) {
         paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
       } else {
@@ -399,6 +417,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
 
   // Start animation loop
   let lastTimestamp: number = performance.now();
+  let uiSyncAccumulatorMs = 0;
 
   function gameLoop(timestamp: number): void {
     const deltaTimeMs = timestamp - lastTimestamp;
@@ -407,21 +426,27 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     // Process simulation ticks
     processSimulationTicks(deltaTimeMs);
 
-    // Update UI and rendering
+    // Update rendering per-frame
     if (scene) {
       scene.syncWorld(activeWorld);
     }
-    if (hud) {
-      hud.update(activeWorld);
-    }
-    if (paletteBar) {
-      paletteBar.sync(activeWorld, inputState);
-    }
-    if (inspector) {
-      inspector.update(activeWorld, inputState.inspectedCoord);
-    }
-    if (minimapHandle) {
-      minimapHandle.update(activeWorld, scene?.getCameraViewport());
+
+    // Throttle DOM UI updates to 10 Hz during passive playback
+    uiSyncAccumulatorMs += Math.max(0, deltaTimeMs);
+    if (uiSyncAccumulatorMs >= UI_SYNC_INTERVAL_MS) {
+      uiSyncAccumulatorMs %= UI_SYNC_INTERVAL_MS;
+      if (hud) {
+        hud.update(activeWorld);
+      }
+      if (paletteBar) {
+        paletteBar.sync(activeWorld, inputState);
+      }
+      if (inspector) {
+        inspector.update(activeWorld, inputState.inspectedCoord);
+      }
+      if (minimapHandle) {
+        minimapHandle.update(activeWorld, scene?.getCameraViewport());
+      }
     }
 
     requestAnimationFrame(gameLoop);
@@ -453,6 +478,26 @@ export function formatActionErrorJa(code?: string): string {
       return "前提技術が未解放です";
     case "INSUFFICIENT_POINTS":
       return "研究ポイントが不足しています";
+    case "INVALID_INPUT":
+      return "入力が不正です";
+    case "MISSING_RECIPE":
+      return "レシピが指定されていません";
+    case "INVALID_RECIPE":
+      return "無効なレシピです";
+    case "INCOMPATIBLE_BUILDING":
+      return "この施設には設定できません";
+    case "NO_BUILDING":
+      return "この位置に施設がありません";
+    case "BUILDING_NOT_FOUND":
+      return "施設が見つかりません";
+    case "COLLISION":
+      return "他の施設と衝突しています";
+    case "INVALID_TECH":
+      return "無効なテクノロジーです";
+    case "ROTATE_FAILED":
+      return "この施設は回転できません";
+    case "ALREADY_UNLOCKED":
+      return "このテクノロジーは既に解放されています";
     default:
       return "操作に失敗しました";
   }

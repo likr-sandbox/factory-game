@@ -27,13 +27,13 @@ export class PlacementGhost {
   show(tileX: number, tileY: number, building: BuildingType, direction: Direction, valid: boolean = true): void {
     if (!this.sprite) {
       // Create the ghost sprite if it doesn't exist
-      const textureKey = getBuildingTextureKey(building, direction, 0);
+      const textureKey = `${getBuildingTextureKey(building, direction, 0)}_ok`;
       this.sprite = this.scene.add.sprite(0, 0, textureKey);
       this.sprite.setAlpha(0.5);
       this.sprite.setDepth(1000); // Above all other objects
     } else {
       // Update texture if building type or direction changed
-      const textureKey = getBuildingTextureKey(building, direction, 0);
+      const textureKey = `${getBuildingTextureKey(building, direction, 0)}_ok`;
       this.sprite.setTexture(textureKey);
     }
 
@@ -294,9 +294,69 @@ export class ModeOverlay {
   private mode: "place" | "pan" | "demolish" | "inspect" = "place";
   private hoveredTile: { x: number; y: number } | null = null;
   private selectedTile: { x: number; y: number } | null = null;
+  private lastViewportKey: string | null = null;
+  private isHidden = false;
 
   constructor(scene: Scene) {
     this.scene = scene;
+  }
+
+  private isGridMode(mode: "place" | "pan" | "demolish" | "inspect" = this.mode): boolean {
+    return mode === "place" || mode === "pan" || mode === "demolish";
+  }
+
+  private getGridBounds(): { left: number; top: number; right: number; bottom: number } | null {
+    const camera = this.scene.cameras?.main as
+      | {
+          scrollX: number;
+          scrollY: number;
+          width: number;
+          height: number;
+          zoom?: number;
+          worldView?: { x: number; y: number; right: number; bottom: number; width: number; height: number };
+        }
+      | undefined;
+    if (!camera) return null;
+
+    const wv = camera.worldView;
+    if (
+      wv &&
+      Number.isFinite(wv.width) &&
+      Number.isFinite(wv.height) &&
+      wv.width > 0 &&
+      wv.height > 0
+    ) {
+      return {
+        left: Math.floor(wv.x / TILE_SIZE),
+        top: Math.floor(wv.y / TILE_SIZE),
+        right: Math.ceil(wv.right / TILE_SIZE),
+        bottom: Math.ceil(wv.bottom / TILE_SIZE),
+      };
+    }
+
+    const zoom = camera.zoom || 1;
+    return {
+      left: Math.floor(camera.scrollX / TILE_SIZE),
+      top: Math.floor(camera.scrollY / TILE_SIZE),
+      right: Math.ceil((camera.scrollX + camera.width / zoom) / TILE_SIZE),
+      bottom: Math.ceil((camera.scrollY + camera.height / zoom) / TILE_SIZE),
+    };
+  }
+
+  private getCurrentViewportKey(): string | null {
+    const bounds = this.getGridBounds();
+    if (!bounds) return null;
+    return `${bounds.left},${bounds.top},${bounds.right},${bounds.bottom}`;
+  }
+
+  private canSkipRedraw(propertyUnchanged: boolean): boolean {
+    if (this.graphics === null || this.isHidden || !propertyUnchanged) {
+      return false;
+    }
+    if (!this.isGridMode()) {
+      return true;
+    }
+    return this.getCurrentViewportKey() === this.lastViewportKey;
   }
 
   /**
@@ -304,6 +364,10 @@ export class ModeOverlay {
    * @param mode - The input mode ("place", "pan", "demolish", or "inspect")
    */
   setMode(mode: "place" | "pan" | "demolish" | "inspect"): void {
+    const modeUnchanged = this.mode === mode;
+    if (this.canSkipRedraw(modeUnchanged)) {
+      return;
+    }
     this.mode = mode;
     // Clear demolish hover when switching away from demolish mode
     if (this.mode !== "demolish") {
@@ -318,11 +382,17 @@ export class ModeOverlay {
    * @param y - Y coordinate of hovered tile
    */
   setHoveredTile(x: number | null, y: number | null): void {
-    if (x === null || y === null) {
-      this.hoveredTile = null;
-    } else {
-      this.hoveredTile = { x, y };
+    const nextHovered = x === null || y === null ? null : { x, y };
+    const isSame =
+      (this.hoveredTile === null && nextHovered === null) ||
+      (this.hoveredTile !== null &&
+        nextHovered !== null &&
+        this.hoveredTile.x === nextHovered.x &&
+        this.hoveredTile.y === nextHovered.y);
+    if (this.canSkipRedraw(isSame)) {
+      return;
     }
+    this.hoveredTile = nextHovered;
     this.update();
   }
 
@@ -332,11 +402,17 @@ export class ModeOverlay {
    * @param y - Y coordinate of selected tile
    */
   setSelectedTile(x: number | null, y: number | null): void {
-    if (x === null || y === null) {
-      this.selectedTile = null;
-    } else {
-      this.selectedTile = { x, y };
+    const nextSelected = x === null || y === null ? null : { x, y };
+    const isSame =
+      (this.selectedTile === null && nextSelected === null) ||
+      (this.selectedTile !== null &&
+        nextSelected !== null &&
+        this.selectedTile.x === nextSelected.x &&
+        this.selectedTile.y === nextSelected.y);
+    if (this.canSkipRedraw(isSame)) {
+      return;
     }
+    this.selectedTile = nextSelected;
     this.update();
   }
 
@@ -350,10 +426,13 @@ export class ModeOverlay {
     }
 
     this.graphics.clear();
+    this.isHidden = false;
 
     // Always draw the tile grid in place, pan, and demolish modes
-    if (this.mode === "place" || this.mode === "pan" || this.mode === "demolish") {
+    if (this.isGridMode()) {
       this.drawGrid();
+    } else {
+      this.lastViewportKey = null;
     }
 
     // Draw demolish hover frame
@@ -375,15 +454,11 @@ export class ModeOverlay {
   private drawGrid(): void {
     if (!this.graphics) return;
 
-    const camera = this.scene.cameras?.main;
-    if (!camera) return;
+    const bounds = this.getGridBounds();
+    if (!bounds) return;
 
-    // Get visible area bounds in world coordinates (account for camera zoom)
-    const zoom = camera.zoom || 1;
-    const left = Math.floor(camera.scrollX / TILE_SIZE);
-    const top = Math.floor(camera.scrollY / TILE_SIZE);
-    const right = Math.ceil((camera.scrollX + camera.width / zoom) / TILE_SIZE);
-    const bottom = Math.ceil((camera.scrollY + camera.height / zoom) / TILE_SIZE);
+    const { left, top, right, bottom } = bounds;
+    this.lastViewportKey = `${left},${top},${right},${bottom}`;
 
     this.graphics.lineStyle(1, 0xFFFFFF, 0.15);
     this.graphics.beginPath();
@@ -466,6 +541,8 @@ export class ModeOverlay {
       this.graphics.clear();
       this.graphics.setVisible(false);
     }
+    this.isHidden = true;
+    this.lastViewportKey = null;
   }
 
   /**
@@ -476,5 +553,7 @@ export class ModeOverlay {
       this.graphics.destroy();
       this.graphics = null;
     }
+    this.isHidden = false;
+    this.lastViewportKey = null;
   }
 }

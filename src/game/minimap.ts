@@ -48,13 +48,25 @@ export interface MinimapOptions {
 // Internal State
 // ============================================================================
 
+interface TerrainCache {
+  canvas: HTMLCanvasElement;
+  seed: number;
+  width: number;
+  height: number;
+  tilesRef: Tile[][];
+}
+
 interface MinimapState {
   canvas: HTMLCanvasElement;
+  doc: Document;
   container: { ownerDocument: Document; appendChild: (child: Node) => void };
   toggleButton: HTMLButtonElement;
   options: MinimapOptions;
   world: WorldState | null;
   isVisible: boolean;
+  isCanvasVisible: boolean;
+  lastCameraViewport?: CameraViewport;
+  terrainCache: TerrainCache | null;
 }
 
 let currentMinimap: MinimapState | null = null;
@@ -210,6 +222,8 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
   const ctx = state.canvas.getContext("2d");
   if (!ctx || !state.world) return;
 
+  const world = state.world;
+
   // Clear canvas
   ctx.clearRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
 
@@ -217,32 +231,73 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
   ctx.fillStyle = "#1a1a2e";
   ctx.fillRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
 
-  // Draw all tiles
-  const worldHeight = state.world.height;
-  const worldWidth = state.world.width;
-  
-  for (let y = 0; y < Math.min(worldHeight, MAP_SIZE); y++) {
-    const row = state.world.tiles[y];
-    if (!row) continue;
-    
-    for (let x = 0; x < Math.min(worldWidth, MAP_SIZE); x++) {
-      const tile = row[x];
-      if (!tile) continue;
-      
-      drawTile(ctx, x, y, tile);
-      
-      // Draw building if present
-      if (tile.buildingId) {
-        const building = state.world.buildings[tile.buildingId];
-        if (building) {
-          drawBuilding(ctx, x, y, building);
-        }
+  const worldHeight = world.height;
+  const worldWidth = world.width;
+  const maxY = Math.min(worldHeight, MAP_SIZE);
+  const maxX = Math.min(worldWidth, MAP_SIZE);
+
+  const drawTerrainLayer = (targetCtx: CanvasRenderingContext2D) => {
+    for (let y = 0; y < maxY; y++) {
+      const row = world.tiles[y];
+      if (!row) continue;
+
+      for (let x = 0; x < maxX; x++) {
+        const tile = row[x];
+        if (!tile) continue;
+        drawTile(targetCtx, x, y, tile);
       }
+    }
+  };
+
+  // Use offscreen static terrain + deposit cache when Canvas2D drawImage is supported
+  const canUseCache = typeof ctx.drawImage === "function";
+  if (canUseCache) {
+    const cache = state.terrainCache;
+    const isCacheValid =
+      cache !== null &&
+      cache.seed === world.seed &&
+      cache.width === world.width &&
+      cache.height === world.height &&
+      cache.tilesRef === world.tiles;
+
+    if (!isCacheValid) {
+      const offCanvas = (cache?.canvas ?? state.doc.createElement("canvas")) as HTMLCanvasElement;
+      offCanvas.width = MINIMAP_SIZE;
+      offCanvas.height = MINIMAP_SIZE;
+      const offCtx = typeof offCanvas.getContext === "function" ? offCanvas.getContext("2d") : null;
+      if (offCtx) {
+        offCtx.clearRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
+        drawTerrainLayer(offCtx);
+        state.terrainCache = {
+          canvas: offCanvas,
+          seed: world.seed,
+          width: world.width,
+          height: world.height,
+          tilesRef: world.tiles,
+        };
+      } else {
+        state.terrainCache = null;
+      }
+    }
+
+    if (state.terrainCache) {
+      ctx.drawImage(state.terrainCache.canvas, 0, 0);
+    } else {
+      drawTerrainLayer(ctx);
+    }
+  } else {
+    drawTerrainLayer(ctx);
+  }
+
+  // Draw buildings on top of terrain
+  for (const building of Object.values(world.buildings)) {
+    if (building.x >= 0 && building.x < maxX && building.y >= 0 && building.y < maxY) {
+      drawBuilding(ctx, building.x, building.y, building);
     }
   }
 
   // Draw hub
-  drawHub(ctx, state.world.hubOrigin.x, state.world.hubOrigin.y);
+  drawHub(ctx, world.hubOrigin.x, world.hubOrigin.y);
 
   // Draw camera view rectangle - use provided viewport or fallback to options
   let camLeft: number, camTop: number, camWidth: number, camHeight: number;
@@ -277,34 +332,30 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
 // Event Handlers
 // ============================================================================
 
-/** Handle canvas click for navigation */
+/** Handle canvas click for navigation (expects already-scaled canvas coordinates) */
 function handleClick(
-  state: MinimapState, 
-  event: { clientX: number; clientY: number }
+  state: MinimapState,
+  canvasPos: { x: number; y: number }
 ): void {
-  const rect = state.canvas.getBoundingClientRect();
-  const clickX = event.clientX - rect.left;
-  const clickY = event.clientY - rect.top;
-  
-  const tileX = Math.floor(clickX / TILE_SCALE);
-  const tileY = Math.floor(clickY / TILE_SCALE);
-  
+  const tileX = Math.floor(canvasPos.x / TILE_SCALE);
+  const tileY = Math.floor(canvasPos.y / TILE_SCALE);
+
   // Clamp to map bounds
   const clampedX = Math.max(0, Math.min(tileX, (state.world?.width ?? 1) - 1));
   const clampedY = Math.max(0, Math.min(tileY, (state.world?.height ?? 1) - 1));
-  
+
   if (state.options.onNavigate && state.world) {
     state.options.onNavigate(clampedX, clampedY);
   }
 }
 
-/** Handle canvas drag for navigation */
+/** Handle canvas drag for navigation (expects already-scaled canvas coordinates) */
 function handleDrag(
-  state: MinimapState, 
-  event: { clientX: number, clientY: number }
+  state: MinimapState,
+  canvasPos: { x: number; y: number }
 ): void {
   if (!dragState.isDragging) return;
-  handleClick(state, event);
+  handleClick(state, canvasPos);
 }
 
 // ============================================================================
@@ -352,7 +403,7 @@ export function mountMinimap(
   // Create toggle button
   const toggleButton = doc.createElement("button") as HTMLButtonElement;
   toggleButton.className = "minimap-toggle-btn";
-  toggleButton.textContent = "Minimap";
+  toggleButton.textContent = "ミニマップ";
   
   // Assemble container
   const headerDiv = doc.createElement("div");
@@ -363,10 +414,11 @@ export function mountMinimap(
   minimapContainer.appendChild(canvas);
   container.appendChild(minimapContainer);
   
-  // Initial visibility state
-  let isVisible = options.visible ?? true;
+  // Initial visibility state (container visibility vs canvas collapsed state)
+  const isContainerVisible = options.visible ?? true;
   const isInitialCollapsed = options.initialCollapsed ?? false;
-  minimapContainer.style.display = isVisible ? "block" : "none";
+  let isCanvasVisible = !isInitialCollapsed;
+  minimapContainer.style.display = isContainerVisible ? "block" : "none";
   // If initialCollapsed is true, hide the canvas but keep the container visible
   if (isInitialCollapsed) {
     canvas.style.display = "none";
@@ -382,8 +434,8 @@ export function mountMinimap(
     rect: DOMRect
   ): { x: number; y: number } {
     // Scale based on the ratio of internal canvas size to displayed CSS size
-    const scaleX = MINIMAP_SIZE / rect.width;
-    const scaleY = MINIMAP_SIZE / rect.height;
+    const scaleX = rect.width > 0 ? MINIMAP_SIZE / rect.width : 1;
+    const scaleY = rect.height > 0 ? MINIMAP_SIZE / rect.height : 1;
     const canvasX = (clientX - rect.left) * scaleX;
     const canvasY = (clientY - rect.top) * scaleY;
     return { x: canvasX, y: canvasY };
@@ -420,8 +472,7 @@ export function mountMinimap(
     dragState.lastX = scaled.x;
     dragState.lastY = scaled.y;
     
-    // Create a mock object for handleClick
-    handleClick(currentMinimap, { clientX: scaled.x, clientY: scaled.y } as { clientX: number; clientY: number });
+    handleClick(currentMinimap, scaled);
   };
   
   const handlePointerUp = () => {
@@ -452,7 +503,7 @@ export function mountMinimap(
     const rect = canvas.getBoundingClientRect();
     const scaled = scaleCoordinates(clientX, clientY, rect);
     
-    handleDrag(currentMinimap, { clientX: scaled.x, clientY: scaled.y } as { clientX: number; clientY: number });
+    handleDrag(currentMinimap, scaled);
   };
   
   const handlePointerCancel = () => {
@@ -475,7 +526,7 @@ export function mountMinimap(
       dragState.lastX = scaled.x;
       dragState.lastY = scaled.y;
       
-      handleClick(currentMinimap, { clientX: scaled.x, clientY: scaled.y });
+      handleClick(currentMinimap, scaled);
     }
   };
   
@@ -490,7 +541,7 @@ export function mountMinimap(
     const rect = canvas.getBoundingClientRect();
     const scaled = scaleCoordinates(event.clientX, event.clientY, rect);
     
-    handleDrag(currentMinimap, { clientX: scaled.x, clientY: scaled.y });
+    handleDrag(currentMinimap, scaled);
   };
   
   canvas.addEventListener("mousedown", handleMouseDownCompat);
@@ -514,19 +565,30 @@ export function mountMinimap(
   
   // Toggle button handler - only hide/show canvas, not the entire container
   const handleToggle = () => {
-    isVisible = !isVisible;
-    canvas.style.display = isVisible ? "block" : "none";
+    isCanvasVisible = !isCanvasVisible;
+    canvas.style.display = isCanvasVisible ? "block" : "none";
+    if (currentMinimap) {
+      currentMinimap.isCanvasVisible = isCanvasVisible;
+      currentMinimap.isVisible = isCanvasVisible;
+      if (isCanvasVisible && currentMinimap.world) {
+        renderMinimap(currentMinimap, currentMinimap.lastCameraViewport);
+      }
+    }
   };
   toggleButton.addEventListener("click", handleToggle);
   
   // Store state
   currentMinimap = {
     canvas,
+    doc,
     container,
     toggleButton,
     options,
     world: null,
-    isVisible,
+    isVisible: isCanvasVisible,
+    isCanvasVisible,
+    lastCameraViewport: undefined,
+    terrainCache: null,
   };
   
   return {
@@ -534,6 +596,10 @@ export function mountMinimap(
     update(world: WorldState, cameraViewport?: CameraViewport): void {
       if (!currentMinimap) return;
       currentMinimap.world = world;
+      currentMinimap.lastCameraViewport = cameraViewport;
+      if (!currentMinimap.isCanvasVisible) {
+        return;
+      }
       renderMinimap(currentMinimap, cameraViewport);
     },
     
@@ -566,8 +632,15 @@ export function mountMinimap(
     
     /** Set minimap visibility */
     setVisible(visible: boolean): void {
-      isVisible = visible;
+      isCanvasVisible = visible;
       canvas.style.display = visible ? "block" : "none";
+      if (currentMinimap) {
+        currentMinimap.isCanvasVisible = visible;
+        currentMinimap.isVisible = visible;
+        if (visible && currentMinimap.world) {
+          renderMinimap(currentMinimap, currentMinimap.lastCameraViewport);
+        }
+      }
     },
   };
 }
