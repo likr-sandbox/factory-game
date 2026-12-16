@@ -2,6 +2,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { detectModelContext, RingBufferLogHistory, registerFactoryWebMcpTools } from "../../src/webmcp/bridge";
 import { ALL_TOOL_NAMES } from "../../src/webmcp/schemas";
+import type { ModelContextLike, ModelContextToolDefinition } from "../../src/webmcp/types";
 import { createWorld } from "../../src/sim/world";
 
 describe("detectModelContext", () => {
@@ -28,7 +29,9 @@ describe("detectModelContext", () => {
     expect(result.context).toBe(docContext);
   });
 
-  it("should return safe no-op when context is absent", () => {
+  it("should reject non-callable registerTool contexts and return safe no-op when context is absent", () => {
+    expect(detectModelContext({ document: { modelContext: {} as unknown as ModelContextLike } }).detected).toBe(false);
+    expect(detectModelContext({ navigator: { modelContext: { registerTool: "bad" } as unknown as ModelContextLike } }).detected).toBe(false);
     const result = detectModelContext();
     expect(result).toEqual({ detected: false, source: "none", context: null });
   });
@@ -106,15 +109,15 @@ describe("RingBufferLogHistory", () => {
 describe("registerFactoryWebMcpTools", () => {
   const getWorld = () => createWorld(42);
 
-  it("should register all 10 tools when detection.context exists", () => {
+  it("should register all 13 tools when detection.context exists", () => {
     const mockContext = { registerTool: vi.fn() };
     const env = { document: { modelContext: mockContext } };
     const handle = registerFactoryWebMcpTools({ getWorld, env });
     
     expect(handle.detected).toBe(true);
-    expect(handle.registeredTools).toHaveLength(11);
+    expect(handle.registeredTools).toHaveLength(13);
     expect(handle.registeredTools).toEqual(ALL_TOOL_NAMES);
-    expect(mockContext.registerTool).toHaveBeenCalledTimes(11);
+    expect(mockContext.registerTool).toHaveBeenCalledTimes(13);
   });
 
   it("should be a safe no-op when detection.context is absent", () => {
@@ -216,5 +219,39 @@ describe("registerFactoryWebMcpTools", () => {
     const failedLog = logs.find((l) => l.toolName === "unlock_tech");
     expect(failedLog).toBeDefined();
     expect(failedLog?.success).toBe(false);
+    expect(failedLog?.error).toBeTruthy();
+  });
+
+  it("should populate entry.error on failure and fire onToolExecuted callback for invokeTool & registerTool", async () => {
+    const onToolExecuted = vi.fn();
+    let registeredPlaceHandler: ((input: Record<string, unknown>) => unknown) | undefined;
+    const mockContext: ModelContextLike = {
+      registerTool: vi.fn((tool: ModelContextToolDefinition) => {
+        if (tool.name === "place_building") {
+          registeredPlaceHandler = tool.execute;
+        }
+      }),
+    };
+    const handle = registerFactoryWebMcpTools({
+      getWorld,
+      env: { document: { modelContext: mockContext } },
+      onToolExecuted,
+    });
+
+    await handle.invokeTool("place_building", { x: 31, y: 31, type: "miner", direction: "N" });
+    expect(onToolExecuted).toHaveBeenCalledTimes(1);
+    expect(onToolExecuted.mock.calls[0]![0]).toMatchObject({
+      toolName: "place_building",
+      success: false,
+      error: expect.any(String),
+    });
+
+    expect(registeredPlaceHandler).toBeDefined();
+    await registeredPlaceHandler!({ x: 10, y: 10, type: "belt", direction: "E" });
+    expect(onToolExecuted).toHaveBeenCalledTimes(2);
+    expect(onToolExecuted.mock.calls[1]![0]).toMatchObject({
+      toolName: "place_building",
+      success: true,
+    });
   });
 });

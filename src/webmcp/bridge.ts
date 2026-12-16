@@ -2,8 +2,13 @@
 // Pure TypeScript - ZERO Phaser dependencies
 
 import type { WorldState } from "../sim/types";
-import type { ModelContextLike } from "./types";
-import type { WebMcpDetectionResult, ToolCallLogEntry, ToolCallLogListener, WebMcpHandle } from "./types";
+import type {
+  ModelContextLike,
+  WebMcpDetectionResult,
+  ToolCallLogEntry,
+  ToolCallLogListener,
+  WebMcpHandle,
+} from "./types";
 import { TOOL_SCHEMAS, ALL_TOOL_NAMES } from "./schemas";
 import { createReadToolHandlers } from "./readTools";
 import { createBuildToolHandlers } from "./buildTools";
@@ -19,13 +24,13 @@ export function detectModelContext(
   const doc = env?.document ?? (globalThis as unknown as { document?: { modelContext?: ModelContextLike } }).document;
   const nav = env?.navigator ?? (globalThis as unknown as { navigator?: { modelContext?: ModelContextLike } }).navigator;
 
-  // Check document.modelContext first
-  if (doc && doc.modelContext) {
+  // Check document.modelContext first (must implement registerTool function)
+  if (doc?.modelContext && typeof doc.modelContext.registerTool === "function") {
     return { detected: true, source: "document.modelContext", context: doc.modelContext };
   }
 
-  // Fallback to navigator.modelContext
-  if (nav && nav.modelContext) {
+  // Fallback to navigator.modelContext (must implement registerTool function)
+  if (nav?.modelContext && typeof nav.modelContext.registerTool === "function") {
     return { detected: true, source: "navigator.modelContext", context: nav.modelContext };
   }
 
@@ -76,10 +81,11 @@ export class RingBufferLogHistory {
 export function registerFactoryWebMcpTools(options: {
   getWorld: () => WorldState;
   onWorldMutated?: () => void;
+  onToolExecuted?: (entry: ToolCallLogEntry) => void;
   maxLogEntries?: number;
   env?: { document?: { modelContext?: ModelContextLike }; navigator?: { modelContext?: ModelContextLike } };
 }): WebMcpHandle {
-  const { getWorld, onWorldMutated, maxLogEntries = 50, env } = options;
+  const { getWorld, onWorldMutated, onToolExecuted, maxLogEntries = 50, env } = options;
 
   // Detect model context
   const detection = detectModelContext(env);
@@ -98,6 +104,75 @@ export function registerFactoryWebMcpTools(options: {
   // Track log ID
   let logId = 0;
 
+  const executeAndLog = (toolName: string, input: Record<string, unknown>): unknown => {
+    const handler = allHandlers[toolName];
+    if (!handler) {
+      throw new Error(`Unknown tool: ${toolName}`);
+    }
+
+    const start = performance.now();
+    try {
+      const result = handler(input);
+      const durationMs = performance.now() - start;
+
+      // Check if result is ActionResult with success: false
+      const isSuccess =
+        result !== null && typeof result === "object" && "success" in result
+          ? (result as { success: boolean }).success === true
+          : true;
+
+      let entry: ToolCallLogEntry;
+      if (isSuccess) {
+        const serialized = JSON.stringify(result);
+        entry = {
+          id: logId++,
+          timestamp: new Date().toISOString(),
+          toolName,
+          input,
+          success: true,
+          durationMs,
+          resultSummary: (serialized ?? String(result)).slice(0, 200),
+        };
+      } else {
+        const errorObj =
+          result !== null && typeof result === "object" && "error" in result
+            ? (result as { error?: { message?: string; code?: string } }).error
+            : undefined;
+        const errorMessage = errorObj?.message ?? errorObj?.code ?? "Action failed";
+        entry = {
+          id: logId++,
+          timestamp: new Date().toISOString(),
+          toolName,
+          input,
+          success: false,
+          durationMs,
+          resultSummary: errorMessage.slice(0, 200),
+          error: errorMessage,
+        };
+      }
+
+      history.push(entry);
+      onToolExecuted?.(entry);
+      return result;
+    } catch (error) {
+      const durationMs = performance.now() - start;
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      const entry: ToolCallLogEntry = {
+        id: logId++,
+        timestamp: new Date().toISOString(),
+        toolName,
+        input,
+        success: false,
+        durationMs,
+        resultSummary: errorMessage.slice(0, 200),
+        error: errorMessage,
+      };
+      history.push(entry);
+      onToolExecuted?.(entry);
+      throw error;
+    }
+  };
+
   // Register tools with model context if available
   const registeredTools: string[] = [];
   if (detection.detected && detection.context) {
@@ -108,48 +183,10 @@ export function registerFactoryWebMcpTools(options: {
         description: schema.description,
         inputSchema: schema.inputSchema,
         execute: async (input: Record<string, unknown>) => {
-          const handler = allHandlers[toolName];
-          if (!handler) {
+          if (!allHandlers[toolName]) {
             throw new Error(`No handler found for tool: ${toolName}`);
           }
-          const start = performance.now();
-          try {
-            const result = handler(input);
-            const durationMs = performance.now() - start;
-            
-            // Check if result is ActionResult with success: false
-            const isSuccess = result && typeof result === "object" && "success" in result 
-              ? (result as { success: boolean }).success === true
-              : true;
-            
-            const entry: ToolCallLogEntry = {
-              id: logId++,
-              timestamp: new Date().toISOString(),
-              toolName,
-              input,
-              success: isSuccess,
-              durationMs,
-              resultSummary: isSuccess 
-                ? JSON.stringify(result).slice(0, 200)
-                : JSON.stringify(result).slice(0, 200),
-            };
-            history.push(entry);
-            return result;
-          } catch (error) {
-            const durationMs = performance.now() - start;
-            const entry: ToolCallLogEntry = {
-              id: logId++,
-              timestamp: new Date().toISOString(),
-              toolName,
-              input,
-              success: false,
-              durationMs,
-              resultSummary: error instanceof Error ? error.message : String(error),
-              error: error instanceof Error ? error.message : String(error),
-            };
-            history.push(entry);
-            throw error;
-          }
+          return executeAndLog(toolName, input);
         },
       });
       registeredTools.push(toolName);
@@ -164,47 +201,7 @@ export function registerFactoryWebMcpTools(options: {
     getLogs: () => history.getEntries(),
     subscribe: (listener: ToolCallLogListener) => history.subscribe(listener),
     invokeTool: async (toolName: string, input: Record<string, unknown> = {}) => {
-      if (!allHandlers[toolName]) {
-        throw new Error(`Unknown tool: ${toolName}`);
-      }
-      const start = performance.now();
-      try {
-        const result = allHandlers[toolName](input);
-        const durationMs = performance.now() - start;
-        
-        // Check if result is ActionResult with success: false
-        const isSuccess = result && typeof result === "object" && "success" in result 
-          ? (result as { success: boolean }).success === true
-          : true;
-        
-        const entry: ToolCallLogEntry = {
-          id: logId++,
-          timestamp: new Date().toISOString(),
-          toolName,
-          input,
-          success: isSuccess,
-          durationMs,
-          resultSummary: isSuccess 
-            ? JSON.stringify(result).slice(0, 200)
-            : JSON.stringify(result).slice(0, 200),
-        };
-        history.push(entry);
-        return result;
-      } catch (error) {
-        const durationMs = performance.now() - start;
-        const entry: ToolCallLogEntry = {
-          id: logId++,
-          timestamp: new Date().toISOString(),
-          toolName,
-          input,
-          success: false,
-          durationMs,
-          resultSummary: error instanceof Error ? error.message : String(error),
-          error: error instanceof Error ? error.message : String(error),
-        };
-        history.push(entry);
-        throw error;
-      }
+      return executeAndLog(toolName, input);
     },
   };
 }

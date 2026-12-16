@@ -458,4 +458,76 @@ describe("createBuildToolHandlers", () => {
       expect(result.error.code).toBe("INVALID_INPUT");
     }
   });
+
+  it("supports rotate_building, repair_all (no-op vs repaired), undergroundMode, filterMaterial: null, and batch_actions atomic: false", () => {
+    const world = createWorld(42);
+    world.unlockedTechs.push("underground_belt", "filter_splitter");
+    let mutatedCount = 0;
+    const handlers = createBuildToolHandlers(() => world, () => { mutatedCount++; });
+
+    // Place underground_belt with explicit undergroundMode "out"
+    const ubRes = handlers.place_building({ x: 10, y: 10, type: "underground_belt", direction: "E", undergroundMode: "out" });
+    expect(ubRes.success).toBe(true);
+    const ubId = world.tiles[10]![10]!.buildingId!;
+    expect(world.buildings[ubId]!.undergroundMode).toBe("out");
+
+    // set_recipe switches undergroundMode to "in"
+    const setUbRes = handlers.set_recipe({ x: 10, y: 10, undergroundMode: "in" });
+    expect(setUbRes.success).toBe(true);
+    expect(world.buildings[ubId]!.undergroundMode).toBe("in");
+
+    // rotate_building rotates explicitly and clockwise when direction omitted
+    const rotRes1 = handlers.rotate_building({ x: 10, y: 10, direction: "S" });
+    expect(rotRes1.success).toBe(true);
+    expect(world.buildings[ubId]!.direction).toBe("S");
+    const rotRes2 = handlers.rotate_building({ x: 10, y: 10 });
+    expect(rotRes2.success).toBe(true);
+    expect(world.buildings[ubId]!.direction).toBe("W");
+
+    // filter_splitter set_recipe with filterMaterial: null clears filter
+    handlers.place_building({ x: 12, y: 10, type: "filter_splitter", direction: "E", filterMaterial: "slag" });
+    const fsId = world.tiles[10]![12]!.buildingId!;
+    expect(world.buildings[fsId]!.filterMaterial).toBe("slag");
+    const clearRes = handlers.set_recipe({ x: 12, y: 10, filterMaterial: null });
+    expect(clearRes.success).toBe(true);
+    expect(world.buildings[fsId]!.filterMaterial).toBeUndefined();
+
+    // repair_all with 0 faulted does NOT increment webmcpActionCount or fire onWorldMutated
+    const countBeforeNoop = world.webmcpActionCount ?? 0;
+    const mutatedBeforeNoop = mutatedCount;
+    const noopRepair = handlers.repair_all({});
+    expect(noopRepair.success).toBe(true);
+    expect(world.webmcpActionCount).toBe(countBeforeNoop);
+    expect(mutatedCount).toBe(mutatedBeforeNoop);
+
+    // Fault a building and run repair_all -> increments count & fires onWorldMutated
+    world.buildings[ubId]!.faulted = true;
+    const realRepair = handlers.repair_all({});
+    expect(realRepair.success).toBe(true);
+    expect(world.buildings[ubId]!.faulted).toBe(false);
+    expect(world.webmcpActionCount).toBe(countBeforeNoop + 1);
+    expect(mutatedCount).toBe(mutatedBeforeNoop + 1);
+
+    // batch_actions with atomic: false partial success + rotate_building & unlock_tech
+    world.researchPoints = 200;
+    const mutatedBeforeBatch = mutatedCount;
+    const partialRes = handlers.batch_actions({
+      atomic: false,
+      actions: [
+        { kind: "place_building", input: { x: 14, y: 10, type: "belt", direction: "E" } },
+        { kind: "rotate_building", input: { x: 14, y: 10, direction: "N" } },
+        { kind: "place_building", input: { x: 31, y: 31, type: "belt", direction: "E" } }, // fails OCCUPIED
+        { kind: "unlock_tech", input: { techId: "sensor" } },
+      ],
+    });
+    expect(partialRes.success).toBe(false);
+    expect(mutatedCount).toBe(mutatedBeforeBatch + 1);
+    expect(world.buildings[world.tiles[10]![14]!.buildingId!]!.direction).toBe("N");
+    expect(world.unlockedTechs).toContain("sensor");
+    if (!partialRes.success) {
+      expect(partialRes.error.code).toBe("BATCH_FAILED");
+      expect((partialRes.error.details as { succeededCount?: number; failedCount?: number }).succeededCount).toBe(3);
+      expect((partialRes.error.details as { succeededCount?: number; failedCount?: number }).failedCount).toBe(1);
+    }
+  });
 });

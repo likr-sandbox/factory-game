@@ -1,8 +1,6 @@
 // WebMCP type definitions for factory game simulation
 // Pure TypeScript - ZERO Phaser dependencies
 
-import type { Direction, BuildingType, MaterialId, RecipeId } from "../sim/types";
-
 // ============================================================================
 // Tool Name Types
 // ============================================================================
@@ -19,6 +17,8 @@ export type MutateToolName =
   | "place_belt_line"
   | "remove_area"
   | "set_recipe"
+  | "rotate_building"
+  | "repair_all"
   | "batch_actions"
   | "unlock_tech";
 

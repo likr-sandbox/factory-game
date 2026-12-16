@@ -185,6 +185,32 @@ describe("createReadToolHandlers", () => {
       expect(() => handlers.find_resources({ limit: 0 } as Record<string, unknown>)).toThrow(/positive integer/);
       expect(() => handlers.find_resources({ limit: -5 } as Record<string, unknown>)).toThrow(/positive integer/);
     });
+
+    it("rejects non-ore material names and aggregates clusters with groupByCluster: true", () => {
+      expect(() => handlers.find_resources({ material: "iron_plate" })).toThrow();
+      expect(() => handlers.find_resources({ groupByCluster: "yes" as unknown as boolean })).toThrow();
+
+      const clusters = handlers.find_resources({ groupByCluster: true }) as Array<{
+        clusterId: string;
+        material: string;
+        tileCount: number;
+        totalRemaining: number;
+        center: { x: number; y: number };
+        nearestTile: { x: number; y: number };
+        distanceManhattan: number;
+        distanceEuclidean: number;
+      }>;
+      expect(clusters.length).toBe(14); // 14 world resource clusters
+      for (let i = 1; i < clusters.length; i++) {
+        expect(clusters[i]!.distanceManhattan).toBeGreaterThanOrEqual(clusters[i - 1]!.distanceManhattan);
+      }
+      expect(clusters[0]!.tileCount).toBeGreaterThan(1);
+      expect(clusters[0]!.totalRemaining).toBeGreaterThan(0);
+      expect(typeof clusters[0]!.nearestTile.x).toBe("number");
+
+      const limited = handlers.find_resources({ groupByCluster: true, material: "coal", limit: 2 }) as unknown[];
+      expect(limited.length).toBeLessThanOrEqual(2);
+    });
   });
 
   describe("list_recipes", () => {
@@ -282,6 +308,27 @@ describe("createReadToolHandlers", () => {
       
       expect(allRecipes.length).toBe(explicitAll.length);
       expect(allRecipes.length).toBeGreaterThan(0);
+    });
+
+    it("enriches recipes with slagChance, inputsPerMin, outputsPerMin, and highLoad", () => {
+      const recipes = handlers.list_recipes({}) as Array<{
+        id: string;
+        slagChance: number;
+        inputsPerMin: Record<string, number>;
+        outputsPerMin: Record<string, number>;
+        highLoad: boolean;
+      }>;
+
+      const ironPlate = recipes.find((r) => r.id === "iron_plate")!;
+      expect(ironPlate.slagChance).toBe(0);
+      expect(ironPlate.highLoad).toBe(false);
+      expect(ironPlate.inputsPerMin.iron_ore).toBe(120); // 2 * 3600/60
+      expect(ironPlate.outputsPerMin.iron_plate).toBe(60);
+
+      const steelPlate = recipes.find((r) => r.id === "steel_plate")!;
+      expect(steelPlate.slagChance).toBe(0.25);
+      expect(steelPlate.highLoad).toBe(true);
+      expect(steelPlate.outputsPerMin.steel_plate).toBe(30); // 1 * 3600/120
     });
   });
 
