@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { createWorld } from "../../src/sim/world";
 import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, batchActions, unlockTechAction, repairAllBuildings } from "../../src/sim/actions";
 import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, type TechId } from "../../src/sim/progression";
+import { grantTestStockpile } from "../helpers";
 import type { WorldState, Direction, BatchActionItem, ActionResult, ActionResultSuccess, ActionResultFailure, BuildingState } from "../../src/sim/types";
 
 interface RemoveAreaChanges { removedCount: number; }
@@ -102,8 +103,10 @@ describe("placeBuilding", () => {
   });
 
   it("should succeed when placing smelter with unlocked recipe after tech unlock", () => {
-    // Unlock advanced_smelting tech
-    world.researchPoints = 200;
+    // Unlock filter_splitter & advanced_smelting (requires iron_gear: 20 delivery)
+    world.researchPoints = 400;
+    world.delivered = { iron_gear: 20 };
+    expect(unlockTech(world, "filter_splitter")).toBe(true);
     const unlockResult = unlockTech(world, "advanced_smelting");
     expect(unlockResult).toBe(true);
     
@@ -339,8 +342,10 @@ describe("setRecipe", () => {
   });
 
   it("should succeed when setting unlocked recipe after tech unlock", () => {
-    // Unlock advanced_smelting first
-    world.researchPoints = 200;
+    // Unlock filter_splitter + advanced_smelting first
+    world.researchPoints = 400;
+    world.delivered = { iron_gear: 20 };
+    expect(unlockTech(world, "filter_splitter")).toBe(true);
     const unlockResult = unlockTech(world, "advanced_smelting");
     expect(unlockResult).toBe(true);
     
@@ -415,8 +420,10 @@ describe("setRecipe", () => {
   });
 
   it("should reset craftProgress and strip incompatible inputBuffer items on recipe change", () => {
-    world.researchPoints = 200;
-    unlockTech(world, "advanced_smelting");
+    world.researchPoints = 400;
+    world.delivered = { iron_gear: 20 };
+    expect(unlockTech(world, "filter_splitter")).toBe(true);
+    expect(unlockTech(world, "advanced_smelting")).toBe(true);
     const p = placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" });
     const s = getSuccessResult(p);
     const smelter = world.buildings[s.buildingId!]!;
@@ -640,22 +647,24 @@ describe("batchActions", () => {
 
 describe("unlockTechAction", () => {
   let world: WorldState;
-  beforeEach(() => { world = createWorld(42); });
+  beforeEach(() => { world = createWorld(42); grantTestStockpile(world); });
 
   it("should successfully unlock a tech with sufficient points", () => {
-    world.researchPoints = 400;
-    // First unlock advanced_smelting (prerequisite for electronics)
+    world.researchPoints = 1000;
+    world.unlockedTechs = ["filter_splitter"];
+    world.delivered = { iron_gear: 20, steel_plate: 10, silicon_wafer: 10 };
+    // First unlock advanced_smelting (cost 240, prerequisite for electronics)
     const prereqResult = unlockTechAction(world, "advanced_smelting");
     expect(prereqResult.success).toBe(true);
-    expect(world.researchPoints).toBe(250); // 400 - 150
+    expect(world.researchPoints).toBe(760); // 1000 - 240
     
-    // Now unlock electronics
+    // Now unlock electronics (cost 460)
     const result = unlockTechAction(world, "electronics");
     expect(result.success).toBe(true);
     const success = getSuccessResult(result);
     expect(success.changes).toEqual({ unlockedTech: "electronics" });
     expect(world.unlockedTechs).toContain("electronics");
-    expect(world.researchPoints).toBe(30); // 250 - 220 cost
+    expect(world.researchPoints).toBe(300); // 760 - 460
   });
 
   it("should fail with INSUFFICIENT_POINTS when not enough research points", () => {
@@ -677,21 +686,37 @@ describe("unlockTechAction", () => {
     expect((failure.error.details as { techId?: string; missingPrerequisites?: TechId[] }).missingPrerequisites).toContain("filter_splitter");
   });
 
+  it("should fail with DELIVERY_GATE_NOT_MET with structured details when required deliveries are unmet", () => {
+    world.researchPoints = 1000;
+    world.unlockedTechs = ["filter_splitter"];
+    world.delivered = { iron_gear: 5 }; // needs 20
+
+    const result = unlockTechAction(world, "advanced_smelting");
+    expect(result.success).toBe(false);
+    const failure = getFailureResult(result);
+    expect(failure.error.code).toBe("DELIVERY_GATE_NOT_MET");
+    expect(failure.error.details).toEqual({
+      techId: "advanced_smelting",
+      missingDeliveries: [{ material: "iron_gear", required: 20, delivered: 5 }],
+    });
+    expect(world.researchPoints).toBe(1000);
+  });
+
   it("should succeed after unlocking prerequisites first", () => {
-    // recycler requires filter_splitter (cost: 60), then recycler costs 100
-    world.researchPoints = 200;
+    // recycler requires filter_splitter (cost: 80), then recycler costs 140
+    world.researchPoints = 300;
     
     // First unlock filter_splitter (no prerequisites)
     const prereqResult = unlockTechAction(world, "filter_splitter");
     expect(prereqResult.success).toBe(true);
-    expect(world.researchPoints).toBe(140); // 200 - 60
+    expect(world.researchPoints).toBe(220); // 300 - 80
     
     // Now recycler should work
     const result = unlockTechAction(world, "recycler");
     expect(result.success).toBe(true);
     const success = getSuccessResult(result);
     expect(success.changes).toEqual({ unlockedTech: "recycler" });
-    expect(world.researchPoints).toBe(40); // 140 - 100
+    expect(world.researchPoints).toBe(80); // 220 - 140
   });
 
   it("should fail with PREREQUISITE_NOT_MET for multi-level dependencies", () => {
@@ -706,40 +731,38 @@ describe("unlockTechAction", () => {
     expect((failure.error.details as { missingPrerequisites?: TechId[] }).missingPrerequisites).toContain("electronics");
   });
 
-  it("should succeed after unlocking full prerequisite chain", () => {
-    // automation requires electronics (220) which requires advanced_smelting (150), automation costs 400
-    world.researchPoints = 1000;
-    
-    // Unlock advanced_smelting first (no prerequisites)
-    const r1 = unlockTechAction(world, "advanced_smelting");
-    expect(r1.success).toBe(true);
-    expect(world.researchPoints).toBe(850); // 1000 - 150
-    
-    // Then unlock electronics (requires advanced_smelting)
-    const r2 = unlockTechAction(world, "electronics");
-    expect(r2.success).toBe(true);
-    expect(world.researchPoints).toBe(630); // 850 - 220
-    
-    // Finally unlock automation (requires electronics)
-    const r3 = unlockTechAction(world, "automation");
-    expect(r3.success).toBe(true);
-    expect(world.researchPoints).toBe(230); // 630 - 400
+  it("should succeed after unlocking full prerequisite chain and endless research", () => {
+    // filter_splitter (80) -> advanced_smelting (240) -> electronics (460) -> automation (900)
+    world.researchPoints = 2500;
+    world.delivered = { iron_gear: 20, steel_plate: 10, silicon_wafer: 10, microchip: 10 };
+
+    expect(unlockTechAction(world, "filter_splitter").success).toBe(true); // 2420
+    expect(unlockTechAction(world, "advanced_smelting").success).toBe(true); // 2180
+    expect(unlockTechAction(world, "electronics").success).toBe(true); // 1720
+    const rAuto = unlockTechAction(world, "automation"); // 820
+    expect(rAuto.success).toBe(true);
+    expect(world.researchPoints).toBe(820);
     expect(world.unlockedTechs).toContain("automation");
+
+    // Endless research after automation: level 1 costs 300, level 2 costs 600
+    const e1 = unlockTechAction(world, "endless_mining");
+    expect(e1.success).toBe(true);
+    expect(getSuccessResult(e1).changes).toEqual({ unlockedTech: "endless_mining", level: 1 });
+    expect(world.researchPoints).toBe(520);
+
+    // Insufficient for level 2 (needs 600)
+    const e2Fail = unlockTechAction(world, "endless_mining");
+    expect(e2Fail.success).toBe(false);
+    expect(getFailureResult(e2Fail).error.code).toBe("INSUFFICIENT_POINTS");
   });
 
   it("should allow placing building after unlocking via unlockTechAction", () => {
-    world.researchPoints = 400;
+    world.researchPoints = 1000;
+    world.unlockedTechs = ["filter_splitter"];
+    world.delivered = { iron_gear: 20, steel_plate: 10, silicon_wafer: 10 };
     
-    // Unlock electronics via action (requires advanced_smelting first)
-    // First unlock advanced_smelting (cost: 150)
-    const prereqResult = unlockTechAction(world, "advanced_smelting");
-    expect(prereqResult.success).toBe(true);
-    expect(world.researchPoints).toBe(250); // 400 - 150
-    
-    // Now unlock electronics (cost: 220)
-    const unlockResult = unlockTechAction(world, "electronics");
-    expect(unlockResult.success).toBe(true);
-    expect(world.researchPoints).toBe(30); // 250 - 220
+    expect(unlockTechAction(world, "advanced_smelting").success).toBe(true);
+    expect(unlockTechAction(world, "electronics").success).toBe(true);
     
     // Now should be able to place assembler
     const placeResult = placeBuilding(world, { x: 10, y: 10, type: "assembler", direction: "N", recipeId: "iron_gear" });
@@ -753,11 +776,11 @@ describe("unlockTechAction", () => {
     expect(result.success).toBe(true);
     expect(world.researchPoints).toBe(120);
     
-    // filter_splitter costs 60
+    // filter_splitter costs 80
     world.researchPoints = 150;
     result = unlockTechAction(world, "filter_splitter");
     expect(result.success).toBe(true);
-    expect(world.researchPoints).toBe(90);
+    expect(world.researchPoints).toBe(70);
   });
 
   it("should return ALREADY_UNLOCKED and not deduct RP when unlocking an already-unlocked tech", () => {

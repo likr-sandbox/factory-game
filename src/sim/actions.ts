@@ -1,11 +1,11 @@
 // Symmetric action engine for manual UI and WebMCP
 // Pure headless TypeScript - ZERO imports of Phaser, window, document
 
-import type { WorldState, Tile, BuildingState, ActionResult, ActionError, Direction, MaterialId, RecipeId, UndergroundMode } from "./types";
+import type { WorldState, Tile, BuildingState, ActionResult, ActionError, Direction, MaterialId, RecipeId, UndergroundMode, AnyTechId, EndlessResearchState } from "./types";
 import type { PlaceBuildingInput, PlaceBeltLineInput, RemoveAreaInput, SetRecipeInput, RotateBuildingInput, BatchActionsInput, BatchActionItem } from "./types";
 import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG, UNDERGROUND_RANGE } from "./catalog";
 import { inBounds, getTile, isHubTile, directionDelta } from "./world";
-import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, getMissingPrerequisites, type TechId } from "./progression";
+import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, getMissingPrerequisites, getMissingDeliveries, isEndlessTechId, getEndlessResearchLevel, type TechId } from "./progression";
 
 function hasOwn<T extends object>(obj: T, key: unknown): key is keyof T {
   return typeof key === "string" && Object.prototype.hasOwnProperty.call(obj, key);
@@ -171,6 +171,38 @@ export function placeBuilding(
     resolvedUndergroundMode = undergroundMode ?? inferUndergroundMode(world, x, y, direction);
   }
 
+  // Validate stockpile costs before mutating any world state
+  const cost = BUILDING_CATALOG[type].cost;
+  const required: Partial<Record<MaterialId, number>> = {};
+  const missing: Partial<Record<MaterialId, number>> = {};
+  for (const [mat, amount] of Object.entries(cost)) {
+    if (amount === undefined || amount <= 0) continue;
+    const matId = mat as MaterialId;
+    required[matId] = amount;
+    const available = world.stockpile?.[matId] ?? 0;
+    if (available < amount) {
+      missing[matId] = amount - available;
+    }
+  }
+  if (Object.keys(missing).length > 0) {
+    return {
+      success: false,
+      error: {
+        code: "INSUFFICIENT_RESOURCES",
+        message: `Insufficient resources to place ${type}`,
+        details: { type, required, missing },
+      },
+    };
+  }
+
+  // Deduct construction cost from stockpile
+  world.stockpile ??= {};
+  for (const [mat, amount] of Object.entries(required)) {
+    if (amount === undefined || amount <= 0) continue;
+    const matId = mat as MaterialId;
+    world.stockpile[matId] = (world.stockpile[matId] ?? 0) - amount;
+  }
+
   // Create building state
   const buildingId = `b${world.nextBuildingId++}`;
   const building: BuildingState = {
@@ -195,6 +227,10 @@ export function placeBuilding(
   if (type === "underground_belt") {
     building.undergroundMode = resolvedUndergroundMode;
     building.undergroundTransit = [];
+  }
+
+  if (type === "coal_generator") {
+    building.fuelTicksRemaining = 0;
   }
 
   world.buildings[buildingId] = building;
@@ -302,6 +338,33 @@ export function placeBeltLine(
     }
   }
 
+  // Check if belt is unlocked
+  if (!isBuildingUnlocked(world, "belt")) {
+    return { success: false, error: { code: "TECH_LOCKED", message: `Building type belt is not unlocked`, details: { type: "belt" } } };
+  }
+
+  // Validate stockpile has enough iron_plate for all path tiles before placing any tile
+  const requiredIronPlate = path.length;
+  const availableIronPlate = world.stockpile?.iron_plate ?? 0;
+  if (availableIronPlate < requiredIronPlate) {
+    return {
+      success: false,
+      error: {
+        code: "INSUFFICIENT_RESOURCES",
+        message: `Insufficient resources to place ${path.length} belt tiles`,
+        details: {
+          type: "belt",
+          required: { iron_plate: requiredIronPlate },
+          missing: { iron_plate: requiredIronPlate - availableIronPlate },
+        },
+      },
+    };
+  }
+
+  // Deduct belt line cost from stockpile
+  world.stockpile ??= {};
+  world.stockpile.iron_plate = (world.stockpile.iron_plate ?? 0) - requiredIronPlate;
+
   // All validations passed, now place belts with directions
   for (let i = 0; i < path.length; i++) {
     const { x, y } = path[i]!;
@@ -392,7 +455,18 @@ export function removeArea(
       if (isHubTile(world, tx, ty)) continue;
 
       const building = world.buildings[tile.buildingId];
-      if (!building) continue;
+      if (!building || building.type === "hub") continue;
+
+      // Refund 100% of construction cost
+      const cost = BUILDING_CATALOG[building.type]?.cost;
+      world.stockpile ??= {};
+      if (cost) {
+        for (const [mat, amount] of Object.entries(cost)) {
+          if (amount === undefined || amount <= 0) continue;
+          const matId = mat as MaterialId;
+          world.stockpile[matId] = (world.stockpile[matId] ?? 0) + amount;
+        }
+      }
 
       // Remove the building
       delete world.buildings[tile.buildingId];
@@ -605,7 +679,15 @@ export function batchActions(
   const { actions, atomic = false } = input;
 
   // Snapshot for atomic mode
-  let snapshot: { tiles: Tile[][]; buildings: Record<string, BuildingState>; nextBuildingId: number } | null = null;
+  let snapshot: {
+    tiles: Tile[][];
+    buildings: Record<string, BuildingState>;
+    nextBuildingId: number;
+    stockpile: Partial<Record<MaterialId, number>> | undefined;
+    researchPoints: number | undefined;
+    unlockedTechs: string[];
+    endlessResearch: EndlessResearchState | undefined;
+  } | null = null;
 
   if (atomic) {
     // Deep clone tiles
@@ -629,6 +711,10 @@ export function batchActions(
       tiles: tilesClone,
       buildings: buildingsClone,
       nextBuildingId: world.nextBuildingId,
+      stockpile: world.stockpile ? { ...world.stockpile } : undefined,
+      researchPoints: world.researchPoints,
+      unlockedTechs: [...(world.unlockedTechs || [])],
+      endlessResearch: world.endlessResearch ? { ...world.endlessResearch } : undefined,
     };
   }
 
@@ -659,6 +745,22 @@ export function batchActions(
         world.tiles = snapshot.tiles;
         world.buildings = snapshot.buildings;
         world.nextBuildingId = snapshot.nextBuildingId;
+        if (snapshot.stockpile !== undefined) {
+          world.stockpile = snapshot.stockpile;
+        } else {
+          delete world.stockpile;
+        }
+        if (snapshot.researchPoints !== undefined) {
+          world.researchPoints = snapshot.researchPoints;
+        } else {
+          delete world.researchPoints;
+        }
+        world.unlockedTechs = snapshot.unlockedTechs;
+        if (snapshot.endlessResearch !== undefined) {
+          world.endlessResearch = snapshot.endlessResearch;
+        } else {
+          delete world.endlessResearch;
+        }
       }
       return {
         success: false,
@@ -680,8 +782,44 @@ export function batchActions(
 
 export function unlockTechAction(
   world: WorldState,
-  techId: TechId
+  techId: AnyTechId
 ): ActionResult {
+  // Handle endless research technologies
+  if (typeof techId === "string" && isEndlessTechId(techId)) {
+    const missingPrerequisites = getMissingPrerequisites(world, techId);
+    if (missingPrerequisites.length > 0) {
+      return {
+        success: false,
+        error: {
+          code: "PREREQUISITE_NOT_MET",
+          message: `Tech ${techId} requires prerequisites: ${missingPrerequisites.join(", ")}`,
+          details: { techId, missingPrerequisites },
+        },
+      };
+    }
+
+    const unlocked = unlockTech(world, techId);
+    if (!unlocked) {
+      return {
+        success: false,
+        error: {
+          code: "INSUFFICIENT_POINTS",
+          message: `Insufficient research points to unlock ${techId}`,
+          details: { techId },
+        },
+      };
+    }
+
+    return {
+      success: true,
+      worldTick: world.tick,
+      changes: {
+        unlockedTech: techId,
+        level: getEndlessResearchLevel(world, techId),
+      },
+    };
+  }
+
   // Validate tech exists in TECH_CATALOG
   const tech = hasOwn(TECH_CATALOG, techId) ? TECH_CATALOG[techId] : undefined;
   if (!tech) {
@@ -703,6 +841,19 @@ export function unlockTechAction(
         message: `Tech ${techId} requires prerequisites: ${missingPrerequisites.join(", ")}`, 
         details: { techId, missingPrerequisites } 
       } 
+    };
+  }
+
+  // Check delivery gates
+  const missingDeliveries = getMissingDeliveries(world, techId);
+  if (missingDeliveries.length > 0) {
+    return {
+      success: false,
+      error: {
+        code: "DELIVERY_GATE_NOT_MET",
+        message: `Tech ${techId} requires deliveries: ${missingDeliveries.map(d => `${d.material} (${d.delivered}/${d.required})`).join(", ")}`,
+        details: { techId, missingDeliveries },
+      },
     };
   }
 

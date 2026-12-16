@@ -18,7 +18,7 @@ export function canAcceptFromDirection(target: BuildingState, moveDirection: Dir
   if (target.type === "miner" || target.type === "sensor") {
     return false;
   }
-  if (target.type === "hub") {
+  if (target.type === "hub" || target.type === "coal_generator") {
     return true;
   }
   if (target.type === "underground_belt" && target.undergroundMode === "out") {
@@ -114,6 +114,11 @@ export function canAcceptItem(
     return material === "slag" && countBufferItems(building.inputBuffer) < MAX_OUTPUT_BUFFER;
   }
 
+  // Coal generators only accept coal
+  if (building.type === "coal_generator") {
+    return material === "coal" && countBufferItems(building.inputBuffer) < MAX_OUTPUT_BUFFER;
+  }
+
   // Other buffer buildings check total count
   return countBufferItems(building.inputBuffer) < MAX_OUTPUT_BUFFER;
 }
@@ -161,6 +166,12 @@ export function addItemToBuilding(
   tick?: number
 ): void {
   if (building.type === "miner" || building.type === "sensor" || (building.type === "hub" && material === "slag")) {
+    return;
+  }
+  if (building.type === "coal_generator") {
+    if (material === "coal" && countBufferItems(building.inputBuffer) < MAX_OUTPUT_BUFFER) {
+      addToBuffer(building.inputBuffer, material, 1);
+    }
     return;
   }
   if (building.type === "underground_belt" && building.undergroundMode === "out") {
@@ -239,6 +250,24 @@ export function transferItem(
   // Recyclers only accept slag (already checked by canAcceptItem)
   if (targetBuilding.type === "recycler") {
     if (material !== "slag") {
+      return 0;
+    }
+    const currentTotal = countBufferItems(targetBuilding.inputBuffer);
+    if (currentTotal >= MAX_OUTPUT_BUFFER) {
+      return 0;
+    }
+    const sourceAmount = sourceBuffer[material] || 0;
+    const actualTransfer = Math.min(maxAmount, sourceAmount, MAX_OUTPUT_BUFFER - currentTotal);
+    if (actualTransfer > 0) {
+      sourceBuffer[material] = sourceAmount - actualTransfer;
+      addToBuffer(targetBuilding.inputBuffer, material, actualTransfer);
+    }
+    return actualTransfer;
+  }
+
+  // Coal generators only accept coal
+  if (targetBuilding.type === "coal_generator") {
+    if (material !== "coal") {
       return 0;
     }
     const currentTotal = countBufferItems(targetBuilding.inputBuffer);

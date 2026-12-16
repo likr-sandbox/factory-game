@@ -39,6 +39,7 @@ export type BuildingType =
   | "assembler"
   | "recycler"
   | "sensor"
+  | "coal_generator"
   | "hub";
 
 export type RecipeId =
@@ -56,6 +57,24 @@ export type RecipeId =
 
 export type TechId = "filter_splitter" | "underground_belt" | "sensor"
   | "recycler" | "high_efficiency" | "advanced_smelting" | "electronics" | "automation";
+
+export type EndlessTechId = "endless_mining" | "endless_crafting";
+export type AnyTechId = TechId | EndlessTechId;
+
+export type EndgameRank = "none" | "bronze" | "silver" | "gold";
+
+export interface PowerGridState {
+  supplyKw: number;
+  demandKw: number;
+  powerRatio: number;
+  generatorCount: number;
+  activeGeneratorCount: number;
+}
+
+export interface EndlessResearchState {
+  miningLevel: number;
+  craftingLevel: number;
+}
 
 // ============================================================================
 // Core Data Structures
@@ -115,6 +134,7 @@ export interface BuildingState {
   lastSentTick?: number;
   undergroundMode?: UndergroundMode;
   undergroundTransit?: UndergroundTransitItem[];
+  fuelTicksRemaining?: number;
 }
 
 export interface Tile {
@@ -155,6 +175,13 @@ export interface WorldState {
   nextQuestId?: number;
   // SPM (Science Per Minute) tracking
   spm?: Partial<Record<string, number>>;
+  // Phase 2 economy, power, endless research, and progression counters
+  stockpile?: Partial<Record<MaterialId, number>>;
+  power?: PowerGridState;
+  endlessResearch?: EndlessResearchState;
+  webmcpActionCount?: number;
+  undergroundMovedTotal?: number;
+  recycledSlagTotal?: number;
 }
 
 // ============================================================================

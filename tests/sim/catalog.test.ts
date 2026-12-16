@@ -60,11 +60,11 @@ describe("Material Catalog", () => {
 describe("Building Catalog", () => {
   const buildingTypes: BuildingType[] = [
     "miner", "belt", "splitter", "filter_splitter", "underground_belt",
-    "smelter", "assembler", "recycler", "sensor", "hub",
+    "smelter", "assembler", "recycler", "sensor", "coal_generator", "hub",
   ];
 
-  it("should have all 10 building types", () => {
-    expect(Object.keys(BUILDING_CATALOG).length).toBe(10);
+  it("should have all 11 building types", () => {
+    expect(Object.keys(BUILDING_CATALOG).length).toBe(11);
     for (const type of buildingTypes) {
       expect(BUILDING_CATALOG[type]).toBeDefined();
     }
@@ -98,6 +98,7 @@ describe("Building Catalog", () => {
     expect(BUILDING_CATALOG.splitter.unlockedByDefault).toBe(true);
     expect(BUILDING_CATALOG.smelter.unlockedByDefault).toBe(true);
     expect(BUILDING_CATALOG.assembler.unlockedByDefault).toBe(true);
+    expect(BUILDING_CATALOG.coal_generator.unlockedByDefault).toBe(true);
   });
 
   it("should have tech-gated buildings locked by default", () => {
@@ -340,15 +341,17 @@ describe("Tech Catalog", () => {
     }
   });
 
-  it("should have correct costs matching specification", () => {
-    expect(TECH_CATALOG["filter_splitter"]!.cost).toBe(60);
+  it("should have correct costs matching specification (2,200 RP total)", () => {
+    expect(TECH_CATALOG["filter_splitter"]!.cost).toBe(80);
     expect(TECH_CATALOG["underground_belt"]!.cost).toBe(80);
-    expect(TECH_CATALOG["sensor"]!.cost).toBe(80);
-    expect(TECH_CATALOG["recycler"]!.cost).toBe(100);
-    expect(TECH_CATALOG["high_efficiency"]!.cost).toBe(120);
-    expect(TECH_CATALOG["advanced_smelting"]!.cost).toBe(150);
-    expect(TECH_CATALOG["electronics"]!.cost).toBe(220);
-    expect(TECH_CATALOG["automation"]!.cost).toBe(400);
+    expect(TECH_CATALOG["sensor"]!.cost).toBe(100);
+    expect(TECH_CATALOG["recycler"]!.cost).toBe(140);
+    expect(TECH_CATALOG["high_efficiency"]!.cost).toBe(200);
+    expect(TECH_CATALOG["advanced_smelting"]!.cost).toBe(240);
+    expect(TECH_CATALOG["electronics"]!.cost).toBe(460);
+    expect(TECH_CATALOG["automation"]!.cost).toBe(900);
+    const total = Object.values(TECH_CATALOG).reduce((s, t) => s + t.cost, 0);
+    expect(total).toBe(2200);
   });
 
   it("should have correct prerequisites for each tech", () => {
@@ -356,8 +359,8 @@ describe("Tech Catalog", () => {
     expect(TECH_CATALOG["underground_belt"]!.prerequisites).toEqual([]);
     expect(TECH_CATALOG["sensor"]!.prerequisites).toEqual([]);
     expect(TECH_CATALOG["recycler"]!.prerequisites).toEqual(["filter_splitter"]);
-    expect(TECH_CATALOG["high_efficiency"]!.prerequisites).toEqual(["filter_splitter"]);
-    expect(TECH_CATALOG["advanced_smelting"]!.prerequisites).toEqual([]);
+    expect(TECH_CATALOG["high_efficiency"]!.prerequisites).toEqual(["filter_splitter", "recycler"]);
+    expect(TECH_CATALOG["advanced_smelting"]!.prerequisites).toEqual(["filter_splitter"]);
     expect(TECH_CATALOG["electronics"]!.prerequisites).toEqual(["advanced_smelting"]);
     expect(TECH_CATALOG["automation"]!.prerequisites).toEqual(["electronics"]);
   });
@@ -747,14 +750,17 @@ describe("Research Points Value Verification", () => {
 
   it("should have higher RP values for more advanced materials", () => {
     // automation_module should have highest RP value
-    expect(RESEARCH_POINTS["automation_module"]).toBe(240);
+    expect(RESEARCH_POINTS["automation_module"]).toBe(320);
     // microchip should be second highest
-    expect(RESEARCH_POINTS["microchip"]).toBe(75);
+    expect(RESEARCH_POINTS["microchip"]).toBe(70);
     // circuit_board should be higher than basic materials
-    expect(RESEARCH_POINTS["circuit_board"]).toBe(24);
+    expect(RESEARCH_POINTS["circuit_board"]).toBe(20);
     // Basic materials should have lower values
-    expect(RESEARCH_POINTS["iron_plate"]).toBe(2);
-    expect(RESEARCH_POINTS["copper_plate"]).toBe(2);
-    expect(RESEARCH_POINTS["copper_wire"]).toBe(2);
+    expect(RESEARCH_POINTS["iron_plate"]).toBe(1);
+    expect(RESEARCH_POINTS["copper_plate"]).toBe(1);
+    expect(RESEARCH_POINTS["copper_wire"]).toBe(1);
+    expect(RESEARCH_POINTS["iron_gear"]).toBe(4);
+    expect(RESEARCH_POINTS["steel_plate"]).toBe(10);
+    expect(RESEARCH_POINTS["silicon_wafer"]).toBe(8);
   });
 });

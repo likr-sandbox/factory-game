@@ -3,7 +3,7 @@
 
 import type { WorldState, BuildingState, Tile, Direction, MaterialId, RecipeId } from "./types";
 import { RECIPE_CATALOG, MINING_INTERVAL, BELT_MOVE_INTERVAL, MAX_OUTPUT_BUFFER } from "./catalog";
-import { directionDelta, oppositeDirection, inBounds, nextRandom } from "./world";
+import { directionDelta, inBounds, nextRandom } from "./world";
 import {
   processFilterSplitters,
   processRecyclers,
@@ -13,7 +13,16 @@ import {
   updateReliabilityAndOverload,
   type UndergroundPair,
 } from "./reliability";
-import { awardResearchPoints, getCurrentTutorialStep, completeTutorialStep, getTutorialStepsForPhase, type TutorialPhase } from "./progression";
+import {
+  awardResearchPoints,
+  getCurrentTutorialStep,
+  completeTutorialStep,
+  getTutorialStepsForPhase,
+  getMiningSpeedMultiplier,
+  getCraftingSpeedMultiplier,
+  type TutorialPhase,
+} from "./progression";
+import { processCoalGenerators } from "./power";
 import { updateQuestProgress, processQuests } from "./quests";
 import { updateSpmStats } from "./stats";
 import { TICKS_PER_MINUTE } from "./constants";
@@ -25,6 +34,7 @@ const MAX_DELIVERY_HISTORY_TICKS = TICKS_PER_MINUTE * 10;
  * Process miners on tiles with deposits
  */
 function processMiners(world: WorldState): void {
+  const minerSpeed = Math.max(0.25, world.power?.powerRatio ?? 1) * getMiningSpeedMultiplier(world);
   for (const building of Object.values(world.buildings)) {
     if (building.type !== "miner") continue;
 
@@ -65,33 +75,39 @@ function processMiners(world: WorldState): void {
     // do not advance craftProgress, consume the deposit, or add to the buffer
     if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) continue;
 
-    // Mine at fixed interval using craftProgress as a counter
+    // Mine at power- and endless-research-scaled rate with fractional overflow
     building.idleTicks = 0;
-    building.craftProgress++;
-    if (building.craftProgress < MINING_INTERVAL) continue;
-    building.craftProgress = 0;
+    building.craftProgress += minerSpeed;
 
-    const material = tile.deposit.material;
-    tile.deposit.remaining--;
+    while (building.craftProgress >= MINING_INTERVAL) {
+      if (tile.deposit.remaining <= 0 || countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) {
+        building.craftProgress = 0;
+        break;
+      }
+      building.craftProgress -= MINING_INTERVAL;
 
-    // Try to push to output buffer or adjacent building
-    if (inBounds(world, targetX, targetY)) {
-      const targetTile = world.tiles[targetY]![targetX]!;
-      if (targetTile.buildingId) {
-        const targetBuilding = world.buildings[targetTile.buildingId];
-        // Check if target can accept items (belt, splitter, smelter, assembler, hub)
-        if (targetBuilding && canAcceptItem(targetBuilding, material, building.direction)) {
-          addItemToBuilding(targetBuilding, material, world.tick);
+      const material = tile.deposit.material;
+      tile.deposit.remaining--;
+
+      // Try to push to output buffer or adjacent building
+      if (inBounds(world, targetX, targetY)) {
+        const targetTile = world.tiles[targetY]![targetX]!;
+        if (targetTile.buildingId) {
+          const targetBuilding = world.buildings[targetTile.buildingId];
+          // Check if target can accept items (belt, splitter, smelter, assembler, hub)
+          if (targetBuilding && canAcceptItem(targetBuilding, material, building.direction)) {
+            addItemToBuilding(targetBuilding, material, world.tick);
+          } else {
+            // Add to output buffer
+            addToBuffer(building.outputBuffer, material, 1);
+          }
         } else {
-          // Add to output buffer
+          // Empty space - add to output buffer
           addToBuffer(building.outputBuffer, material, 1);
         }
       } else {
-        // Empty space - add to output buffer
         addToBuffer(building.outputBuffer, material, 1);
       }
-    } else {
-      addToBuffer(building.outputBuffer, material, 1);
     }
   }
 }
@@ -100,6 +116,7 @@ function processMiners(world: WorldState): void {
  * Process smelters and assemblers
  */
 function processCraftingBuildings(world: WorldState): void {
+  const craftSpeed = (world.power?.powerRatio ?? 1) * getCraftingSpeedMultiplier(world);
   for (const building of Object.values(world.buildings)) {
     if (building.type !== "smelter" && building.type !== "assembler") continue;
     if (building.faulted) continue; // Skip faulted buildings
@@ -136,10 +153,32 @@ function processCraftingBuildings(world: WorldState): void {
 
     // Advance craft progress
     building.idleTicks = 0;
-    building.craftProgress++;
+    building.craftProgress += craftSpeed;
 
-    // Check if craft is complete
-    if (building.craftProgress >= recipe.craftTicks) {
+    // Complete crafting cycles while craftProgress >= recipe.craftTicks (supporting fractional overflow)
+    while (building.craftProgress >= recipe.craftTicks) {
+      const currentOutputCount = countBufferItems(building.outputBuffer);
+      if (currentOutputCount >= MAX_OUTPUT_BUFFER || currentOutputCount + baseOutputCount > MAX_OUTPUT_BUFFER) {
+        building.craftProgress = 0;
+        break;
+      }
+
+      let hasAllInputs = true;
+      for (const [mat, amount] of Object.entries(inputs)) {
+        const matKey = mat as MaterialId;
+        const available = building.inputBuffer[matKey] || 0;
+        if (available < amount!) {
+          hasAllInputs = false;
+          break;
+        }
+      }
+      if (!hasAllInputs) {
+        building.craftProgress = 0;
+        break;
+      }
+
+      building.craftProgress -= recipe.craftTicks;
+
       // Consume inputs
       for (const [mat, amount] of Object.entries(inputs)) {
         const matKey = mat as MaterialId;
@@ -160,8 +199,6 @@ function processCraftingBuildings(world: WorldState): void {
           addToBuffer(building.outputBuffer, "slag", 1);
         }
       }
-
-      building.craftProgress = 0;
     }
   }
 
@@ -396,6 +433,10 @@ function processHubs(world: WorldState): void {
 
       // Record delivery
       world.delivered[matKey] = (world.delivered[matKey] || 0) + actualAmount;
+      if (matKey !== "slag") {
+        world.stockpile ??= {};
+        world.stockpile[matKey] = (world.stockpile[matKey] || 0) + actualAmount;
+      }
       world.deliveryHistory.push({
         tick: world.tick,
         material: matKey,
@@ -432,7 +473,7 @@ function getValidSplitterOutputs(world: WorldState, building: BuildingState): Di
     const targetTile = world.tiles[primaryTargetY]![primaryTargetX]!;
     if (targetTile.buildingId && targetTile.buildingId !== building.id) {
       const targetBuilding = world.buildings[targetTile.buildingId];
-      if (targetBuilding && !(targetBuilding.type !== "hub" && targetBuilding.direction === oppositeDirection(building.direction))) {
+      if (targetBuilding && canAcceptFromDirection(targetBuilding, building.direction)) {
         outputs.push(building.direction);
       }
     }
@@ -452,7 +493,7 @@ function getValidSplitterOutputs(world: WorldState, building: BuildingState): Di
       const targetTile = world.tiles[targetY]![targetX]!;
       if (targetTile.buildingId && targetTile.buildingId !== building.id) {
         const targetBuilding = world.buildings[targetTile.buildingId];
-        if (targetBuilding && !(targetBuilding.type !== "hub" && targetBuilding.direction === oppositeDirection(dir))) {
+        if (targetBuilding && canAcceptFromDirection(targetBuilding, dir)) {
           outputs.push(dir);
         }
       }
@@ -499,6 +540,9 @@ function pruneDeliveryHistory(world: WorldState): void {
  */
 export function stepTick(world: WorldState): void {
   world.tick++;
+
+  // 0. Process coal generators and compute global power grid
+  processCoalGenerators(world);
 
   // 1. Process miners
   processMiners(world);

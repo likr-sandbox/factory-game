@@ -15,6 +15,17 @@ export const MAX_OUTPUT_BUFFER = 10;
 export const MIN_INPUT_BUFFER_PER_MATERIAL = 6;
 export const INPUT_BUFFER_MULTIPLIER = 3;
 
+export const INITIAL_STOCKPILE: Partial<Record<MaterialId, number>> = {
+  iron_plate: 80,
+  copper_plate: 30,
+  iron_gear: 16,
+  copper_wire: 16,
+};
+export const COAL_FUEL_TICKS = 240;
+export const HUB_POWER_SUPPLY_KW = 100;
+export const COAL_GENERATOR_POWER_SUPPLY_KW = 150;
+export const ENDLESS_RESEARCH_BASE_COST = 300;
+
 // ============================================================================
 // Material Catalog
 // ============================================================================
@@ -52,19 +63,21 @@ export interface BuildingEntry {
   width: number;
   height: number;
   unlockedByDefault: boolean;
+  cost: Partial<Record<MaterialId, number>>;
 }
 
 export const BUILDING_CATALOG: Record<BuildingType, BuildingEntry> = {
-  miner: { type: "miner", nameJa: "採掘ドリル", width: 1, height: 1, unlockedByDefault: true },
-  belt: { type: "belt", nameJa: "コンベアベルト", width: 1, height: 1, unlockedByDefault: true },
-  splitter: { type: "splitter", nameJa: "分配機", width: 1, height: 1, unlockedByDefault: true },
-  filter_splitter: { type: "filter_splitter", nameJa: "フィルター分配機", width: 1, height: 1, unlockedByDefault: false },
-  underground_belt: { type: "underground_belt", nameJa: "交差ブリッジ", width: 1, height: 1, unlockedByDefault: false },
-  smelter: { type: "smelter", nameJa: "溶鉱炉", width: 1, height: 1, unlockedByDefault: true },
-  assembler: { type: "assembler", nameJa: "組立機", width: 1, height: 1, unlockedByDefault: true },
-  recycler: { type: "recycler", nameJa: "不純物処理炉", width: 1, height: 1, unlockedByDefault: false },
-  sensor: { type: "sensor", nameJa: "流量・異常センサー", width: 1, height: 1, unlockedByDefault: false },
-  hub: { type: "hub", nameJa: "中枢納品ハブ", width: 2, height: 2, unlockedByDefault: true },
+  miner: { type: "miner", nameJa: "採掘ドリル", width: 1, height: 1, unlockedByDefault: true, cost: { iron_plate: 6, iron_gear: 2 } },
+  belt: { type: "belt", nameJa: "コンベアベルト", width: 1, height: 1, unlockedByDefault: true, cost: { iron_plate: 1 } },
+  splitter: { type: "splitter", nameJa: "分配機", width: 1, height: 1, unlockedByDefault: true, cost: { iron_plate: 4, iron_gear: 2 } },
+  filter_splitter: { type: "filter_splitter", nameJa: "フィルター分配機", width: 1, height: 1, unlockedByDefault: false, cost: { iron_plate: 4, iron_gear: 2, copper_wire: 4 } },
+  underground_belt: { type: "underground_belt", nameJa: "交差ブリッジ", width: 1, height: 1, unlockedByDefault: false, cost: { iron_plate: 6, iron_gear: 2 } },
+  smelter: { type: "smelter", nameJa: "溶鉱炉", width: 1, height: 1, unlockedByDefault: true, cost: { iron_plate: 8 } },
+  assembler: { type: "assembler", nameJa: "組立機", width: 1, height: 1, unlockedByDefault: true, cost: { iron_plate: 8, iron_gear: 4, copper_wire: 4 } },
+  recycler: { type: "recycler", nameJa: "不純物処理炉", width: 1, height: 1, unlockedByDefault: false, cost: { iron_plate: 8, iron_gear: 4, copper_plate: 4 } },
+  sensor: { type: "sensor", nameJa: "流量・異常センサー", width: 1, height: 1, unlockedByDefault: false, cost: { iron_plate: 4, copper_wire: 6 } },
+  coal_generator: { type: "coal_generator", nameJa: "石炭火力発電所", width: 1, height: 1, unlockedByDefault: true, cost: { iron_plate: 10, iron_gear: 4, copper_plate: 4 } },
+  hub: { type: "hub", nameJa: "中枢納品ハブ", width: 2, height: 2, unlockedByDefault: true, cost: {} },
 };
 
 // ============================================================================
@@ -198,6 +211,7 @@ export interface TechEntry {
   description: string;
   cost: number;
   prerequisites: TechId[];
+  requiredDeliveries?: Partial<Record<MaterialId, number>>;
   unlocks: string[]; // building types, recipe ids, or feature flags
 }
 
@@ -206,7 +220,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
     id: "filter_splitter",
     nameJa: "フィルター分配機",
     description: "指定物質を自動選別する分配機をアンロック",
-    cost: 60,
+    cost: 80,
     prerequisites: [],
     unlocks: ["filter_splitter"],
   },
@@ -222,7 +236,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
     id: "sensor",
     nameJa: "流量・異常センサー",
     description: "流量・異常センサーをアンロック",
-    cost: 80,
+    cost: 100,
     prerequisites: [],
     unlocks: ["sensor"],
   },
@@ -230,7 +244,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
     id: "recycler",
     nameJa: "不純物処理炉",
     description: "不純物処理炉（リサイクラー）をアンロック",
-    cost: 100,
+    cost: 140,
     prerequisites: ["filter_splitter"],
     unlocks: ["recycler"],
   },
@@ -238,32 +252,35 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
     id: "high_efficiency",
     nameJa: "高効率製錬",
     description: "高効率鉄板・銅板レシピをアンロック",
-    cost: 120,
-    prerequisites: ["filter_splitter"],
+    cost: 200,
+    prerequisites: ["filter_splitter", "recycler"],
     unlocks: ["iron_plate_high", "copper_plate_high"],
   },
   "advanced_smelting": {
     id: "advanced_smelting",
     nameJa: "高度精錬技術",
     description: "鋼板・シリコンウェハレシピをアンロック",
-    cost: 150,
-    prerequisites: [],
+    cost: 240,
+    prerequisites: ["filter_splitter"],
+    requiredDeliveries: { iron_gear: 20 },
     unlocks: ["steel_plate", "silicon_wafer"],
   },
   "electronics": {
     id: "electronics",
     nameJa: "電子工業",
     description: "電子基板・マイクロチップレシピをアンロック",
-    cost: 220,
+    cost: 460,
     prerequisites: ["advanced_smelting"],
+    requiredDeliveries: { steel_plate: 10, silicon_wafer: 10 },
     unlocks: ["circuit_board", "microchip"],
   },
   "automation": {
     id: "automation",
     nameJa: "自動化研究",
     description: "自動化モジュールレシピをアンロック",
-    cost: 400,
+    cost: 900,
     prerequisites: ["electronics"],
+    requiredDeliveries: { microchip: 10 },
     unlocks: ["automation_module"],
   },
 };
@@ -288,75 +305,75 @@ export const QUEST_CATALOG: Record<string, QuestEntry> = {
   "iron_plate": {
     id: "iron_plate",
     nameJa: "鉄板納品ミッション",
-    description: "鉄板を 15 個ハブに納品しましょう",
+    description: "鉄板を 20 個ハブに納品しましょう",
     phase: 1,
-    deliver: { iron_plate: 15 },
-    rewardPoints: 50,
+    deliver: { iron_plate: 20 },
+    rewardPoints: 30,
   },
   "copper_plate": {
     id: "copper_plate",
     nameJa: "銅板納品ミッション",
-    description: "銅板を 15 個ハブに納品しましょう",
+    description: "銅板を 20 個ハブに納品しましょう",
     phase: 1,
-    deliver: { copper_plate: 15 },
-    rewardPoints: 50,
+    deliver: { copper_plate: 20 },
+    rewardPoints: 30,
   },
   "iron_gear": {
     id: "iron_gear",
     nameJa: "鉄歯車納品ミッション",
-    description: "鉄歯車を 8 個ハブに納品しましょう",
+    description: "鉄歯車を 12 個ハブに納品しましょう",
     phase: 1,
-    deliver: { iron_gear: 8 },
-    rewardPoints: 80,
+    deliver: { iron_gear: 12 },
+    rewardPoints: 55,
   },
   "copper_wire": {
     id: "copper_wire",
     nameJa: "銅線納品ミッション",
-    description: "銅線を 12 個ハブに納品しましょう",
+    description: "銅線を 24 個ハブに納品しましょう",
     phase: 1,
-    deliver: { copper_wire: 12 },
-    rewardPoints: 80,
+    deliver: { copper_wire: 24 },
+    rewardPoints: 40,
   },
   // Phase 2/3: Advanced materials
   "steel_plate": {
     id: "steel_plate",
     nameJa: "鋼板納品ミッション",
-    description: "鋼板を 10 個ハブに納品しましょう",
+    description: "鋼板を 12 個ハブに納品しましょう",
     phase: 2,
-    deliver: { steel_plate: 10 },
-    rewardPoints: 120,
+    deliver: { steel_plate: 12 },
+    rewardPoints: 110,
   },
   "silicon_wafer": {
     id: "silicon_wafer",
     nameJa: "シリコンウェハ納品ミッション",
-    description: "シリコンウェハを 8 個ハブに納品しましょう",
+    description: "シリコンウェハを 12 個ハブに納品しましょう",
     phase: 3,
-    deliver: { silicon_wafer: 8 },
-    rewardPoints: 120,
+    deliver: { silicon_wafer: 12 },
+    rewardPoints: 95,
   },
   "circuit_board": {
     id: "circuit_board",
     nameJa: "電子基板納品ミッション",
-    description: "電子基板を 5 個ハブに納品しましょう",
+    description: "電子基板を 10 個ハブに納品しましょう",
     phase: 3,
-    deliver: { circuit_board: 5 },
-    rewardPoints: 120,
+    deliver: { circuit_board: 10 },
+    rewardPoints: 180,
   },
   // Phase 3/4: Final products
   "microchip": {
     id: "microchip",
     nameJa: "マイクロチップ納品ミッション",
-    description: "マイクロチップを 3 個ハブに納品しましょう",
+    description: "マイクロチップを 6 個ハブに納品しましょう",
     phase: 3,
-    deliver: { microchip: 3 },
-    rewardPoints: 180,
+    deliver: { microchip: 6 },
+    rewardPoints: 300,
   },
   "automation_module": {
     id: "automation_module",
     nameJa: "自動化モジュール納品ミッション",
-    description: "自動化モジュールを 2 個ハブに納品しましょう",
+    description: "自動化モジュールを 4 個ハブに納品しましょう",
     phase: 4,
-    deliver: { automation_module: 2 },
-    rewardPoints: 250,
+    deliver: { automation_module: 4 },
+    rewardPoints: 600,
   },
 };

@@ -2,9 +2,11 @@
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
 import type { WorldState, BuildingState, Direction, MaterialId, BuildingType } from "./types";
-import { directionDelta, oppositeDirection, inBounds, getTile } from "./world";
+import { directionDelta, inBounds, getTile } from "./world";
 import { MAX_OUTPUT_BUFFER, BELT_MOVE_INTERVAL, BELT_CAPACITY, UNDERGROUND_RANGE, RECIPE_CATALOG } from "./catalog";
-import { canAcceptItem, canAcceptBeltItem, addItemToBuilding, addToBuffer, countBufferItems, transferItem } from "./buffers";
+import { canAcceptItem, canAcceptBeltItem, canAcceptFromDirection, addItemToBuilding, addToBuffer, countBufferItems, transferItem } from "./buffers";
+import { SENSOR_MIN_POWER_RATIO } from "./power";
+import { getCraftingSpeedMultiplier } from "./progression";
 
 export const OVERLOAD_THRESHOLD = 10800; // 3 minutes at 60 TPS (45s at 4x)
 export const JAM_ALERT_THRESHOLD = 180; // 3s at 60 TPS
@@ -55,7 +57,7 @@ export function processFilterSplitters(world: WorldState): void {
       if (!tile?.buildingId) return false;
       const adj = world.buildings[tile.buildingId];
       if (!adj) return false;
-      return !(adj.type !== "hub" && adj.direction === oppositeDirection(dir));
+      return canAcceptFromDirection(adj, dir);
     };
 
     const validSideDirs = perpDirs.filter(isValidReceiver);
@@ -186,6 +188,7 @@ export function stepUndergroundOut(
     ) {
       const transit = pairedIn.undergroundTransit!.shift()!;
       exit.beltItems.push({ material: transit.material, movedAtTick: world.tick });
+      world.undergroundMovedTotal = (world.undergroundMovedTotal ?? 0) + 1;
     }
   };
 
@@ -272,6 +275,7 @@ export function processUndergroundBelts(world: WorldState): void {
 
 /** Process recyclers: convert slag into silica_sand over RECYCLER_CRAFT_TICKS. */
 export function processRecyclers(world: WorldState): void {
+  const craftSpeed = (world.power?.powerRatio ?? 1) * getCraftingSpeedMultiplier(world);
   for (const building of Object.values(world.buildings)) {
     if (building.type !== "recycler") continue;
 
@@ -297,13 +301,18 @@ export function processRecyclers(world: WorldState): void {
     if (hasSlag && outputSpace > 0) {
       // Advance craft progress
       building.idleTicks = 0;
-      building.craftProgress++;
-      
-      if (building.craftProgress >= RECYCLER_CRAFT_TICKS) {
+      building.craftProgress += craftSpeed;
+
+      while (building.craftProgress >= RECYCLER_CRAFT_TICKS) {
+        if ((building.inputBuffer.slag || 0) < 1 || countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) {
+          building.craftProgress = 0;
+          break;
+        }
+        building.craftProgress -= RECYCLER_CRAFT_TICKS;
         // Complete craft: consume 1 slag, add 1 silica_sand to output
         building.inputBuffer.slag = (building.inputBuffer.slag || 0) - 1;
         addToBuffer(building.outputBuffer, "silica_sand", 1);
-        building.craftProgress = 0;
+        world.recycledSlagTotal = (world.recycledSlagTotal ?? 0) + 1;
       }
     } else {
       if (outputSpace > 0 && !hasSlag) {
@@ -350,6 +359,9 @@ export function processSensors(world: WorldState): void {
 
 /** Collect sensor alerts from all sensors in the world. */
 export function collectSensorAlerts(world: WorldState): SensorAlert[] {
+  if ((world.power?.powerRatio ?? 1) < SENSOR_MIN_POWER_RATIO) {
+    return [];
+  }
   const alerts: SensorAlert[] = [];
   for (const building of Object.values(world.buildings)) {
     if (building.type !== "sensor") continue;

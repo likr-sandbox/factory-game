@@ -1355,7 +1355,13 @@ describe("Phase 1 D2 Belt 6.0/s Physics & §4.2 Ratios", () => {
     const chip2 = world.buildings[placeBuilding(world, 30, 33, "assembler", "N", "microchip")]!;
     const circuitAsm = world.buildings[placeBuilding(world, 29, 33, "assembler", "N", "circuit_board")]!;
 
+    // Power the factory with 2 fueled coal_generators (+300 kW + 100 kW Hub = 400 kW > ~270 kW demand)
+    const gen1 = world.buildings[placeBuilding(world, 25, 29, "coal_generator", "E")]!;
+    const gen2 = world.buildings[placeBuilding(world, 25, 30, "coal_generator", "E")]!;
+
     for (let t = 0; t < 3600; t++) {
+      gen1.inputBuffer.coal = 5;
+      gen2.inputBuffer.coal = 5;
       steelSmelter.inputBuffer.iron_plate = 10;
       steelSmelter.inputBuffer.coal = 10;
       ironHighSmelter.inputBuffer.iron_ore = 10;

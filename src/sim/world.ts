@@ -4,6 +4,7 @@ export const WORLD_SIZE = 64;
 export const HUB_ORIGIN = { x: 31, y: 31 };
 
 import type { WorldState, Tile, ResourceDeposit, BuildingState, Direction } from "./types";
+import { INITIAL_STOCKPILE, HUB_POWER_SUPPLY_KW } from "./catalog";
 import { generateTieredResources } from "./worldResources";
 
 export function nextRandom(state: number): { value: number; nextState: number } {
@@ -250,5 +251,21 @@ export function createWorld(seed: number = 12345): WorldState {
     nextQuestId: 0,
     // SPM (Science Per Minute) tracking
     spm: {},
+    // Phase 2 economy, power, endless research, and progression counters
+    stockpile: { ...INITIAL_STOCKPILE },
+    power: {
+      supplyKw: HUB_POWER_SUPPLY_KW,
+      demandKw: 0,
+      powerRatio: 1,
+      generatorCount: 0,
+      activeGeneratorCount: 0,
+    },
+    endlessResearch: {
+      miningLevel: 0,
+      craftingLevel: 0,
+    },
+    webmcpActionCount: 0,
+    undergroundMovedTotal: 0,
+    recycledSlagTotal: 0,
   };
 }
