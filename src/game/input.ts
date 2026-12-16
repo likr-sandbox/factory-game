@@ -1,6 +1,6 @@
 // Manual input controller for gameplay tool state and action dispatchers
 import type { WorldState, Direction, BuildingState, RecipeId, MaterialId, ActionResult } from "../sim/types";
-import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding } from "../sim/actions";
+import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, inferUndergroundMode } from "../sim/actions";
 import { isHubTile, getTile, inBounds } from "../sim/world";
 import { RECIPE_CATALOG } from "../sim/catalog";
 import { isRecipeUnlocked, isBuildingUnlocked } from "../sim/progression";
@@ -86,12 +86,17 @@ export function handleTileClick(
     const filter = state.selectedBuilding === "splitter" || state.selectedBuilding === "filter_splitter"
       ? state.selectedFilter ?? undefined
       : undefined;
+    const undergroundMode =
+      state.selectedBuilding === "underground_belt" && Number.isInteger(x) && Number.isInteger(y)
+        ? inferUndergroundMode(world, x, y, state.direction)
+        : undefined;
     return placeBuilding(world, {
       x, y,
       type: state.selectedBuilding,
       direction: state.direction,
       recipeId: recipe,
       filterMaterial: filter,
+      undergroundMode,
     });
   } else if (state.mode === "demolish") {
     return removeArea(world, { x, y, width: 1, height: 1 });

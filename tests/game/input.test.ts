@@ -105,6 +105,46 @@ describe("Input Controller", () => {
       expect(world.buildings[world.tiles[14]![14]!.buildingId!]!.type).toBe("sensor");
     });
 
+    it("should auto-infer undergroundMode for manual underground_belt placement", () => {
+      world.unlockedTechs.push("underground_belt");
+      for (let x = 10; x <= 25; x++) {
+        world.tiles[10]![x]!.terrain = "grass";
+        world.tiles[10]![x]!.deposit = null;
+      }
+
+      // 1) Initial underground_belt defaults to "in"
+      const s = createInputState();
+      s.mode = "place";
+      s.selectedBuilding = "underground_belt";
+      s.direction = "E";
+      expect(handleTileClick(world, s, 10, 10).success).toBe(true);
+      expect(world.buildings[world.tiles[10]![10]!.buildingId!]!.undergroundMode).toBe("in");
+
+      // Place intermediate smelter and rock tile between (10,10) and (14,10)
+      const sm = createInputState();
+      sm.mode = "place";
+      sm.selectedBuilding = "smelter";
+      sm.selectedRecipe = "iron_plate";
+      expect(handleTileClick(world, sm, 11, 10).success).toBe(true);
+      world.tiles[10]![12]!.terrain = "rock";
+
+      // 2) Placed 4 tiles ahead of unpaired "in" across obstacles -> infers "out"
+      expect(handleTileClick(world, s, 14, 10).success).toBe(true);
+      expect(world.buildings[world.tiles[10]![14]!.buildingId!]!.undergroundMode).toBe("out");
+
+      // 3) Placed after an already-paired "out" -> infers "in"
+      expect(handleTileClick(world, s, 16, 10).success).toBe(true);
+      expect(world.buildings[world.tiles[10]![16]!.buildingId!]!.undergroundMode).toBe("in");
+
+      // 4) Placed > 4 tiles ahead (step = 5 from (16,10) -> (21,10)) -> infers "in"
+      expect(handleTileClick(world, s, 21, 10).success).toBe(true);
+      expect(world.buildings[world.tiles[10]![21]!.buildingId!]!.undergroundMode).toBe("in");
+
+      // 5) Placed 1 tile ahead of unpaired "in" at (21,10) -> infers "out"
+      expect(handleTileClick(world, s, 22, 10).success).toBe(true);
+      expect(world.buildings[world.tiles[10]![22]!.buildingId!]!.undergroundMode).toBe("out");
+    });
+
     it("should return TECH_LOCKED error when placing filter_splitter without unlocked tech", () => {
       const freshWorld = createWorld(456);
       const s = createInputState(); s.mode = "place"; s.selectedBuilding = "filter_splitter"; s.direction = "E";
