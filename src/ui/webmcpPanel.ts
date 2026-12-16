@@ -1,20 +1,70 @@
 // WebMCP Panel UI - Pure TypeScript, ZERO Phaser dependencies
-import type { WebMcpHandle } from "../webmcp/types";
+import type { ToolCallLogEntry, WebMcpHandle } from "../webmcp/types";
+
+export interface WebMcpPanelOptions {
+  onJumpToCoord?: (x: number, y: number) => void;
+  onCopySummary?: () => string;
+}
+
+const MAX_LOG_DOM_ENTRIES = 50;
+
+/**
+ * Extract target tile coordinates (x, y) from a tool call's input payload.
+ * Supports x/y, startX/startY, or nested batch_actions entries.
+ */
+export function extractLogCoord(input: unknown): { x: number; y: number } | null {
+  if (!input || typeof input !== "object") {
+    return null;
+  }
+  const obj = input as Record<string, unknown>;
+  if (
+    typeof obj.x === "number" &&
+    Number.isFinite(obj.x) &&
+    typeof obj.y === "number" &&
+    Number.isFinite(obj.y)
+  ) {
+    return { x: obj.x, y: obj.y };
+  }
+  if (
+    typeof obj.startX === "number" &&
+    Number.isFinite(obj.startX) &&
+    typeof obj.startY === "number" &&
+    Number.isFinite(obj.startY)
+  ) {
+    return { x: obj.startX, y: obj.startY };
+  }
+  if (Array.isArray(obj.actions)) {
+    for (const action of obj.actions) {
+      if (action && typeof action === "object" && "input" in action) {
+        const nested = extractLogCoord((action as { input?: unknown }).input);
+        if (nested) {
+          return nested;
+        }
+      }
+    }
+  }
+  return null;
+}
 
 /**
  * Mounts the collapsible Japanese WebMCP status and real-time call log panel.
  * @param container - The container element to mount the panel into
  * @param handle - The WebMCP handle for status and log subscription
+ * @param options - Optional callbacks for coordinate jump and summary copy
  * @returns Unsubscribe/cleanup function
  */
-export function mountWebMcpPanel(container: HTMLElement, handle: WebMcpHandle): () => void {
+export function mountWebMcpPanel(
+  container: HTMLElement,
+  handle: WebMcpHandle,
+  options: WebMcpPanelOptions = {}
+): () => void {
   const doc = container.ownerDocument;
 
   // Create panel wrapper
   const panel = doc.createElement("div");
   panel.className = "webmcp-panel";
 
-  // Header with title and toggle
+  // Header with title, always-visible compact badge, and toggle
   const header = doc.createElement("div");
   header.className = "webmcp-panel-header";
 
@@ -22,59 +72,89 @@ export function mountWebMcpPanel(container: HTMLElement, handle: WebMcpHandle): 
   title.className = "webmcp-panel-title";
   title.textContent = "WebMCP 連携";
 
+  // Compact status badge placed inside header so it stays visible even when collapsed
+  const badge = doc.createElement("span");
+  badge.className = handle.detected
+    ? "webmcp-panel-badge webmcp-panel-badge-compact connected"
+    : "webmcp-panel-badge webmcp-panel-badge-compact manual";
+  badge.textContent = handle.detected ? "接続済み" : "手動";
+  badge.setAttribute("data-connected", handle.detected ? "true" : "false");
+
   const toggleBtn = doc.createElement("button");
   toggleBtn.className = "webmcp-panel-toggle";
-  toggleBtn.textContent = "折りたたみ";
-  toggleBtn.setAttribute("aria-expanded", "true");
+  toggleBtn.textContent = "展開";
+  toggleBtn.setAttribute("aria-expanded", "false");
 
   header.appendChild(title);
+  header.appendChild(badge);
   header.appendChild(toggleBtn);
   panel.appendChild(header);
 
-  // Content area (status + log list)
+  // Content area (status + copy button + log list)
   const content = doc.createElement("div");
   content.className = "webmcp-panel-content";
-
-  // Compact status badge for collapsed/mobile view (space-saving)
-  const badge = doc.createElement("span");
-  badge.className = "webmcp-panel-badge webmcp-panel-badge-compact";
-  badge.textContent = handle.detected ? "接続済み" : "手動";
 
   // Status text (full description shown when expanded)
   const status = doc.createElement("div");
   status.className = "webmcp-panel-status";
   updateStatus();
 
+  // Copy factory summary button
+  const copySummaryBtn = doc.createElement("button");
+  copySummaryBtn.className = "webmcp-copy-summary-btn";
+  copySummaryBtn.setAttribute("type", "button");
+  copySummaryBtn.textContent = "工場状況サマリーをコピー";
+  copySummaryBtn.addEventListener("click", () => {
+    const summaryText = options.onCopySummary?.();
+    if (typeof summaryText !== "string") {
+      return;
+    }
+    copySummaryBtn.setAttribute("data-copied", "true");
+    try {
+      const nav =
+        typeof navigator !== "undefined"
+          ? navigator
+          : (globalThis as { navigator?: Navigator }).navigator;
+      const writePromise = nav?.clipboard?.writeText?.(summaryText);
+      if (writePromise && typeof (writePromise as Promise<void>).catch === "function") {
+        void (writePromise as Promise<void>).catch(() => {});
+      }
+    } catch {
+      // Safe no-op in headless or restricted clipboard environments
+    }
+  });
+
   // Log list container
   const logList = doc.createElement("ul");
   logList.className = "webmcp-panel-log-list";
 
-  content.appendChild(badge);
   content.appendChild(status);
+  content.appendChild(copySummaryBtn);
   content.appendChild(logList);
   panel.appendChild(content);
 
   // Initial render of existing logs
   renderLogs(handle.getLogs());
 
-  // Toggle collapse/expand
+  // Toggle collapse/expand (collapsed by default)
   let isExpanded = false;
   content.style.display = "none";
-  toggleBtn.textContent = "展開";
-  toggleBtn.setAttribute("aria-expanded", "false");
-  panel.classList.add("collapsed");
+  panel.classList?.add?.("collapsed");
+  panel.setAttribute("data-collapsed", "true");
   toggleBtn.addEventListener("click", () => {
     isExpanded = !isExpanded;
     if (isExpanded) {
       content.style.display = "";
       toggleBtn.textContent = "折りたたみ";
       toggleBtn.setAttribute("aria-expanded", "true");
-      panel.classList.remove("collapsed");
+      panel.classList?.remove?.("collapsed");
+      panel.setAttribute("data-collapsed", "false");
     } else {
       content.style.display = "none";
       toggleBtn.textContent = "展開";
       toggleBtn.setAttribute("aria-expanded", "false");
-      panel.classList.add("collapsed");
+      panel.classList?.add?.("collapsed");
+      panel.setAttribute("data-collapsed", "true");
     }
   });
 
@@ -86,9 +166,6 @@ export function mountWebMcpPanel(container: HTMLElement, handle: WebMcpHandle): 
   // Append panel to container
   container.appendChild(panel);
 
-  /**
-   * Update status badge based on handle.detected state
-   */
   function updateStatus(): void {
     if (handle.detected) {
       status.textContent = `WebMCP 接続済み (${handle.source})`;
@@ -97,53 +174,33 @@ export function mountWebMcpPanel(container: HTMLElement, handle: WebMcpHandle): 
     }
   }
 
-  /**
-   * Render all existing log entries
-   */
-  function renderLogs(entries: readonly unknown[]): void {
-    logList.innerHTML = "";
-    for (const entry of entries) {
-      // Type assertion based on ToolCallLogEntry structure
-      const typedEntry = entry as {
-        id: number;
-        timestamp: string;
-        toolName: string;
-        success: boolean;
-        durationMs: number;
-        resultSummary: string;
-      };
-      addLogEntryInternal(typedEntry);
+  function renderLogs(entries: readonly ToolCallLogEntry[]): void {
+    if (logList.children) {
+      while (logList.children.length > 0) {
+        logList.removeChild(logList.children[0]!);
+      }
+    } else {
+      logList.innerHTML = "";
+    }
+    const recent = entries.length > MAX_LOG_DOM_ENTRIES
+      ? entries.slice(-MAX_LOG_DOM_ENTRIES)
+      : entries;
+    for (const entry of recent) {
+      addLogEntryInternal(entry);
     }
   }
 
-  /**
-   * Add a new log entry to the list
-   */
-  function addLogEntry(entry: unknown): void {
-    const typedEntry = entry as {
-      id: number;
-      timestamp: string;
-      toolName: string;
-      success: boolean;
-      durationMs: number;
-      resultSummary: string;
-    };
-    addLogEntryInternal(typedEntry);
+  function addLogEntry(entry: ToolCallLogEntry): void {
+    addLogEntryInternal(entry);
   }
 
-  /**
-   * Internal helper to create and append a log entry element
-   */
-  function addLogEntryInternal(entry: {
-    id: number;
-    timestamp: string;
-    toolName: string;
-    success: boolean;
-    durationMs: number;
-    resultSummary: string;
-  }): void {
+  function addLogEntryInternal(entry: ToolCallLogEntry): void {
+    const coord = extractLogCoord(entry.input);
+
     const li = doc.createElement("li");
-    li.className = "webmcp-log-entry";
+    li.className = coord
+      ? "webmcp-log-entry webmcp-log-jumpable"
+      : "webmcp-log-entry";
 
     const time = doc.createElement("span");
     time.className = "webmcp-log-time";
@@ -171,22 +228,39 @@ export function mountWebMcpPanel(container: HTMLElement, handle: WebMcpHandle): 
     li.appendChild(duration);
     li.appendChild(summary);
 
+    if (coord) {
+      li.setAttribute("data-coord-x", String(coord.x));
+      li.setAttribute("data-coord-y", String(coord.y));
+      li.title = `(${coord.x}, ${coord.y}) にカメラを移動`;
+      const coordSpan = doc.createElement("span");
+      coordSpan.className = "webmcp-log-coord";
+      coordSpan.textContent = `(${coord.x},${coord.y})`;
+      li.appendChild(coordSpan);
+
+      li.addEventListener("click", () => {
+        options.onJumpToCoord?.(coord.x, coord.y);
+      });
+    }
+
     logList.appendChild(li);
+
+    // Cap DOM nodes at MAX_LOG_DOM_ENTRIES using logList.children[0]
+    while (logList.children && logList.children.length > MAX_LOG_DOM_ENTRIES) {
+      logList.removeChild(logList.children[0]!);
+    }
   }
 
-  /**
-   * Format ISO timestamp to readable Japanese format
-   */
   function formatTimestamp(isoString: string): string {
     const date = new Date(isoString);
     return date.toLocaleTimeString("ja-JP", { hour12: false });
   }
 
-  // Cleanup function
   return () => {
     unsubscribe();
     if (panel.parentNode === container) {
       container.removeChild(panel);
+    } else {
+      panel.remove?.();
     }
   };
 }

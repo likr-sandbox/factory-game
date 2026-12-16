@@ -272,6 +272,38 @@ describe("createInspector", () => {
     handle.update(sensorWorld, { x: 10, y: 10 });
     expect(sensorAlertDiv.textContent).toContain("センサー故障中");
 
+    // Mineral deposit readout on empty tile without building + undergroundMode switcher callback
+    const onSetUndergroundMode = vi.fn();
+    const ugContainer = new MockElement("div");
+    ugContainer.ownerDocument = new MockDocument();
+    const ugHandle = createInspector(ugContainer as unknown as HTMLElement, {
+      onRepair,
+      onSetRecipe,
+      onSetUndergroundMode,
+    });
+    const ugWorld = createWorld(42);
+    ugWorld.tiles[4]![4]!.deposit = { material: "copper_ore", remaining: 300, initialAmount: 600 };
+    ugWorld.tiles[4]![4]!.buildingId = null;
+    ugHandle.update(ugWorld, { x: 4, y: 4 });
+
+    const ugPanel = ugContainer.children[0]!;
+    expect(ugPanel.style.display).toBe("");
+    const depositDiv = ugPanel.children.find((c) => c.className === "inspector-deposit-info")!;
+    expect(depositDiv.style.display).toBe("block");
+    expect(depositDiv.textContent).toContain("銅鉱石");
+    expect(depositDiv.textContent).toContain("300");
+    expect(depositDiv.textContent).toContain("50%");
+
+    addBuilding(ugWorld, 5, 4, "underground_belt", { undergroundMode: "in" });
+    ugHandle.update(ugWorld, { x: 5, y: 4 });
+    const ugSelect = ugPanel.children.find((c) => c.className === "inspector-underground-select")!;
+    expect(ugSelect.style.display).toBe("block");
+    expect(ugSelect.value).toBe("in");
+    ugSelect.value = "out";
+    ugSelect.dispatchEvent("change", { target: ugSelect });
+    expect(onSetUndergroundMode).toHaveBeenCalledWith(5, 4, "out");
+    ugHandle.destroy();
+
     handle.destroy();
   });
 });

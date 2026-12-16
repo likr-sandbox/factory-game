@@ -1,9 +1,16 @@
 // HUD UI for Japanese slim top bar with collapsible Tech Tree and Seed popovers
 // Pure TypeScript - DOM elements via container.ownerDocument only
 
-import type { WorldState, MaterialId } from "../sim/types";
+import type { WorldState, MaterialId, EndgameRank, EndlessTechId } from "../sim/types";
 import { getFactorySummary } from "../sim/query";
-import { getTutorialProgress, getTechTreeStatus, getMissingPrerequisites, getMissingDeliveries, type TechId } from "../sim/progression";
+import {
+  getTutorialProgress,
+  getMissingPrerequisites,
+  getMissingDeliveries,
+  getEndlessResearchLevel,
+  getEndlessResearchCost,
+  type TechId,
+} from "../sim/progression";
 import { QUEST_DURATION_TICKS, getActiveQuests, getQuestProgress } from "../sim/quests";
 import { MATERIAL_CATALOG, TECH_CATALOG } from "../sim/catalog";
 import { TICKS_PER_MINUTE } from "../sim/constants";
@@ -14,11 +21,37 @@ export interface HudOptions {
   onUnlockTech?: (techId: string) => void;
   onResetWorld?: (seed: number) => void;
   onRepairAll?: () => void;
+  onToggleXRay?: () => void;
+  onToggleMute?: () => void;
 }
 
 export interface HudHandle {
   update(world: WorldState): void;
   destroy(): void;
+  setXRayActive?(active: boolean): void;
+  setMuted?(muted: boolean): void;
+}
+
+const ENDLESS_TECH_ENTRIES: ReadonlyArray<{
+  id: EndlessTechId;
+  nameJa: string;
+  description: string;
+}> = [
+  { id: "endless_mining", nameJa: "採掘効率強化", description: "採掘速度 +10% / Lv" },
+  { id: "endless_crafting", nameJa: "加工速度強化", description: "加工速度 +10% / Lv" },
+];
+
+function formatRankLabel(rank: EndgameRank): string {
+  switch (rank) {
+    case "gold":
+      return "Gold";
+    case "silver":
+      return "Silver";
+    case "bronze":
+      return "Bronze";
+    default:
+      return "—";
+  }
 }
 
 const SPEEDS = [0, 1, 2, 4] as const;
@@ -42,10 +75,10 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   hudEl.className = "hud-bar";
   hudEl.style.cssText = "display:flex;flex-wrap:nowrap;align-items:center;gap:8px;width:100%;height:100%";
 
-  // SPM display
+  // SPM / IPM display
   const spmEl = doc.createElement("span");
   spmEl.className = "hud-item spm-display";
-  spmEl.textContent = "SPM:--";
+  spmEl.textContent = "IPM:-- SPM:--";
 
   // Speed controls
   const speedControlsEl = doc.createElement("span");
@@ -181,6 +214,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   infoToggleBtn.className = "info-toggle-btn";
   infoToggleBtn.textContent = "情報";
   infoToggleBtn.title = "情報ドロワーを開く";
+  infoToggleBtn.setAttribute("aria-expanded", "false");
 
   // Info drawer with sections
   const infoDrawerEl = doc.createElement("div");
@@ -197,7 +231,8 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     isInfoDrawerOpen = false;
     infoDrawerEl.style.display = "none";
     infoDrawerEl.setAttribute("aria-hidden", "true");
-    infoToggleBtn.classList.remove("active");
+    infoToggleBtn.setAttribute("aria-expanded", "false");
+    infoToggleBtn.classList?.remove?.("active");
   });
 
   // Info content sections
@@ -217,11 +252,21 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   infoContentBuildings.className = "info-section info-content-buildings";
   infoContentBuildings.textContent = "稼働/故障：0 / 0";
 
+  const infoContentPower = doc.createElement("div");
+  infoContentPower.className = "info-section info-content-power";
+  infoContentPower.textContent = "電力：0kW / 0kW (100%)";
+
+  const infoContentStockpile = doc.createElement("div");
+  infoContentStockpile.className = "info-section info-content-stockpile";
+  infoContentStockpile.textContent = "資材 鉄板:0 銅板:0 歯車:0 銅線:0";
+
   infoDrawerEl.appendChild(infoCloseBtn);
   infoDrawerEl.appendChild(infoContentTutorial);
   infoDrawerEl.appendChild(infoContentTech);
   infoDrawerEl.appendChild(infoContentQuests);
   infoDrawerEl.appendChild(infoContentBuildings);
+  infoDrawerEl.appendChild(infoContentPower);
+  infoDrawerEl.appendChild(infoContentStockpile);
 
   // Bulk repair button (compact, shown only when there are faulted buildings)
   const repairAllBtn = doc.createElement("button");
@@ -233,7 +278,50 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     options.onRepairAll?.();
   });
 
-  // Append to HUD bar (maintain existing order: spmEl, speedControlsEl, countEl, rpEl, tutorialEl, questsEl, techToggleBtn, seedToggleBtn, infoToggleBtn, repairAllBtn)
+  // Endgame Rank display
+  const rankEl = doc.createElement("span");
+  rankEl.className = "hud-item rank-display";
+  rankEl.textContent = "ランク:—";
+  rankEl.setAttribute("data-rank", "none");
+
+  // Power display
+  const powerEl = doc.createElement("span");
+  powerEl.className = "hud-item power-display";
+  powerEl.textContent = "電力:0kW / 0kW (100%)";
+  powerEl.setAttribute("data-power-warning", "false");
+
+  // Stockpile display
+  const stockpileEl = doc.createElement("span");
+  stockpileEl.className = "hud-item stockpile-display";
+  stockpileEl.textContent = "資材 鉄板:0 銅板:0 歯車:0 銅線:0";
+
+  // X-Ray toggle button
+  let isXRayActive = false;
+  const xrayBtn = doc.createElement("button");
+  xrayBtn.className = "xray-btn";
+  xrayBtn.textContent = "X-Ray [V]";
+  xrayBtn.title = "建物透過表示を切替 (V)";
+  xrayBtn.setAttribute("aria-pressed", "false");
+  xrayBtn.setAttribute("data-active", "false");
+  xrayBtn.addEventListener("click", () => {
+    applyXRayActive(!isXRayActive);
+    options.onToggleXRay?.();
+  });
+
+  // Mute toggle button
+  let isMutedState = false;
+  const muteBtn = doc.createElement("button");
+  muteBtn.className = "mute-btn";
+  muteBtn.textContent = "音声";
+  muteBtn.title = "効果音ミュート切替";
+  muteBtn.setAttribute("aria-pressed", "false");
+  muteBtn.setAttribute("data-muted", "false");
+  muteBtn.addEventListener("click", () => {
+    applyMutedState(!isMutedState);
+    options.onToggleMute?.();
+  });
+
+  // Append to HUD bar (maintain existing order for first 10 items, then append new readouts/toggles)
   hudEl.appendChild(spmEl);
   hudEl.appendChild(speedControlsEl);
   hudEl.appendChild(countEl);
@@ -244,6 +332,11 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   hudEl.appendChild(seedToggleBtn);
   hudEl.appendChild(infoToggleBtn);
   hudEl.appendChild(repairAllBtn);
+  hudEl.appendChild(rankEl);
+  hudEl.appendChild(powerEl);
+  hudEl.appendChild(stockpileEl);
+  hudEl.appendChild(xrayBtn);
+  hudEl.appendChild(muteBtn);
 
   container.appendChild(hudEl);
 
@@ -252,12 +345,28 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   for (const [techId, tech] of Object.entries(TECH_CATALOG)) {
     const btn = doc.createElement("button");
     btn.className = "tech-btn";
+    btn.setAttribute("data-tech-id", techId);
     btn.textContent = `${tech.nameJa} (アンロック)`;
     btn.title = `${tech.nameJa} - RP コスト：${tech.cost}`;
     btn.addEventListener("click", () => {
       options.onUnlockTech?.(techId as keyof typeof TECH_CATALOG);
     });
     techButtonMap[techId] = { btn };
+    techDrawerEl.appendChild(btn);
+  }
+
+  // Initialize endless research buttons (one-time generation, appended after base techs)
+  const endlessButtonMap: Record<EndlessTechId, { btn: HTMLButtonElement; meta: typeof ENDLESS_TECH_ENTRIES[number] }> = {} as Record<EndlessTechId, { btn: HTMLButtonElement; meta: typeof ENDLESS_TECH_ENTRIES[number] }>;
+  for (const entry of ENDLESS_TECH_ENTRIES) {
+    const btn = doc.createElement("button");
+    btn.className = "tech-btn endless-tech-btn";
+    btn.setAttribute("data-tech-id", entry.id);
+    btn.textContent = `${entry.nameJa} Lv.0`;
+    btn.title = `${entry.nameJa} - ${entry.description}`;
+    btn.addEventListener("click", () => {
+      options.onUnlockTech?.(entry.id);
+    });
+    endlessButtonMap[entry.id] = { btn, meta: entry };
     techDrawerEl.appendChild(btn);
   }
 
@@ -270,7 +379,8 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     isTechDrawerOpen = false;
     techDrawerEl.style.display = "none";
     techDrawerEl.setAttribute("aria-hidden", "true");
-    techToggleBtn.classList.remove("active");
+    techToggleBtn.setAttribute("aria-expanded", "false");
+    techToggleBtn.classList?.remove?.("active");
   });
   techDrawerEl.appendChild(techCloseBtn);
 
@@ -284,13 +394,36 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   let isSeedPopoverOpen = false;
   let isInfoDrawerOpen = false;
 
+  function applyXRayActive(active: boolean): void {
+    isXRayActive = active;
+    xrayBtn.setAttribute("aria-pressed", active ? "true" : "false");
+    xrayBtn.setAttribute("data-active", active ? "true" : "false");
+    if (active) {
+      xrayBtn.classList?.add?.("active");
+    } else {
+      xrayBtn.classList?.remove?.("active");
+    }
+  }
+
+  function applyMutedState(muted: boolean): void {
+    isMutedState = muted;
+    muteBtn.textContent = muted ? "ミュート" : "音声";
+    muteBtn.setAttribute("aria-pressed", muted ? "true" : "false");
+    muteBtn.setAttribute("data-muted", muted ? "true" : "false");
+    if (muted) {
+      muteBtn.classList?.add?.("active");
+    } else {
+      muteBtn.classList?.remove?.("active");
+    }
+  }
+
   function setActiveSpeedButton(parent: HTMLElement, speed: SpeedValue): void {
-    const buttons = parent.querySelectorAll(".speed-btn");
+    const buttons = parent.querySelectorAll?.(".speed-btn") ?? [];
     buttons.forEach((btn, idx) => {
       const btnEl = btn as HTMLElement;
-      btnEl.classList.remove("active");
+      btnEl.classList?.remove?.("active");
       if (SPEEDS[idx] === speed) {
-        btnEl.classList.add("active");
+        btnEl.classList?.add?.("active");
       }
     });
   }
@@ -298,6 +431,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   function countUnlockableTechs(world: WorldState): number {
     const unlockedTechs = new Set(world.unlockedTechs || []);
     let count = 0;
+    // Exclude endless repeatable techs so badge does not stay lit whenever RP >= 300
     for (const [techId, tech] of Object.entries(TECH_CATALOG)) {
       if (!unlockedTechs.has(techId) && (world.researchPoints ?? 0) >= tech.cost) {
         // Check prerequisites and delivery gates - only count if all are met
@@ -316,27 +450,29 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     const target = event.target as Node;
     
     // Close tech drawer if clicked outside
-    if (isTechDrawerOpen && !techDrawerEl.contains(target) && !techToggleBtn.contains(target)) {
+    if (isTechDrawerOpen && !techDrawerEl.contains?.(target) && !techToggleBtn.contains?.(target)) {
       isTechDrawerOpen = false;
       techDrawerEl.style.display = "none";
       techDrawerEl.setAttribute("aria-hidden", "true");
-      techToggleBtn.classList.remove("active");
+      techToggleBtn.setAttribute("aria-expanded", "false");
+      techToggleBtn.classList?.remove?.("active");
     }
     
     // Close seed popover if clicked outside
-    if (isSeedPopoverOpen && !seedPopoverEl.contains(target) && !seedToggleBtn.contains(target)) {
+    if (isSeedPopoverOpen && !seedPopoverEl.contains?.(target) && !seedToggleBtn.contains?.(target)) {
       isSeedPopoverOpen = false;
       seedPopoverEl.style.display = "none";
       seedPopoverEl.setAttribute("aria-hidden", "true");
-      seedToggleBtn.classList.remove("active");
+      seedToggleBtn.classList?.remove?.("active");
     }
     
     // Close info drawer if clicked outside
-    if (isInfoDrawerOpen && !infoDrawerEl.contains(target) && !infoToggleBtn.contains(target)) {
+    if (isInfoDrawerOpen && !infoDrawerEl.contains?.(target) && !infoToggleBtn.contains?.(target)) {
       isInfoDrawerOpen = false;
       infoDrawerEl.style.display = "none";
       infoDrawerEl.setAttribute("aria-hidden", "true");
-      infoToggleBtn.classList.remove("active");
+      infoToggleBtn.setAttribute("aria-expanded", "false");
+      infoToggleBtn.classList?.remove?.("active");
     }
   }
 
@@ -355,16 +491,21 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
       isSeedPopoverOpen = false;
       seedPopoverEl.style.display = "none";
       seedPopoverEl.setAttribute("aria-hidden", "true");
-      seedToggleBtn.classList.remove("active");
+      seedToggleBtn.classList?.remove?.("active");
     }
     if (isInfoDrawerOpen) {
       isInfoDrawerOpen = false;
       infoDrawerEl.style.display = "none";
       infoDrawerEl.setAttribute("aria-hidden", "true");
-      infoToggleBtn.classList.remove("active");
+      infoToggleBtn.setAttribute("aria-expanded", "false");
+      infoToggleBtn.classList?.remove?.("active");
     }
     
-    techToggleBtn.classList.toggle("active", isTechDrawerOpen);
+    if (isTechDrawerOpen) {
+      techToggleBtn.classList?.add?.("active");
+    } else {
+      techToggleBtn.classList?.remove?.("active");
+    }
   });
 
   seedToggleBtn.addEventListener("click", () => {
@@ -378,45 +519,87 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
       techDrawerEl.style.display = "none";
       techDrawerEl.setAttribute("aria-hidden", "true");
       techToggleBtn.setAttribute("aria-expanded", "false");
-      techToggleBtn.classList.remove("active");
+      techToggleBtn.classList?.remove?.("active");
     }
     if (isInfoDrawerOpen) {
       isInfoDrawerOpen = false;
       infoDrawerEl.style.display = "none";
       infoDrawerEl.setAttribute("aria-hidden", "true");
-      infoToggleBtn.classList.remove("active");
+      infoToggleBtn.setAttribute("aria-expanded", "false");
+      infoToggleBtn.classList?.remove?.("active");
     }
     
-    seedToggleBtn.classList.toggle("active", isSeedPopoverOpen);
+    if (isSeedPopoverOpen) {
+      seedToggleBtn.classList?.add?.("active");
+    } else {
+      seedToggleBtn.classList?.remove?.("active");
+    }
   });
 
   infoToggleBtn.addEventListener("click", () => {
     isInfoDrawerOpen = !isInfoDrawerOpen;
     infoDrawerEl.style.display = isInfoDrawerOpen ? "" : "none";
     infoDrawerEl.setAttribute("aria-hidden", isInfoDrawerOpen ? "false" : "true");
+    infoToggleBtn.setAttribute("aria-expanded", isInfoDrawerOpen ? "true" : "false");
     
     // Close other popovers if open
     if (isTechDrawerOpen) {
       isTechDrawerOpen = false;
       techDrawerEl.style.display = "none";
+      techDrawerEl.setAttribute("aria-hidden", "true");
       techToggleBtn.setAttribute("aria-expanded", "false");
-      techToggleBtn.classList.remove("active");
+      techToggleBtn.classList?.remove?.("active");
     }
     if (isSeedPopoverOpen) {
       isSeedPopoverOpen = false;
       seedPopoverEl.style.display = "none";
-      seedToggleBtn.classList.remove("active");
+      seedPopoverEl.setAttribute("aria-hidden", "true");
+      seedToggleBtn.classList?.remove?.("active");
     }
     
-    infoToggleBtn.classList.toggle("active", isInfoDrawerOpen);
+    if (isInfoDrawerOpen) {
+      infoToggleBtn.classList?.add?.("active");
+    } else {
+      infoToggleBtn.classList?.remove?.("active");
+    }
   });
 
   return {
+    setXRayActive(active: boolean): void {
+      applyXRayActive(active);
+    },
+
+    setMuted(muted: boolean): void {
+      applyMutedState(muted);
+    },
+
     update(world: WorldState): void {
       const summary = getFactorySummary(world);
 
-      // Update SPM
-      spmEl.textContent = `SPM:${summary.spm}`;
+      // Update IPM / SPM & Rank
+      spmEl.textContent = `IPM:${summary.totalIpm} SPM:${summary.spm}`;
+      rankEl.textContent = `ランク:${formatRankLabel(summary.endgameRank)}`;
+      rankEl.setAttribute("data-rank", summary.endgameRank);
+
+      // Update Power display
+      const { supplyKw, demandKw, powerRatio } = summary.power;
+      const powerPct = Math.round(powerRatio * 100);
+      const isPowerWarning = powerRatio < 1;
+      powerEl.textContent = `電力:${supplyKw}kW / ${demandKw}kW (${powerPct}%)`;
+      powerEl.title = `電力供給 ${supplyKw}kW / 需要 ${demandKw}kW (${powerPct}%)`;
+      powerEl.setAttribute("data-power-warning", isPowerWarning ? "true" : "false");
+      if (isPowerWarning) {
+        powerEl.classList?.add?.("warning");
+      } else {
+        powerEl.classList?.remove?.("warning");
+      }
+      infoContentPower.textContent = `電力：${supplyKw}kW / ${demandKw}kW (${powerPct}%)`;
+
+      // Update Stockpile display
+      const sp = summary.stockpile ?? {};
+      const stockpileText = `資材 鉄板:${sp.iron_plate ?? 0} 銅板:${sp.copper_plate ?? 0} 歯車:${sp.iron_gear ?? 0} 銅線:${sp.copper_wire ?? 0}`;
+      stockpileEl.textContent = stockpileText;
+      infoContentStockpile.textContent = stockpileText;
 
       // Update building counts
       countEl.textContent = `稼働/故障：${summary.activeCount} / ${summary.faultedCount}`;
@@ -464,82 +647,91 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
         }
       }
 
-      // Update tech tree buttons non-destructively
+      // Update tech tree buttons non-destructively (keep accessible even after all 8 base techs unlock for endless research)
       const unlockedTechs = new Set(world.unlockedTechs || []);
-      
-      // Check if all techs are unlocked
-      const allUnlocked = Object.keys(TECH_CATALOG).every(techId => unlockedTechs.has(techId));
-      
-      if (allUnlocked) {
-        // All techs unlocked - hide the tech drawer
-        techDrawerEl.style.display = "none";
-        techToggleBtn.style.display = "none";
-      } else {
-        techToggleBtn.style.display = "";
-        // Non-destructive update: disable buttons and update labels/costs
-        
-        // Update each tech button
-        const updateTechBtn = (techId: string) => {
-          const entry = techButtonMap[techId];
-          if (!entry) return;
-          const { btn } = entry;
-          const tech = TECH_CATALOG[techId];
-          if (!tech) return; // Guard against missing catalog entry
-          const cost = tech.cost;
-          
-          // Check for missing prerequisites and delivery gates
-          const missingPrereqs = getMissingPrerequisites(world, techId as TechId);
-          const missingDeliveries = getMissingDeliveries(world, techId as TechId);
-          
-          if (unlockedTechs.has(techId)) {
-            // Already unlocked - hide button
-            btn.disabled = true;
-            btn.style.display = "none";
-          } else if (missingPrereqs.length > 0) {
-            // Prerequisites not met - disable with prerequisite message
-            btn.disabled = true;
-            btn.style.display = "";
-            const prereqLabels = missingPrereqs.map(p => TECH_CATALOG[p]?.nameJa ?? p).join(", ");
-            btn.textContent = `${tech.nameJa} (要:${prereqLabels})`;
-            btn.title = `${tech.nameJa} - 前提技術：${prereqLabels}（未解放）`;
-          } else if (missingDeliveries.length > 0) {
-            // Delivery gates not met - disable with delivery requirement message
-            btn.disabled = true;
-            btn.style.display = "";
-            const deliveryLabels = missingDeliveries
-              .map(d => `${MATERIAL_CATALOG[d.material]?.nameJa ?? d.material} ${d.delivered}/${d.required}`)
-              .join(", ");
-            btn.textContent = `${tech.nameJa} (要納品:${deliveryLabels})`;
-            btn.title = `${tech.nameJa} - 納品条件未達成：${deliveryLabels}`;
-          } else if ((world.researchPoints ?? 0) < cost) {
-            // RP 不足で無効化
-            btn.disabled = true;
-            btn.style.display = "";
-            btn.textContent = `${tech.nameJa} (${cost}RP - 不足)`;
-            btn.title = `${tech.nameJa} - RP コスト：${cost}（現在：${world.researchPoints ?? 0}）`;
-          } else {
-            btn.disabled = false;
-            btn.style.display = "";
-            btn.textContent = `${tech.nameJa} (${cost}RP)`;
-            btn.title = `${tech.nameJa} - RP コスト：${cost}`;
-          }
-        };
-        
-        // Update all tech buttons from TECH_CATALOG
-        for (const techId of Object.keys(TECH_CATALOG)) {
-          updateTechBtn(techId);
-        }
+      techToggleBtn.style.display = "";
 
-        // Update unlockable badge
-        const unlockableCount = countUnlockableTechs(world);
-        if (unlockableCount > 0 && !allUnlocked) {
-          techBadge.textContent = String(unlockableCount);
-          techBadge.style.display = "";
-          techToggleBtn.classList.add("has-unlockable");
+      const updateTechBtn = (techId: string) => {
+        const entry = techButtonMap[techId];
+        if (!entry) return;
+        const { btn } = entry;
+        const tech = TECH_CATALOG[techId];
+        if (!tech) return;
+        const cost = tech.cost;
+
+        const missingPrereqs = getMissingPrerequisites(world, techId as TechId);
+        const missingDeliveries = getMissingDeliveries(world, techId as TechId);
+
+        if (unlockedTechs.has(techId)) {
+          btn.disabled = true;
+          btn.style.display = "none";
+        } else if (missingPrereqs.length > 0) {
+          btn.disabled = true;
+          btn.style.display = "";
+          const prereqLabels = missingPrereqs.map(p => TECH_CATALOG[p]?.nameJa ?? p).join(", ");
+          btn.textContent = `${tech.nameJa} (要:${prereqLabels})`;
+          btn.title = `${tech.nameJa} - 前提技術：${prereqLabels}（未解放）`;
+        } else if (missingDeliveries.length > 0) {
+          btn.disabled = true;
+          btn.style.display = "";
+          const deliveryLabels = missingDeliveries
+            .map(d => `${MATERIAL_CATALOG[d.material]?.nameJa ?? d.material} ${d.delivered}/${d.required}`)
+            .join(", ");
+          btn.textContent = `${tech.nameJa} (要納品:${deliveryLabels})`;
+          btn.title = `${tech.nameJa} - 納品条件未達成：${deliveryLabels}`;
+        } else if ((world.researchPoints ?? 0) < cost) {
+          btn.disabled = true;
+          btn.style.display = "";
+          btn.textContent = `${tech.nameJa} (${cost}RP - 不足)`;
+          btn.title = `${tech.nameJa} - RP コスト：${cost}（現在：${world.researchPoints ?? 0}）`;
         } else {
-          techBadge.style.display = "none";
-          techToggleBtn.classList.remove("has-unlockable");
+          btn.disabled = false;
+          btn.style.display = "";
+          btn.textContent = `${tech.nameJa} (${cost}RP)`;
+          btn.title = `${tech.nameJa} - RP コスト：${cost}`;
         }
+      };
+
+      for (const techId of Object.keys(TECH_CATALOG)) {
+        updateTechBtn(techId);
+      }
+
+      // Update endless research buttons
+      for (const entry of ENDLESS_TECH_ENTRIES) {
+        const mapped = endlessButtonMap[entry.id];
+        if (!mapped) continue;
+        const { btn } = mapped;
+        const level = getEndlessResearchLevel(world, entry.id);
+        const cost = getEndlessResearchCost(world, entry.id);
+        const missingPrereqs = getMissingPrerequisites(world, entry.id);
+
+        btn.style.display = "";
+        btn.setAttribute("data-level", String(level));
+        if (missingPrereqs.length > 0) {
+          btn.disabled = true;
+          const prereqLabels = missingPrereqs.map(p => TECH_CATALOG[p]?.nameJa ?? p).join(", ");
+          btn.textContent = `${entry.nameJa} Lv.${level} (要:${prereqLabels})`;
+          btn.title = `${entry.nameJa} Lv.${level} - 前提技術：${prereqLabels}（未解放）`;
+        } else if ((world.researchPoints ?? 0) < cost) {
+          btn.disabled = true;
+          btn.textContent = `${entry.nameJa} Lv.${level} (${cost}RP - 不足)`;
+          btn.title = `${entry.nameJa} Lv.${level} → Lv.${level + 1} - RP コスト：${cost}（現在：${world.researchPoints ?? 0}）`;
+        } else {
+          btn.disabled = false;
+          btn.textContent = `${entry.nameJa} Lv.${level} (${cost}RP)`;
+          btn.title = `${entry.nameJa} Lv.${level} → Lv.${level + 1} - RP コスト：${cost}`;
+        }
+      }
+
+      // Update unlockable badge (base techs only, excluding endless research)
+      const unlockableCount = countUnlockableTechs(world);
+      if (unlockableCount > 0) {
+        techBadge.textContent = String(unlockableCount);
+        techBadge.style.display = "";
+        techToggleBtn.classList?.add?.("has-unlockable");
+      } else {
+        techBadge.style.display = "none";
+        techToggleBtn.classList?.remove?.("has-unlockable");
       }
 
       // Update info drawer tech section (direct reference)
@@ -563,7 +755,6 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
           const progress = getQuestProgress(quest);
           const parts: string[] = [];
           for (const [material, prog] of Object.entries(progress)) {
-            // Get material name from MATERIAL_Catalog
             const matEntry = MATERIAL_CATALOG[material as MaterialId];
             const matName = matEntry ? matEntry.nameJa : material;
             parts.push(`${matName} ${prog.current}/${prog.target}`);

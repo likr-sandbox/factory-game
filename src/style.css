@@ -4,6 +4,8 @@
   --bg-medium: #16213e;
   --bg-light: #0f3460;
   --accent-color: #e94560;
+  --success-color: #2ecc71;
+  --warning-color: #f59e0b;
   --text-primary: #eaeaea;
   --text-secondary: #b8b8b8;
   --border-color: #4a4a6a;
@@ -32,7 +34,7 @@ html, body {
 }
 
 #app {
-  width: 100vw;
+  width: 100%;
   height: 100dvh;
   display: flex;
   flex-direction: column;
@@ -66,9 +68,8 @@ html, body {
 
 /* Top HUD Bar - Slim single-row header */
 #hud-container {
-  height: 44px;
-  min-height: 40px;
-  max-height: 48px;
+  min-height: 44px;
+  height: auto;
   flex: 0 0 auto;
   border-bottom: 2px solid var(--border-color);
   border-top: none;
@@ -85,16 +86,19 @@ html, body {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
 }
 
 .hud-item {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   flex-wrap: nowrap;
   gap: 6px;
-  padding: 4px 10px;
+  padding: 4px 8px;
   background-color: var(--bg-light);
   border: 1px solid var(--border-color);
   border-radius: 4px;
@@ -102,50 +106,151 @@ html, body {
   color: var(--text-primary);
   white-space: nowrap;
   flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.power-display {
+  border-color: var(--border-color);
+}
+
+.power-display.warning,
+.power-display[data-power-warning="true"] {
+  border-color: var(--accent-color);
+  background-color: rgba(233, 69, 96, 0.22);
+  color: #ffd6dc;
+  font-weight: 600;
+}
+
+.stockpile-display {
+  font-size: 11px;
+}
+
+.rank-display {
+  font-weight: 600;
+}
+
+.rank-display[data-rank="bronze"] {
+  border-color: #cd7f32;
+  color: #f4b678;
+}
+
+.rank-display[data-rank="silver"] {
+  border-color: #c0c0c0;
+  color: #e8eef5;
+}
+
+.rank-display[data-rank="gold"] {
+  border-color: #ffd700;
+  color: #ffe875;
+  background-color: rgba(255, 215, 0, 0.14);
 }
 
 .hud-popover {
   position: absolute;
   top: 100%;
-  left: 0;
+  left: 8px;
   background-color: var(--panel-bg);
   border: 2px solid var(--border-color);
   border-radius: 6px;
   padding: 8px;
-  z-index: 40;
-  min-width: 200px;
+  z-index: 80;
+  min-width: 220px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
 }
 
 .tech-drawer {
   position: absolute;
   top: 100%;
-  left: 0;
+  left: 8px;
   background-color: var(--panel-bg);
   border: 2px solid var(--border-color);
   border-radius: 6px;
-  padding: 12px;
-  z-index: 40;
-  min-width: 250px;
-  max-height: 300px;
+  padding: 10px;
+  z-index: 80;
+  min-width: 260px;
+  max-width: min(360px, calc(100vw - 16px));
+  max-height: 340px;
   overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
 }
 
 .seed-popover {
   position: absolute;
   top: 100%;
-  left: 0;
+  left: 8px;
   background-color: var(--panel-bg);
   border: 2px solid var(--border-color);
   border-radius: 6px;
   padding: 8px;
-  z-index: 40;
-  min-width: 180px;
+  z-index: 80;
+  min-width: 200px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
 }
 
-.tech-toggle-btn {
+.info-drawer {
+  position: absolute;
+  top: 100%;
+  right: 8px;
+  left: auto;
+  background-color: var(--panel-bg);
+  border: 2px solid var(--border-color);
+  border-radius: 6px;
+  padding: 10px;
+  z-index: 80;
+  min-width: 260px;
+  max-width: min(360px, calc(100vw - 16px));
+  max-height: 70dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
+.info-section {
+  padding: 6px 8px;
+  background-color: var(--bg-light);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--text-primary);
+  overflow-wrap: break-word;
+}
+
+.tech-close-btn,
+.info-close-btn {
+  align-self: flex-end;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 2px 8px;
+  background-color: var(--bg-medium);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tech-close-btn:hover,
+.info-close-btn:hover {
+  border-color: var(--accent-color);
+}
+
+.tech-toggle-btn,
+.seed-toggle-btn,
+.info-toggle-btn,
+.repair-all-btn,
+.xray-btn,
+.mute-btn {
   padding: 4px 10px;
   background-color: var(--bg-medium);
   border: 1px solid var(--border-color);
@@ -155,9 +260,22 @@ html, body {
   cursor: pointer;
   transition: background-color 0.2s ease, border-color 0.2s ease;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
-.tech-toggle-btn:hover:not(:disabled) {
+.info-toggle-btn {
+  display: none;
+}
+
+.tech-toggle-btn {
+  position: relative;
+}
+
+.tech-toggle-btn:hover:not(:disabled),
+.seed-toggle-btn:hover:not(:disabled),
+.info-toggle-btn:hover:not(:disabled),
+.xray-btn:hover:not(:disabled),
+.mute-btn:hover:not(:disabled) {
   background-color: var(--border-color);
 }
 
@@ -166,32 +284,243 @@ html, body {
   cursor: not-allowed;
 }
 
+.tech-toggle-btn.active,
+.seed-toggle-btn.active,
+.info-toggle-btn.active,
+.xray-btn.active,
+.mute-btn.active {
+  background-color: var(--accent-color);
+  border-color: var(--accent-color);
+  color: #ffffff;
+}
+
+.repair-all-btn {
+  background-color: #b8324a;
+  border-color: var(--accent-color);
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.repair-all-btn:hover {
+  background-color: var(--accent-color);
+}
+
+/* Inset .tech-badge inside .tech-toggle-btn so overflow-x: auto never clips it */
 .tech-toggle-btn.has-unlockable {
   position: relative;
+  padding-right: 22px;
 }
 
 .tech-badge {
   position: absolute;
-  top: -6px;
-  right: -6px;
+  top: 2px;
+  right: 3px;
   background-color: var(--accent-color);
   color: white;
   font-size: 9px;
+  line-height: 1;
   padding: 2px 4px;
   border-radius: 3px;
-  font-weight: 600;
+  font-weight: 700;
+  pointer-events: none;
 }
 
-/* Bottom Palette - Slim horizontal dock */
+/* Tutorial Mission Guide Card (top-right inside #game-container) */
+#tutorial-card-container {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 45;
+  max-width: min(320px, calc(100% - 160px));
+  pointer-events: auto;
+}
+
+.tutorial-card {
+  background-color: var(--panel-bg);
+  border: 2px solid var(--border-color);
+  border-radius: 8px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  color: var(--text-primary);
+  font-size: 12px;
+  overflow: hidden;
+}
+
+.tutorial-card.collapsed {
+  border-radius: 16px;
+}
+
+.tutorial-card.is-complete {
+  border-color: var(--success-color);
+}
+
+.tutorial-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background-color: var(--bg-light);
+  border-bottom: 1px solid var(--border-color);
+}
+
+.tutorial-card.collapsed .tutorial-card-header {
+  border-bottom: none;
+}
+
+.tutorial-card-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.tutorial-card-title {
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.tutorial-card-phase {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background-color: var(--bg-medium);
+  border: 1px solid var(--border-color);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.tutorial-card-progress {
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tutorial-card-toggle {
+  padding: 4px 8px;
+  min-width: 44px;
+  min-height: 32px;
+  background-color: var(--bg-medium);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 11px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.tutorial-card-toggle:hover {
+  background-color: var(--border-color);
+  border-color: var(--accent-color);
+}
+
+.tutorial-card-body {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.tutorial-card-description {
+  font-size: 11px;
+  color: var(--text-secondary);
+  overflow-wrap: break-word;
+}
+
+.tutorial-card-checklist {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+}
+
+.tutorial-card-step {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 5px 6px;
+  border-radius: 4px;
+  background-color: var(--bg-medium);
+  border: 1px solid var(--border-color);
+}
+
+.tutorial-card-step.active {
+  border-color: var(--accent-color);
+  background-color: rgba(233, 69, 96, 0.12);
+}
+
+.tutorial-card-step.completed {
+  opacity: 0.72;
+  border-color: var(--success-color);
+}
+
+.tutorial-step-check {
+  font-weight: 700;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+}
+
+.tutorial-card-step.active .tutorial-step-check {
+  color: var(--accent-color);
+}
+
+.tutorial-card-step.completed .tutorial-step-check {
+  color: var(--success-color);
+}
+
+.tutorial-step-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tutorial-step-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.tutorial-step-desc {
+  font-size: 10px;
+  color: var(--text-secondary);
+  overflow-wrap: break-word;
+}
+
+.tutorial-step-reward {
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffd700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.tutorial-card-complete {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background-color: rgba(46, 204, 113, 0.16);
+  border: 1px solid var(--success-color);
+  color: #b7f5cf;
+  font-size: 11px;
+}
+
+/* Bottom Palette - Flexible horizontal dock (no fixed 58px clipping) */
 #palette-container {
   flex: 0 0 auto;
-  height: 58px;
-  min-height: 52px;
-  max-height: 68px;
+  height: auto;
+  min-height: 64px;
   flex-wrap: nowrap;
   overflow-x: auto;
-  overflow-y: hidden;
-  padding: 4px 10px;
+  overflow-y: visible;
+  padding: 6px 10px;
   background-color: var(--panel-bg);
   border-top: 2px solid var(--border-color);
   display: flex;
@@ -199,11 +528,61 @@ html, body {
   gap: 8px;
 }
 
+.palette-bar-slot {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.palette-wrapper {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 6px;
+  width: 100%;
+  min-height: 52px;
+  height: auto;
+}
+
+.palette-preselect-bar {
+  display: none;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 2px 6px;
+  background-color: rgba(15, 52, 96, 0.7);
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+}
+
+.palette-preselect-bar select,
+.palette-recipe-select,
+.palette-filter-select,
+.palette-underground-select {
+  padding: 4px 8px;
+  background-color: var(--bg-light);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  font-size: 12px;
+}
+
+.palette-xray-btn.active,
+.palette-xray-btn.selected,
+.palette-eyedrop-btn.selected {
+  border-color: var(--accent-color);
+  box-shadow: 0 0 8px var(--accent-color);
+}
+
+/* Inspector Panel - Desktop left of minimap */
 #inspector-container {
   position: fixed;
-  bottom: 70px;
-  right: 12px;
-  z-index: 25;
+  bottom: 80px;
+  right: 176px;
+  z-index: 35;
   max-width: 280px;
   display: flex;
   align-items: center;
@@ -216,15 +595,43 @@ html, body {
   flex-direction: column;
   align-items: stretch;
   gap: 6px;
-  padding: 8px 12px;
+  padding: 10px 12px;
   background-color: var(--panel-bg);
   border: 2px solid var(--border-color);
-  border-radius: 6px;
+  border-radius: 8px;
   font-size: 12px;
   color: var(--text-primary);
   white-space: normal;
   max-width: 280px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+}
+
+.inspector-close-btn {
+  min-width: 44px;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+}
+
+.inspector-deposit-info {
+  padding: 6px 8px;
+  background: rgba(15, 52, 96, 0.75);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  font-size: 12px;
+  color: #d6e4ff;
+}
+
+.inspector-underground-select {
+  width: 100%;
+  padding: 6px;
+  background: rgba(15, 52, 96, 0.9);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  font-size: 13px;
 }
 
 .direction-indicator {
@@ -309,155 +716,6 @@ html, body {
   image-rendering: -moz-crisp-edges;
 }
 
-/* Responsive adjustments for various screen sizes */
-
-/* 800x600 resolution (height-based breakpoint) */
-@media (max-height: 600px) {
-  #hud-container {
-    height: 36px;
-    max-height: 40px;
-    padding: 2px 8px;
-  }
-
-  .hud-item {
-    padding: 3px 6px;
-    font-size: 11px;
-  }
-
-  #palette-container {
-    height: 48px;
-    max-height: 52px;
-    padding: 2px 8px;
-  }
-
-  .palette-item {
-    width: 48px;
-    height: 48px;
-  }
-
-  .palette-item img {
-    width: 36px;
-    height: 36px;
-  }
-
-  #inspector-container {
-    bottom: 60px;
-    max-width: 220px;
-  }
-
-  #webmcp-container {
-    bottom: 60px;
-  }
-
-  .webmcp-panel:not(.collapsed) {
-    max-height: 180px;
-  }
-}
-
-/* 1024x768 resolution - ensure game container has adequate space */
-@media (max-width: 1024px) and (min-width: 769px) {
-  #hud-container {
-    height: 40px;
-    padding: 3px 8px;
-  }
-
-  #palette-container {
-    height: 52px;
-    padding: 3px 8px;
-  }
-
-  .palette-item {
-    width: 56px;
-    height: 56px;
-  }
-
-  .palette-item img {
-    width: 42px;
-    height: 42px;
-  }
-}
-
-/* 1280x720 resolution - ensure game container >= 75% viewport height */
-@media (min-width: 1280px) and (min-height: 720px) {
-  #hud-container {
-    height: 44px;
-  }
-
-  #palette-container {
-    height: 58px;
-  }
-
-  .palette-item {
-    width: 64px;
-    height: 64px;
-  }
-
-  .palette-item img {
-    width: 48px;
-    height: 48px;
-  }
-
-  #inspector-container {
-    bottom: 70px;
-    right: 12px;
-  }
-
-  #webmcp-container {
-    bottom: 70px;
-    left: 12px;
-  }
-
-  .webmcp-panel:not(.collapsed) {
-    max-width: min(440px, calc(100vw - 32px));
-    max-height: 240px;
-  }
-}
-
-/* 1920x1080 resolution - maintain clean layout */
-@media (min-width: 1920px) and (min-height: 1080px) {
-  #hud-container {
-    height: 48px;
-    padding: 6px 12px;
-  }
-
-  .hud-item {
-    padding: 5px 10px;
-    font-size: 13px;
-  }
-
-  #palette-container {
-    height: 64px;
-    padding: 4px 12px;
-  }
-
-  .palette-item {
-    width: 72px;
-    height: 72px;
-  }
-
-  .palette-item img {
-    width: 54px;
-    height: 54px;
-  }
-
-  #inspector-container {
-    bottom: 76px;
-    right: 16px;
-    max-width: 300px;
-  }
-
-  #webmcp-container {
-    bottom: 76px;
-    left: 16px;
-  }
-
-  .webmcp-panel:not(.collapsed) {
-    max-width: min(500px, calc(100vw - 40px));
-    max-height: 280px;
-  }
-}
-
-
 /* Scrollbar styling for palette */
 #palette-container::-webkit-scrollbar {
   height: 8px;
@@ -479,7 +737,7 @@ html, body {
 /* WebMCP Panel - Floating overlay above bottom-left */
 #webmcp-container {
   position: fixed;
-  bottom: 70px;
+  bottom: 80px;
   left: 12px;
   z-index: 30;
   width: auto;
@@ -501,11 +759,11 @@ html, body {
 .webmcp-panel.collapsed {
   display: inline-flex;
   align-items: center;
-  padding: 6px 12px;
-  min-height: 28px;
+  padding: 0;
+  min-height: 32px;
   background-color: var(--panel-bg);
   border: 1px solid var(--border-color);
-  border-radius: 14px;
+  border-radius: 16px;
   font-size: 12px;
   color: var(--text-primary);
   white-space: nowrap;
@@ -517,9 +775,20 @@ html, body {
   border-color: var(--accent-color);
 }
 
+.webmcp-panel.collapsed .webmcp-panel-header {
+  padding: 4px 10px;
+  gap: 8px;
+  border-bottom: none;
+  background: transparent;
+}
+
+.webmcp-panel.collapsed .webmcp-panel-title {
+  font-size: 12px;
+}
+
 .webmcp-panel:not(.collapsed) {
   max-width: min(440px, calc(100vw - 32px));
-  max-height: 240px;
+  max-height: 250px;
   min-width: 280px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
 }
@@ -528,25 +797,49 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 12px 16px;
+  gap: 8px;
+  padding: 10px 14px;
   background-color: var(--bg-light);
   border-bottom: 1px solid var(--border-color);
   flex-shrink: 0;
 }
 
 .webmcp-panel-title {
-  font-size: 16px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--text-primary);
 }
 
+.webmcp-panel-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 10px;
+  font-size: 10px;
+  font-weight: 700;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.webmcp-panel-badge.connected {
+  background-color: rgba(46, 204, 113, 0.2);
+  border: 1px solid var(--success-color);
+  color: #b7f5cf;
+}
+
+.webmcp-panel-badge.manual {
+  background-color: rgba(255, 255, 255, 0.08);
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+}
+
 .webmcp-panel-toggle {
-  padding: 6px 12px;
+  padding: 4px 10px;
   background-color: var(--bg-medium);
   border: 1px solid var(--border-color);
   border-radius: 4px;
   color: var(--text-primary);
-  font-size: 12px;
+  font-size: 11px;
   cursor: pointer;
   transition: background-color 0.2s ease, border-color 0.2s ease;
 }
@@ -559,20 +852,41 @@ html, body {
 .webmcp-panel-content {
   flex: 1;
   min-height: 0;
-  padding: 12px 16px;
+  padding: 10px 14px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 8px;
   overflow: hidden;
 }
 
 .webmcp-panel-status {
-  padding: 8px 12px;
+  padding: 6px 10px;
   background-color: var(--bg-medium);
   border: 1px solid var(--border-color);
   border-radius: 4px;
-  font-size: 13px;
+  font-size: 12px;
   color: var(--text-secondary);
+}
+
+.webmcp-copy-summary-btn {
+  padding: 6px 10px;
+  background-color: var(--bg-light);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  color: var(--text-primary);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: center;
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.webmcp-copy-summary-btn:hover {
+  background-color: var(--border-color);
+  border-color: var(--accent-color);
+}
+
+.webmcp-copy-summary-btn[data-copied="true"] {
+  border-color: var(--success-color);
 }
 
 .webmcp-panel-log-list {
@@ -581,23 +895,34 @@ html, body {
   margin: 0;
   flex: 1;
   min-height: 0;
-  max-height: 100px;
+  max-height: 110px;
   overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 6px;
 }
 
 .webmcp-log-entry {
-  padding: 8px 12px;
+  padding: 6px 10px;
   background-color: var(--bg-medium);
   border: 1px solid var(--border-color);
   border-radius: 4px;
   font-size: 12px;
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
   align-items: center;
+}
+
+.webmcp-log-jumpable {
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.webmcp-log-jumpable:hover {
+  border-color: var(--accent-color);
+  background-color: rgba(15, 52, 96, 0.9);
 }
 
 .webmcp-log-time {
@@ -619,9 +944,16 @@ html, body {
   font-family: monospace;
 }
 
+.webmcp-log-coord {
+  font-family: monospace;
+  font-size: 11px;
+  color: #7dd3fc;
+  margin-left: auto;
+}
+
 .webmcp-log-summary {
   width: 100%;
-  margin-top: 4px;
+  margin-top: 2px;
   padding-top: 4px;
   border-top: 1px solid var(--border-color);
   color: var(--text-secondary);
@@ -655,12 +987,13 @@ html, body {
 
 /* Tech button styling with dark theme */
 .tech-btn {
-  padding: 4px 8px;
+  padding: 6px 8px;
   background-color: var(--bg-medium);
   border: 1px solid var(--border-color);
   border-radius: 4px;
   color: var(--text-primary);
   font-size: 11px;
+  text-align: left;
   cursor: pointer;
   transition: background-color 0.2s ease, border-color 0.2s ease;
 }
@@ -716,14 +1049,18 @@ html, body {
 }
 
 /* ============================================================================
-   Minimap Styles
+   Minimap Styles (inside #game-container via display: contents wrapper)
    ============================================================================ */
+
+#minimap-container {
+  display: contents;
+}
 
 .minimap-container {
   position: absolute;
-  bottom: 80px;
-  right: 20px;
-  z-index: 100;
+  bottom: 12px;
+  right: 12px;
+  z-index: 40;
   background-color: var(--panel-bg);
   border: 2px solid var(--border-color);
   border-radius: 8px;
@@ -735,9 +1072,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 6px;
-  padding-bottom: 4px;
-  border-bottom: 1px solid var(--border-color);
+  margin-bottom: 4px;
 }
 
 .minimap-toggle-btn {
@@ -798,18 +1133,96 @@ html, body {
 }
 
 /* ============================================================================
-   Mobile Responsive Styles (max-width: 768px)
+   Touch Target Enforcement (coarse pointers)
+   ============================================================================ */
+
+@media (pointer: coarse) {
+  .inspector-close-btn,
+  .tutorial-card-toggle,
+  .palette-btn,
+  .palette-action-btn,
+  .palette-preselect-bar select,
+  .inspector-panel select {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+/* ============================================================================
+   Medium Desktop / Tablet Landscape (769px - 1024px)
+   ============================================================================ */
+
+@media (max-width: 1024px) and (min-width: 769px) {
+  #hud-container {
+    min-height: 42px;
+    padding: 3px 8px;
+  }
+
+  #palette-container {
+    min-height: 64px;
+    height: auto;
+    padding: 4px 8px;
+  }
+
+  #inspector-container {
+    bottom: 80px;
+    right: 170px;
+    max-width: 240px;
+  }
+
+  .webmcp-panel:not(.collapsed) {
+    max-width: min(360px, calc(100vw - 32px));
+    max-height: 220px;
+  }
+}
+
+/* ============================================================================
+   Desktop 1280x720 and above
+   ============================================================================ */
+
+@media (min-width: 1280px) and (min-height: 720px) {
+  #hud-container {
+    min-height: 44px;
+  }
+
+  #palette-container {
+    min-height: 64px;
+    height: auto;
+  }
+
+  #inspector-container {
+    bottom: 80px;
+    right: 176px;
+  }
+
+  #webmcp-container {
+    bottom: 80px;
+    left: 12px;
+  }
+
+  .webmcp-panel:not(.collapsed) {
+    max-width: min(440px, calc(100vw - 32px));
+    max-height: 240px;
+  }
+}
+
+/* ============================================================================
+   Mobile & Tablet Portrait Responsive Styles (max-width: 768px)
+   Covers 768x1024, 390x844, 375x667
    ============================================================================ */
 
 @media (max-width: 768px) {
-  /* Adjust top HUD for horizontal overflow - reduce height and compact elements */
   #hud-container {
-    height: 40px;
-    max-height: 44px;
-    padding: 2px 8px;
-    flex-wrap: nowrap;
+    min-height: 48px;
+    height: auto;
+    max-height: 54px;
+    padding: 2px 6px;
+    overflow: visible;
+  }
+
+  .hud-bar {
+    gap: 4px;
     overflow-x: auto;
-    overflow-y: visible;
   }
 
   .hud-item {
@@ -818,37 +1231,82 @@ html, body {
     min-width: fit-content;
   }
 
-  /* Hide overflow elements on mobile */
+  /* Secondary telemetry moves into .info-drawer on mobile/tablet */
   .building-counts,
   .tutorial-display,
   .quests-display {
     display: none;
   }
 
+  .info-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
   .seed-input {
     font-size: 16px !important;
     min-width: 80px;
+    min-height: 44px;
   }
 
-  select, input[type="text"], input[type="number"] {
+  select,
+  input[type="text"],
+  input[type="number"],
+  .palette-preselect-bar select,
+  .inspector-panel select {
     font-size: 16px !important;
+    min-height: 44px;
+    min-width: 44px;
   }
 
-  /* Two-row bottom dock: actions on top row always visible, palette swipable on bottom row */
+  /* Enforce >= 44x44px touch targets for interactive controls on <= 768px */
+  button,
+  .palette-btn,
+  .palette-action-btn,
+  .inspector-close-btn,
+  .tutorial-card-toggle,
+  .info-toggle-btn,
+  .webmcp-panel-toggle,
+  .minimap-toggle-btn,
+  .info-close-btn,
+  .tech-close-btn,
+  .webmcp-copy-summary-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  /* Two-row (plus optional preselect row) bottom dock without clipping */
   #palette-container {
     flex-direction: column;
     height: auto;
-    min-height: 100px;
-    max-height: 120px;
-    padding: 2px 8px;
-    overflow-x: auto;
-    overflow-y: hidden;
+    min-height: 104px;
+    max-height: 184px;
+    padding: 4px 8px;
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  .palette-bar-slot {
+    overflow-x: visible;
+    width: 100%;
   }
 
   .palette-wrapper {
     flex-wrap: wrap !important;
-    min-height: 52px !important;
+    min-height: 96px !important;
     height: auto !important;
+    overflow-x: visible !important;
+  }
+
+  .palette-action-group {
+    order: 1;
+    width: 100%;
+    overflow-x: auto;
+    justify-content: flex-start;
+    flex-shrink: 0;
   }
 
   .palette-building-group {
@@ -860,22 +1318,19 @@ html, body {
     -webkit-overflow-scrolling: touch;
   }
 
-  .palette-action-group {
-    order: 1;
+  .palette-preselect-bar {
+    order: 3;
     width: 100%;
-    justify-content: space-around;
-    flex-shrink: 0;
+    flex-wrap: wrap;
   }
 
   .palette-btn {
-    min-width: 44px;
-    min-height: 44px;
-    padding: 8px 12px;
+    padding: 6px 10px;
   }
 
   .palette-icon {
-    width: 32px;
-    height: 32px;
+    width: 28px;
+    height: 28px;
   }
 
   .palette-label {
@@ -883,55 +1338,65 @@ html, body {
   }
 
   .palette-action-btn {
-    min-width: 44px;
-    min-height: 44px;
-    padding: 8px 12px;
-    font-size: 13px;
+    padding: 6px 10px;
+    font-size: 12px;
   }
 
-  /* Inspector positioned directly above bottom palette dock */
-  #inspector-container {
-    position: fixed;
-    bottom: calc(108px + env(safe-area-inset-bottom, 0px));
-    right: 10px;
-    left: 10px;
-    max-width: none;
-    z-index: 60;
+  /* Camera controls top-left inside #game-container */
+  #camera-controls {
+    top: 8px !important;
+    left: 8px !important;
+    gap: 4px !important;
   }
 
-  .inspector-panel {
-    max-width: none;
-    margin: 0 auto;
-    max-height: 40vh;
-    overflow-y: auto;
-    background-color: rgba(22, 33, 62, 0.98);
-    backdrop-filter: blur(8px);
-    border-radius: 12px 12px 0 0;
-    border: 2px solid var(--border-color);
-    border-bottom: none;
+  #camera-controls button {
+    width: 44px !important;
+    height: 44px !important;
+    min-width: 44px !important;
+    min-height: 44px !important;
+    font-size: 20px !important;
   }
 
-  .inspector-close-btn {
-    min-width: 40px;
-    min-height: 40px;
-    font-size: 24px;
+  /* Tutorial card compact top-right pill when collapsed, wider when expanded */
+  #tutorial-card-container {
+    top: 8px;
+    right: 8px;
+    z-index: 45;
+    max-width: min(215px, calc(100% - 158px));
   }
 
-  /* WebMCP panel adjusted to not conflict with minimap - positioned below inspector */
-  #webmcp-container {
-    bottom: calc(180px + env(safe-area-inset-bottom, 0px));
-    left: 10px;
+  #tutorial-card-container:has(.tutorial-card:not(.collapsed)) {
+    max-width: min(320px, calc(100% - 16px));
+    z-index: 65;
   }
 
-  .webmcp-panel:not(.collapsed) {
-    max-width: min(320px, calc(100vw - 32px));
+  .tutorial-card-header {
+    padding: 4px 8px;
+    gap: 6px;
+  }
+
+  .tutorial-card.collapsed .tutorial-card-title-group {
+    flex-wrap: nowrap;
+    gap: 4px;
+    overflow: hidden;
+  }
+
+  .tutorial-card.collapsed .tutorial-card-title {
+    font-size: 11px;
+    white-space: nowrap;
+  }
+
+  .tutorial-card-body {
     max-height: 200px;
   }
 
-  /* Minimap repositioned to avoid conflicts - above WebMCP */
+  /* Minimap compact top-right below #tutorial-card-container */
   .minimap-container {
-    bottom: calc(220px + env(safe-area-inset-bottom, 0px));
-    right: 10px;
+    top: 72px;
+    right: 8px;
+    bottom: auto;
+    z-index: 40;
+    padding: 6px;
   }
 
   .minimap-canvas {
@@ -939,30 +1404,58 @@ html, body {
     height: 100px;
   }
 
-  /* Camera controls larger touch targets */
-  #camera-controls {
-    top: calc(env(safe-area-inset-top, 0px) + 10px);
-    left: 10px;
+  /* WebMCP panel compact pill bottom-left directly above #palette-container */
+  #webmcp-container {
+    bottom: calc(114px + env(safe-area-inset-bottom, 0px));
+    left: 8px;
+    right: auto;
+    z-index: 35;
+  }
+
+  #app:has(.palette-preselect-bar[style*="display: flex"]) #webmcp-container {
+    bottom: calc(174px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .webmcp-panel.collapsed .webmcp-panel-header {
+    padding: 2px 8px;
     gap: 6px;
   }
 
-  #camera-controls button {
-    width: 48px;
-    height: 48px;
+  .webmcp-panel:not(.collapsed) {
+    max-width: min(340px, calc(100vw - 16px));
+    max-height: 200px;
+    min-width: 240px;
+  }
+
+  /* Full-width bottom-sheet inspector directly above #palette-container at z-index: 70 */
+  #inspector-container {
+    position: fixed;
+    bottom: calc(110px + env(safe-area-inset-bottom, 0px));
+    right: 8px;
+    left: 8px;
+    max-width: none;
+    z-index: 70;
+  }
+
+  #app:has(.palette-preselect-bar[style*="display: flex"]) #inspector-container {
+    bottom: calc(172px + env(safe-area-inset-bottom, 0px));
+  }
+
+  .inspector-panel {
+    width: 100%;
+    max-width: none;
+    margin: 0 auto;
+    max-height: 40dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    background-color: rgba(22, 33, 62, 0.98);
+    backdrop-filter: blur(8px);
+    border-radius: 12px 12px 0 0;
+    border: 2px solid var(--border-color);
+  }
+
+  .inspector-close-btn {
     font-size: 22px;
-    min-width: 48px;
-    min-height: 48px;
-  }
-
-  /* Ensure buttons have minimum touch target size */
-  button {
-    min-width: 44px;
-    min-height: 44px;
-  }
-
-  /* Larger input/select font sizes for mobile */
-  input, select {
-    font-size: 16px !important;
   }
 
   /* Mobile popover/drawer positioning - fixed overlay to prevent clipping */
@@ -974,85 +1467,42 @@ html, body {
     left: 8px !important;
     right: 8px !important;
     width: auto !important;
-    max-height: 60dvh !important;
+    max-width: none !important;
+    max-height: 65dvh !important;
     overflow-y: auto !important;
-    top: 50px !important;
+    top: 54px !important;
     z-index: 100 !important;
-  }
-
-  /* Info drawer specific styling */
-  .info-drawer {
-    max-height: 70dvh !important;
   }
 }
 
 /* ============================================================================
-   Short Height Breakpoint (max-height: 500px)
+   Short Height Breakpoint (max-height: 500px) - preserve 44x44px touch targets
    ============================================================================ */
 
 @media (max-height: 500px) {
-  /* Compact HUD for short screens */
   #hud-container {
-    height: 36px;
-    max-height: 40px;
-    padding: 1px 6px;
+    min-height: 44px;
+    padding: 2px 6px;
   }
 
   .hud-item {
-    padding: 2px 4px;
-    font-size: 10px;
-  }
-
-  /* Compact two-row dock */
-  #palette-container {
-    min-height: 80px;
-    max-height: 100px;
-  }
-
-  .palette-action-group {
-    justify-content: space-around;
-  }
-
-  .palette-action-btn {
-    min-width: 40px;
-    min-height: 40px;
-    padding: 6px 10px;
-    font-size: 12px;
-  }
-
-  .palette-building-group {
-    order: 2;
-  }
-
-  /* Compact inspector */
-  #inspector-container {
-    bottom: calc(env(safe-area-inset-bottom, 0px) + 5px);
-  }
-
-  .inspector-panel {
-    max-height: 30vh;
-    padding: 6px 10px;
+    padding: 2px 6px;
     font-size: 11px;
   }
 
-  /* Smaller minimap */
+  .inspector-panel {
+    max-height: 36dvh;
+    padding: 8px 10px;
+  }
+
   .minimap-canvas {
     width: 80px;
     height: 80px;
   }
-
-  /* Adjust camera controls */
-  #camera-controls button {
-    width: 40px;
-    height: 40px;
-    font-size: 18px;
-    min-width: 40px;
-    min-height: 40px;
-  }
 }
 
 /* ============================================================================
-   Desktop Layout (>= 1024px) - Maintain original behavior
+   Desktop Layout (>= 1024px)
    ============================================================================ */
 
 @media (min-width: 1024px) {
@@ -1060,16 +1510,20 @@ html, body {
     overflow: visible;
   }
 
+  .info-toggle-btn {
+    display: none;
+  }
+
   #palette-container {
     flex-direction: row;
-    height: 58px;
-    max-height: 68px;
+    height: auto;
+    min-height: 64px;
   }
 
   .palette-wrapper {
     flex-wrap: nowrap !important;
-    min-height: 64px !important;
-    height: 64px !important;
+    min-height: 52px !important;
+    height: auto !important;
   }
 
   .palette-building-group {
@@ -1082,15 +1536,59 @@ html, body {
     width: auto;
   }
 
+  .palette-preselect-bar {
+    order: 3;
+    width: auto;
+  }
+
   #inspector-container {
-    bottom: 70px;
-    right: 12px;
+    bottom: 80px;
+    right: 176px;
     left: auto;
     max-width: 280px;
+    z-index: 35;
   }
 
   .inspector-panel {
     max-width: 280px;
-    border-radius: 6px;
+    border-radius: 8px;
+  }
+}
+
+/* ============================================================================
+   Desktop 1920x1080 and above (placed after >=1024px so overrides apply cleanly)
+   ============================================================================ */
+
+@media (min-width: 1920px) and (min-height: 1080px) {
+  #hud-container {
+    min-height: 48px;
+    padding: 6px 12px;
+  }
+
+  .hud-item {
+    padding: 5px 10px;
+    font-size: 13px;
+  }
+
+  #palette-container {
+    min-height: 68px;
+    height: auto;
+    padding: 6px 12px;
+  }
+
+  #inspector-container {
+    bottom: 88px;
+    right: 184px;
+    max-width: 300px;
+  }
+
+  #webmcp-container {
+    bottom: 88px;
+    left: 16px;
+  }
+
+  .webmcp-panel:not(.collapsed) {
+    max-width: min(500px, calc(100vw - 40px));
+    max-height: 280px;
   }
 }

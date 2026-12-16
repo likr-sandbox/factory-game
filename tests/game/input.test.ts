@@ -802,5 +802,42 @@ describe("computeBeltPreviewPath", () => {
       expect(world.tiles[10]![11]!.buildingId).toBeNull();
       expect(world.tiles[11]![10]!.buildingId).toBeNull();
     });
+
+    it("respects selectedUndergroundMode override vs null auto-inference and eyedropPending click flow", () => {
+      world.unlockedTechs.push("underground_belt", "filter_splitter");
+      for (let x = 10; x <= 20; x++) {
+        world.tiles[10]![x]!.terrain = "grass";
+        world.tiles[10]![x]!.deposit = null;
+      }
+
+      // Override "out" overrides auto-inferred "in"
+      const s = createInputState();
+      s.mode = "place";
+      s.selectedBuilding = "underground_belt";
+      s.direction = "E";
+      s.selectedUndergroundMode = "out";
+      expect(handleTileClick(world, s, 10, 10).success).toBe(true);
+      expect(world.buildings[world.tiles[10]![10]!.buildingId!]!.undergroundMode).toBe("out");
+
+      // Null restores auto-inference ("in" at 12,10 then "out" at 14,10)
+      s.selectedUndergroundMode = null;
+      expect(handleTileClick(world, s, 12, 10).success).toBe(true);
+      expect(world.buildings[world.tiles[10]![12]!.buildingId!]!.undergroundMode).toBe("in");
+      expect(handleTileClick(world, s, 14, 10).success).toBe(true);
+      expect(world.buildings[world.tiles[10]![14]!.buildingId!]!.undergroundMode).toBe("out");
+
+      // eyedropPending: click copies existing smelter without placing
+      const smRes = placeBuilding(world, { x: 16, y: 12, type: "smelter", direction: "W", recipeId: "copper_plate" });
+      expect(smRes.success).toBe(true);
+      s.selectedBuilding = "belt";
+      s.direction = "E";
+      s.eyedropPending = true;
+      const pickRes = handleTileClick(world, s, 16, 12);
+      expect(pickRes.success).toBe(true);
+      expect(s.eyedropPending).toBe(false);
+      expect(s.selectedBuilding).toBe("smelter");
+      expect(s.direction).toBe("W");
+      expect(s.selectedRecipe).toBe("copper_plate");
+    });
   });
 });

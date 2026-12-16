@@ -9,14 +9,26 @@ import { stepTick } from "./sim/engine";
 import { createPhaserConfig } from "./game/config";
 import { FactoryScene } from "./game/FactoryScene";
 import { mountMinimap } from "./game/minimap";
-import { createInputState, type InputState, repairBuilding, applyRecipe } from "./game/input";
+import {
+  createInputState,
+  type InputState,
+  repairBuilding,
+  applyRecipe,
+  flipCornerFirst,
+  eyedropAt,
+} from "./game/input";
 import { setRecipe } from "./sim/actions";
+import { RECIPE_CATALOG } from "./sim/catalog";
+import { isRecipeUnlocked } from "./sim/progression";
+import { getFactorySummary } from "./sim/query";
+import { isMuted, toggleMute } from "./game/audio";
 import { mountHud, type HudHandle } from "./ui/hud";
 import { mountPaletteBar, type PaletteBarHandle } from "./ui/paletteBar";
 import { createInspector, type InspectorHandle } from "./ui/inspector";
+import { mountTutorialCard, type TutorialCardHandle } from "./ui/tutorialCard";
 import { registerFactoryWebMcpTools } from "./webmcp/bridge";
 import { mountWebMcpPanel } from "./ui/webmcpPanel";
-import type { ModelContextLike, WebMcpHandle } from "./webmcp/types";
+import type { ModelContextLike, WebMcpHandle, ToolCallLogEntry } from "./webmcp/types";
 import { TICKS_PER_SECOND } from "./sim/constants";
 
 // Base tick interval in milliseconds (60 FPS target)
@@ -40,6 +52,7 @@ let scene: FactoryScene | null = null;
 let hud: HudHandle | null = null;
 let paletteBar: PaletteBarHandle | null = null;
 let inspector: InspectorHandle | null = null;
+let tutorialCard: TutorialCardHandle | null = null;
 let webmcpHandle: WebMcpHandle | null = null;
 let minimapHandle: ReturnType<typeof mountMinimap> | null = null;
 
@@ -141,8 +154,9 @@ export function initGame(doc: Document = globalThis.document as Document): void 
   // Create dedicated palette bar container inside paletteContainer
   // This prevents mountPaletteBar's innerHTML="" from detaching inspectorContainer
   const paletteBarContainer = doc.createElement("div");
+  paletteBarContainer.className = "palette-bar-slot";
   // Use responsive flex styling: flex:1 1 auto allows growth/shrink without forcing wrapping, align-items/center for proper layout
-  paletteBarContainer.style.cssText = "flex:1 1 auto;min-width:0;display:flex;align-items:center;gap:6px;overflow-x:auto;";
+  paletteBarContainer.style.cssText = "flex:1 1 auto;min-width:0;width:100%;display:flex;align-items:center;gap:6px;overflow-x:auto;";
   paletteContainer.insertBefore(paletteBarContainer, inspectorContainer);
 
   // Create scene instance (shared between main loop and Phaser)
@@ -151,6 +165,19 @@ export function initGame(doc: Document = globalThis.document as Document): void 
   // Bind the active world and input state to the scene
   scene.setContext(activeWorld, inputState);
 
+  const syncUi = (syncOptions?: { syncScene?: boolean; syncMinimap?: boolean }): void => {
+    if (syncOptions?.syncScene) {
+      scene?.syncWorld(activeWorld);
+    }
+    hud?.update(activeWorld);
+    paletteBar?.sync(activeWorld, inputState);
+    inspector?.update(activeWorld, inputState.inspectedCoord);
+    tutorialCard?.update(activeWorld);
+    if (syncOptions?.syncMinimap) {
+      minimapHandle?.update(activeWorld, scene?.getCameraViewport());
+    }
+  };
+
   // Mount UI components
   hud = mountHud(hudContainer, {
     onSpeedChange: (speed) => setSimulationSpeed(speed),
@@ -158,10 +185,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     onUnlockTech: (techId) => {
       const result = unlockTechAction(activeWorld, techId as AnyTechId);
       if (result.success) {
-        scene?.syncWorld(activeWorld);
-        hud?.update(activeWorld);
-        paletteBar?.sync(activeWorld, inputState);
-        inspector?.update(activeWorld, inputState.inspectedCoord);
+        syncUi({ syncScene: true });
         paletteBar?.setFeedback(null);
       } else {
         paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
@@ -174,6 +198,13 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       inputState.isDraggingBelt = false;
       inputState.dragStartX = null;
       inputState.dragStartY = null;
+      inputState.isDraggingDemolish = false;
+      inputState.demolishStartX = null;
+      inputState.demolishStartY = null;
+      inputState.selectedRecipe = "iron_plate";
+      inputState.selectedFilter = null;
+      inputState.selectedUndergroundMode = null;
+      inputState.eyedropPending = false;
       paletteBar?.setFeedback(null);
       const speedBtns = hudContainer.querySelectorAll?.(".speed-btn");
       if (speedBtns) {
@@ -187,20 +218,24 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       }
       scene?.setContext(activeWorld, inputState);
       scene?.renderTerrainTilemap();
-      scene?.syncWorld(activeWorld);
-      hud?.update(activeWorld);
-      paletteBar?.sync(activeWorld, inputState);
-      inspector?.update(activeWorld, inputState.inspectedCoord);
-      minimapHandle?.update(activeWorld, scene?.getCameraViewport());
+      syncUi({ syncScene: true, syncMinimap: true });
       scene?.centerCameraOnHub();
     },
     onRepairAll: () => {
       repairAllBuildings(activeWorld);
-      scene?.syncWorld(activeWorld);
-      hud?.update(activeWorld);
-      paletteBar?.sync(activeWorld, inputState);
-      inspector?.update(activeWorld, inputState.inspectedCoord);
+      syncUi({ syncScene: true });
       paletteBar?.setFeedback(null);
+    },
+    onToggleXRay: () => {
+      const enabled = scene?.toggleXRay?.();
+      if (typeof enabled === "boolean") {
+        hud?.setXRayActive?.(enabled);
+        paletteBar?.setXRayActive?.(enabled);
+      }
+    },
+    onToggleMute: () => {
+      const muted = toggleMute();
+      hud?.setMuted?.(muted);
     },
   });
 
@@ -209,11 +244,17 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     onBuildingSelect: (building) => {
       inputState.selectedBuilding = building;
       inputState.mode = "place";
-      // Sync selectedRecipe to building's default unlocked recipe if needed
-      if (building === "smelter" && inputState.selectedRecipe !== "iron_plate") {
-        inputState.selectedRecipe = "iron_plate";
-      } else if (building === "assembler" && inputState.selectedRecipe !== "iron_gear") {
-        inputState.selectedRecipe = "iron_gear";
+      inputState.eyedropPending = false;
+      // Preserve selectedRecipe if it belongs to the selected smelter/assembler and is unlocked
+      if (building === "smelter" || building === "assembler") {
+        const current = inputState.selectedRecipe;
+        const isMatchingAndUnlocked =
+          current !== null &&
+          RECIPE_CATALOG[current]?.building === building &&
+          isRecipeUnlocked(activeWorld, current);
+        if (!isMatchingAndUnlocked) {
+          inputState.selectedRecipe = building === "smelter" ? "iron_plate" : "iron_gear";
+        }
       }
       // Immediately sync and check if building is unlocked using read-only check
       paletteBar?.sync(activeWorld, inputState);
@@ -228,11 +269,13 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       paletteBar?.sync(activeWorld, inputState);
     },
     onDemolish: () => {
+      inputState.eyedropPending = false;
       inputState.mode = "demolish";
       paletteBar?.sync(activeWorld, inputState);
       paletteBar?.setFeedback(null);
     },
     onInspectToggle: () => {
+      inputState.eyedropPending = false;
       inputState.mode = inputState.mode === "inspect" ? "place" : "inspect";
       paletteBar?.sync(activeWorld, inputState);
       paletteBar?.setFeedback(null);
@@ -242,8 +285,54 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       }
     },
     onPanMode: () => {
+      inputState.eyedropPending = false;
       inputState.mode = "pan";
       paletteBar?.sync(activeWorld, inputState);
+    },
+    onSelectRecipe: (recipeId) => {
+      inputState.selectedRecipe = recipeId;
+      paletteBar?.sync(activeWorld, inputState);
+    },
+    onSelectFilter: (material) => {
+      inputState.selectedFilter = material;
+      paletteBar?.sync(activeWorld, inputState);
+    },
+    onSelectUndergroundMode: (mode) => {
+      inputState.selectedUndergroundMode = mode;
+      paletteBar?.sync(activeWorld, inputState);
+    },
+    onFlipCorner: () => {
+      flipCornerFirst(inputState);
+      paletteBar?.sync(activeWorld, inputState);
+    },
+    onEyedropMode: () => {
+      if (inputState.inspectedCoord) {
+        const ok = eyedropAt(
+          activeWorld,
+          inputState,
+          inputState.inspectedCoord.x,
+          inputState.inspectedCoord.y
+        );
+        if (ok) {
+          paletteBar?.setFeedback(null);
+        } else {
+          inputState.eyedropPending = true;
+          inputState.mode = "inspect";
+          paletteBar?.setFeedback("コピーする建物をクリック/タップしてください");
+        }
+      } else {
+        inputState.eyedropPending = true;
+        inputState.mode = "inspect";
+        paletteBar?.setFeedback("コピーする建物をクリック/タップしてください");
+      }
+      paletteBar?.sync(activeWorld, inputState);
+    },
+    onToggleXRay: () => {
+      const enabled = scene?.toggleXRay?.();
+      if (typeof enabled === "boolean") {
+        hud?.setXRayActive?.(enabled);
+        paletteBar?.setXRayActive?.(enabled);
+      }
     },
   });
 
@@ -255,11 +344,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       } else {
         paletteBar?.setFeedback(null);
       }
-      // Sync all UI components immediately
-      scene?.syncWorld(activeWorld);
-      hud?.update(activeWorld);
-      paletteBar?.sync(activeWorld, inputState);
-      inspector?.update(activeWorld, inputState.inspectedCoord);
+      syncUi({ syncScene: true });
     },
     onSetRecipe: (x, y, recipeId) => {
       const result = applyRecipe(activeWorld, x, y, recipeId);
@@ -268,11 +353,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       } else {
         paletteBar?.setFeedback(null);
       }
-      // Sync all UI components immediately
-      scene?.syncWorld(activeWorld);
-      hud?.update(activeWorld);
-      paletteBar?.sync(activeWorld, inputState);
-      inspector?.update(activeWorld, inputState.inspectedCoord);
+      syncUi({ syncScene: true });
     },
     onSetFilter: (x, y, material) => {
       const result = setRecipe(activeWorld, { x, y, filterMaterial: material });
@@ -281,10 +362,16 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       } else {
         paletteBar?.setFeedback(null);
       }
-      scene?.syncWorld(activeWorld);
-      hud?.update(activeWorld);
-      paletteBar?.sync(activeWorld, inputState);
-      inspector?.update(activeWorld, inputState.inspectedCoord);
+      syncUi({ syncScene: true });
+    },
+    onSetUndergroundMode: (x, y, undergroundMode) => {
+      const result = setRecipe(activeWorld, { x, y, undergroundMode });
+      if (!result.success) {
+        paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
+      } else {
+        paletteBar?.setFeedback(null);
+      }
+      syncUi({ syncScene: true });
     },
     onClose: () => {
       inputState.inspectedCoord = null;
@@ -292,20 +379,48 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     },
   });
 
+  // Dynamically create tutorial card container inside #game-container (safe with minimal DOM stubs)
+  let tutorialCardContainer = doc.getElementById("tutorial-card-container");
+  if (!tutorialCardContainer) {
+    tutorialCardContainer = doc.createElement("div");
+    tutorialCardContainer.id = "tutorial-card-container";
+    (gameContainer ?? doc.body)?.appendChild?.(tutorialCardContainer);
+  }
+  const isNarrowViewport =
+    typeof globalThis.window !== "undefined" &&
+    (typeof globalThis.window.matchMedia === "function"
+      ? globalThis.window.matchMedia("(max-width: 768px)").matches
+      : typeof globalThis.window.innerWidth === "number" &&
+        globalThis.window.innerWidth > 0 &&
+        globalThis.window.innerWidth <= 768);
+  if (tutorialCardContainer) {
+    tutorialCard = mountTutorialCard(tutorialCardContainer, {
+      initialCollapsed: isNarrowViewport,
+    });
+  }
+
   // Register WebMCP tools and mount panel
   webmcpHandle = registerFactoryWebMcpTools({
     getWorld: () => activeWorld,
     onWorldMutated: () => {
-      scene?.syncWorld(activeWorld);
-      hud?.update(activeWorld);
-      paletteBar?.sync(activeWorld, inputState);
-      inspector?.update(activeWorld, inputState.inspectedCoord);
-      minimapHandle?.update(activeWorld, scene?.getCameraViewport());
+      syncUi({ syncScene: true, syncMinimap: true });
+    },
+    onToolExecuted: (entry: ToolCallLogEntry) => {
+      if (!entry.success) return;
+      const bounds = computeWebMcpHighlightBounds(entry.toolName, entry.input);
+      if (bounds) {
+        scene?.highlightWebMcpTarget?.(bounds.x, bounds.y, bounds.width, bounds.height);
+      }
     },
     env: { document: doc as unknown as { modelContext?: ModelContextLike }, navigator: (globalThis as unknown as { navigator?: { modelContext?: ModelContextLike } }).navigator },
   });
 
-  mountWebMcpPanel(webmcpContainer, webmcpHandle);
+  mountWebMcpPanel(webmcpContainer, webmcpHandle, {
+    onJumpToCoord: (x, y) => {
+      scene?.centerCameraOnTile(x, y);
+    },
+    onCopySummary: () => JSON.stringify(getFactorySummary(activeWorld), null, 2),
+  });
 
   // Create camera controls container inside gameContainer
   const cameraControlsContainer = doc.createElement("div");
@@ -396,17 +511,23 @@ export function initGame(doc: Document = globalThis.document as Document): void 
   }
 
   // Perform initial UI sync immediately after mounting
-  hud?.update(activeWorld);
-  paletteBar?.sync(activeWorld, inputState);
-  inspector?.update(activeWorld, inputState.inspectedCoord);
+  syncUi();
+  hud?.setMuted?.(isMuted());
+  const initialXRay = scene?.isXRayEnabled?.() ?? false;
+  hud?.setXRayActive?.(initialXRay);
+  paletteBar?.setXRayActive?.(initialXRay);
 
   // Subscribe to scene events so canvas clicks (including 調査 tile selection) update UI
   scene?.events?.on?.("worldMutated", () => {
-    hud?.update(activeWorld);
-    paletteBar?.sync(activeWorld, inputState);
-    inspector?.update(activeWorld, inputState.inspectedCoord);
-    minimapHandle?.update(activeWorld, scene?.getCameraViewport());
+    syncUi({ syncMinimap: true });
     paletteBar?.setFeedback(null); // Clear feedback on successful mutation
+  });
+
+  // Subscribe to X-Ray changes (V key or UI toggle) to keep HUD and PaletteBar synced
+  scene?.events?.on?.("xRayChanged", (enabled: unknown) => {
+    const active = Boolean(enabled);
+    hud?.setXRayActive?.(active);
+    paletteBar?.setXRayActive?.(active);
   });
 
   // Subscribe to actionFailed events to display error messages
@@ -435,18 +556,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     uiSyncAccumulatorMs += Math.max(0, deltaTimeMs);
     if (uiSyncAccumulatorMs >= UI_SYNC_INTERVAL_MS) {
       uiSyncAccumulatorMs %= UI_SYNC_INTERVAL_MS;
-      if (hud) {
-        hud.update(activeWorld);
-      }
-      if (paletteBar) {
-        paletteBar.sync(activeWorld, inputState);
-      }
-      if (inspector) {
-        inspector.update(activeWorld, inputState.inspectedCoord);
-      }
-      if (minimapHandle) {
-        minimapHandle.update(activeWorld, scene?.getCameraViewport());
-      }
+      syncUi({ syncMinimap: true });
     }
 
     requestAnimationFrame(gameLoop);
@@ -518,6 +628,113 @@ function rotateDirection(dir: "N" | "E" | "S" | "W"): "N" | "E" | "S" | "W" {
     case "E": return "S";
     case "S": return "W";
     case "W": return "N";
+  }
+}
+
+export interface WebMcpHighlightBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+/**
+ * Compute tile highlight bounding box for a successful WebMCP tool call.
+ */
+export function computeWebMcpHighlightBounds(
+  toolName: string,
+  input: Record<string, unknown> | undefined
+): WebMcpHighlightBounds | null {
+  if (!input || typeof input !== "object") {
+    return null;
+  }
+
+  switch (toolName) {
+    case "place_building":
+    case "set_recipe":
+    case "rotate_building": {
+      if (isFiniteNumber(input.x) && isFiniteNumber(input.y)) {
+        return { x: input.x, y: input.y, width: 1, height: 1 };
+      }
+      return null;
+    }
+    case "place_belt_line": {
+      if (
+        isFiniteNumber(input.startX) &&
+        isFiniteNumber(input.startY) &&
+        isFiniteNumber(input.endX) &&
+        isFiniteNumber(input.endY)
+      ) {
+        const minX = Math.min(input.startX, input.endX);
+        const minY = Math.min(input.startY, input.endY);
+        const width = Math.abs(input.endX - input.startX) + 1;
+        const height = Math.abs(input.endY - input.startY) + 1;
+        return { x: minX, y: minY, width, height };
+      }
+      return null;
+    }
+    case "remove_area":
+    case "inspect_region": {
+      if (
+        isFiniteNumber(input.x) &&
+        isFiniteNumber(input.y) &&
+        isFiniteNumber(input.width) &&
+        isFiniteNumber(input.height)
+      ) {
+        return {
+          x: input.x,
+          y: input.y,
+          width: Math.max(1, input.width),
+          height: Math.max(1, input.height),
+        };
+      }
+      return null;
+    }
+    case "batch_actions": {
+      if (!Array.isArray(input.actions)) {
+        return null;
+      }
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const item of input.actions) {
+        if (!item || typeof item !== "object") continue;
+        const action = item as { kind?: unknown; input?: unknown };
+        if (typeof action.kind !== "string" || !action.input || typeof action.input !== "object") {
+          continue;
+        }
+        const sub = computeWebMcpHighlightBounds(
+          action.kind,
+          action.input as Record<string, unknown>
+        );
+        if (!sub) continue;
+        minX = Math.min(minX, sub.x);
+        minY = Math.min(minY, sub.y);
+        maxX = Math.max(maxX, sub.x + sub.width);
+        maxY = Math.max(maxY, sub.y + sub.height);
+      }
+      if (
+        Number.isFinite(minX) &&
+        Number.isFinite(minY) &&
+        Number.isFinite(maxX) &&
+        Number.isFinite(maxY)
+      ) {
+        return {
+          x: minX,
+          y: minY,
+          width: Math.max(1, maxX - minX),
+          height: Math.max(1, maxY - minY),
+        };
+      }
+      return null;
+    }
+    default:
+      return null;
   }
 }
 

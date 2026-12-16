@@ -531,7 +531,7 @@ describe("initGame", () => {
     }
   });
 
-  it("should register all 10 WebMCP tools when doc.modelContext is provided", () => {
+  it("should register all 13 WebMCP tools when doc.modelContext is provided", () => {
     const modelContext = {
       registerTool: vi.fn(),
     };
@@ -586,10 +586,10 @@ describe("initGame", () => {
       const handle = getWebMcpHandle();
       expect(handle).toBeTruthy();
       expect(handle?.detected).toBe(true);
-      expect(handle?.registeredTools.length).toBe(11);
+      expect(handle?.registeredTools.length).toBe(13);
       
-      // Verify registerTool was called 11 times (once per tool)
-      expect(modelContext.registerTool).toHaveBeenCalledTimes(11);
+      // Verify registerTool was called 13 times (once per tool)
+      expect(modelContext.registerTool).toHaveBeenCalledTimes(13);
     } finally {
       globalThis.requestAnimationFrame = originalRAF;
     }
@@ -1411,5 +1411,88 @@ describe("Phase 0 main.ts P0 regressions", () => {
     expect(capturedInputState!.inspectedCoord).toBeNull();
     expect(capturedInputState!.isDraggingBelt).toBe(false);
     expect(inspectorPanel.style.display).toBe("none");
+  });
+
+  it("wires tutorialCard, X-Ray/Mute sync, recipe preservation, pre-selection, and WebMCP onToolExecuted highlights", async () => {
+    globalThis.requestAnimationFrame = vi.fn(() => 1) as unknown as typeof globalThis.requestAnimationFrame;
+    globalThis.performance = { now: vi.fn().mockReturnValue(0) } as unknown as typeof globalThis.performance;
+
+    let capturedWorld: WorldState | null = null;
+    let capturedInputState: InputState | null = null;
+    const origSetContext = FactoryScene.prototype.setContext;
+    vi.spyOn(FactoryScene.prototype, "setContext").mockImplementation(function (
+      this: FactoryScene,
+      world: WorldState,
+      inputState: InputState
+    ) {
+      capturedWorld = world;
+      capturedInputState = inputState;
+      return origSetContext.call(this, world, inputState);
+    });
+    vi.spyOn(FactoryScene.prototype, "syncWorld").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "renderTerrainTilemap").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "centerCameraOnHub").mockImplementation(() => {});
+    const highlightSpy = vi.spyOn(FactoryScene.prototype, "highlightWebMcpTarget").mockImplementation(() => {});
+
+    const doc = new RichMockDocument();
+    initGame(doc as unknown as Document);
+
+    const gameEl = doc.containers["game-container"]!;
+    const hudEl = doc.containers["hud-container"]!;
+    const paletteEl = doc.containers["palette-container"]!;
+
+    // 1) tutorialCard dynamically mounted inside #game-container
+    const tutorialContainer = gameEl.children.find((c) => c.id === "tutorial-card-container");
+    expect(tutorialContainer).toBeDefined();
+    expect(tutorialContainer!.querySelector(".tutorial-card")).toBeTruthy();
+
+    // 2) X-Ray & Mute HUD buttons + Palette X-Ray button sync
+    const hudXrayBtn = hudEl.querySelector(".xray-btn")!;
+    const paletteXrayBtn = paletteEl.querySelector(".palette-xray-btn")!;
+    hudXrayBtn.dispatchEvent("click");
+    expect(hudXrayBtn.getAttribute("data-active")).toBe("true");
+    expect(paletteXrayBtn.classList.contains("active")).toBe(true);
+
+    const hudMuteBtn = hudEl.querySelector(".mute-btn")!;
+    hudMuteBtn.dispatchEvent("click");
+    expect(hudMuteBtn.getAttribute("data-muted")).toBe("true");
+    hudMuteBtn.dispatchEvent("click");
+    expect(hudMuteBtn.getAttribute("data-muted")).toBe("false");
+
+    // 3) Recipe preservation across non-crafter re-select & undergroundMode pre-select
+    capturedWorld!.unlockedTechs.push("high_efficiency", "underground_belt");
+    capturedInputState!.selectedBuilding = "smelter";
+    capturedInputState!.selectedRecipe = "iron_plate_high";
+    // Select belt then smelter via palette buttons
+    const beltBtn = paletteEl.querySelectorAll("button").find((b) => b.getAttribute("data-building") === "belt")!;
+    const smelterBtn = paletteEl.querySelectorAll("button").find((b) => b.getAttribute("data-building") === "smelter")!;
+    beltBtn.dispatchEvent("click");
+    smelterBtn.dispatchEvent("click");
+    expect(capturedInputState!.selectedRecipe).toBe("iron_plate_high");
+
+    const ugSelect = paletteEl.querySelector(".palette-underground-select")!;
+    ugSelect.value = "out";
+    ugSelect.dispatchEvent("change", { target: ugSelect });
+    expect(capturedInputState!.selectedUndergroundMode).toBe("out");
+
+    // 4) WebMCP onToolExecuted highlight bounds (single-tile, belt-line, batch, and skipped on failure)
+    const handle = getWebMcpHandle()!;
+    await handle.invokeTool("place_building", { x: 10, y: 12, type: "belt", direction: "E" });
+    expect(highlightSpy).toHaveBeenLastCalledWith(10, 12, 1, 1);
+
+    await handle.invokeTool("place_belt_line", { startX: 15, startY: 14, endX: 12, endY: 16 });
+    expect(highlightSpy).toHaveBeenLastCalledWith(12, 14, 4, 3);
+
+    await handle.invokeTool("batch_actions", {
+      actions: [
+        { kind: "place_building", input: { x: 20, y: 20, type: "belt", direction: "E" } },
+        { kind: "place_building", input: { x: 23, y: 22, type: "belt", direction: "E" } },
+      ],
+    });
+    expect(highlightSpy).toHaveBeenLastCalledWith(20, 20, 4, 3);
+
+    highlightSpy.mockClear();
+    await handle.invokeTool("place_building", { x: 31, y: 31, type: "belt", direction: "E" }); // fails OCCUPIED
+    expect(highlightSpy).not.toHaveBeenCalled();
   });
 });

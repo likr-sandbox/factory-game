@@ -1,5 +1,5 @@
 // Manual input controller for gameplay tool state and action dispatchers
-import type { WorldState, Direction, BuildingState, RecipeId, MaterialId, ActionResult, BuildingType } from "../sim/types";
+import type { WorldState, Direction, BuildingState, RecipeId, MaterialId, ActionResult, BuildingType, UndergroundMode } from "../sim/types";
 import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, inferUndergroundMode } from "../sim/actions";
 import { isHubTile, getTile, inBounds } from "../sim/world";
 import { RECIPE_CATALOG } from "../sim/catalog";
@@ -13,6 +13,8 @@ export interface InputState {
   direction: Direction;
   selectedRecipe: RecipeId | null;
   selectedFilter: MaterialId | null;
+  selectedUndergroundMode?: UndergroundMode | null;
+  eyedropPending?: boolean;
   inspectedCoord: { x: number; y: number } | null;
   cornerFirst: "x" | "y";
   isDraggingBelt: boolean;
@@ -36,6 +38,8 @@ const initialState: InputState = {
   direction: "E",
   selectedRecipe: "iron_plate",
   selectedFilter: null,
+  selectedUndergroundMode: null,
+  eyedropPending: false,
   inspectedCoord: null,
   cornerFirst: "x",
   isDraggingBelt: false,
@@ -76,6 +80,13 @@ export function handleTileClick(
   x: number,
   y: number
 ): ActionResult {
+  if (state.eyedropPending) {
+    const ok = eyedropAt(world, state, x, y);
+    state.eyedropPending = false;
+    return ok
+      ? { success: true, worldTick: world.tick }
+      : { success: false, error: { code: "NO_BUILDING", message: "No copyable building at tile", details: { x, y } } };
+  }
   if (state.mode === "place" && state.selectedBuilding) {
     let recipe: RecipeId | undefined = undefined;
     if (state.selectedBuilding === "smelter" || state.selectedBuilding === "assembler") {
@@ -100,8 +111,11 @@ export function handleTileClick(
       ? state.selectedFilter ?? undefined
       : undefined;
     const undergroundMode =
-      state.selectedBuilding === "underground_belt" && Number.isInteger(x) && Number.isInteger(y)
-        ? inferUndergroundMode(world, x, y, state.direction)
+      state.selectedBuilding === "underground_belt"
+        ? state.selectedUndergroundMode ??
+          (Number.isInteger(x) && Number.isInteger(y)
+            ? inferUndergroundMode(world, x, y, state.direction)
+            : undefined)
         : undefined;
     return placeBuilding(world, {
       x, y,
@@ -245,6 +259,9 @@ export function eyedropAt(
   state.direction = building.direction;
   state.selectedRecipe = building.recipeId ?? null;
   state.selectedFilter = building.filterMaterial ?? null;
+  state.selectedUndergroundMode =
+    building.type === "underground_belt" ? (building.undergroundMode ?? null) : null;
+  state.eyedropPending = false;
 
   return true;
 }

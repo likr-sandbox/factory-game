@@ -1,5 +1,5 @@
 // Japanese building inspector panel with repair button and recipe selector
-import type { WorldState, BuildingState, RecipeId, MaterialId } from "../sim/types";
+import type { WorldState, BuildingState, RecipeId, MaterialId, UndergroundMode, ResourceDeposit } from "../sim/types";
 import { RECIPE_CATALOG, MATERIAL_CATALOG } from "../sim/catalog";
 import { TICKS_PER_SECOND } from "../sim/constants";
 import { isRecipeUnlocked } from "../sim/progression";
@@ -15,6 +15,7 @@ export interface InspectorCallbacks {
   onRepair: (x: number, y: number) => void;
   onSetRecipe: (x: number, y: number, recipeId: RecipeId) => void;
   onSetFilter?: (x: number, y: number, material: MaterialId | null) => void;
+  onSetUndergroundMode?: (x: number, y: number, mode: UndergroundMode) => void;
   onClose?: () => void;
 }
 
@@ -56,21 +57,31 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
   
   const closeBtn = doc.createElement("button");
   closeBtn.className = "inspector-close-btn";
+  closeBtn.setAttribute?.("data-testid", "inspector-close-btn");
   closeBtn.textContent = "×";
   closeBtn.style.cssText = "background:none;border:none;color:#eaeaea;cursor:pointer;font-size:18px;padding:0 4px";
-  closeBtn.addEventListener("click", () => callbacks.onClose?.());
+  closeBtn.addEventListener?.("click", () => callbacks.onClose?.());
   header.appendChild(closeBtn);
   
   container.appendChild(panel);
 
   const infoDiv = doc.createElement("div");
-  infoDiv.style.cssText = "margin-bottom:12px;padding:8px;background:rgba(15,52,96,0.9);border-radius:4px;min-height:24px";
+  infoDiv.className = "inspector-info";
+  infoDiv.style.cssText = "margin-bottom:8px;padding:8px;background:rgba(15,52,96,0.9);border-radius:4px;min-height:24px";
   panel.appendChild(infoDiv);
 
+  const depositInfo = doc.createElement("div");
+  depositInfo.className = "inspector-deposit-info";
+  depositInfo.setAttribute?.("data-testid", "inspector-deposit-info");
+  depositInfo.style.cssText = "display:none;margin-bottom:8px;padding:6px 8px;background:rgba(15,52,96,0.75);border-radius:4px;font-size:12px;color:#d6e4ff";
+  panel.appendChild(depositInfo);
+
   const repairBtn = doc.createElement("button");
+  repairBtn.className = "inspector-repair-btn";
+  repairBtn.setAttribute?.("data-testid", "inspector-repair-btn");
   repairBtn.textContent = LABELS.repair;
   repairBtn.style.cssText = "display:none;width:100%;padding:8px;margin-bottom:8px;background:#e94560;color:white;border:none;border-radius:4px;cursor:pointer;font-size:14px";
-  repairBtn.addEventListener("click", () => currentCoord && callbacks.onRepair(currentCoord.x, currentCoord.y));
+  repairBtn.addEventListener?.("click", () => currentCoord && callbacks.onRepair(currentCoord.x, currentCoord.y));
   panel.appendChild(repairBtn);
 
   const recipeLabel = doc.createElement("div");
@@ -79,8 +90,10 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
   panel.appendChild(recipeLabel);
 
   const recipeSelect = doc.createElement("select");
+  recipeSelect.className = "inspector-recipe-select";
+  recipeSelect.setAttribute?.("data-testid", "inspector-recipe-select");
   recipeSelect.style.cssText = "display:none;width:100%;padding:6px;background:rgba(15,52,96,0.9);color:#eaeaea;border:1px solid #4a4a6a;border-radius:4px;font-size:13px";
-  recipeSelect.addEventListener("change", (e) => {
+  recipeSelect.addEventListener?.("change", (e) => {
     const target = e.target as HTMLSelectElement;
     currentCoord && target.value && callbacks.onSetRecipe(currentCoord.x, currentCoord.y, target.value as RecipeId);
   });
@@ -93,12 +106,43 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
   panel.appendChild(filterLabel);
 
   const filterSelect = doc.createElement("select");
+  filterSelect.className = "inspector-filter-select";
+  filterSelect.setAttribute?.("data-testid", "inspector-filter-select");
   filterSelect.style.cssText = "display:none;width:100%;padding:6px;background:rgba(15,52,96,0.9);color:#eaeaea;border:1px solid #4a4a6a;border-radius:4px;font-size:13px";
-  filterSelect.addEventListener("change", (e) => {
+  filterSelect.addEventListener?.("change", (e) => {
     const target = e.target as HTMLSelectElement;
     currentCoord && callbacks.onSetFilter?.(currentCoord.x, currentCoord.y, target.value === "" ? null : target.value as MaterialId);
   });
   panel.appendChild(filterSelect);
+
+  // Underground mode switcher for underground_belt
+  const undergroundLabel = doc.createElement("div");
+  undergroundLabel.textContent = "交差ブリッジモード:";
+  undergroundLabel.style.cssText = "display:none;font-size:12px;margin-bottom:4px;color:#b8b8b8";
+  panel.appendChild(undergroundLabel);
+
+  const undergroundSelect = doc.createElement("select");
+  undergroundSelect.className = "inspector-underground-select";
+  undergroundSelect.setAttribute?.("data-testid", "inspector-underground-select");
+  undergroundSelect.style.cssText = "display:none;width:100%;padding:6px;background:rgba(15,52,96,0.9);color:#eaeaea;border:1px solid #4a4a6a;border-radius:4px;font-size:13px";
+  {
+    const inOpt = doc.createElement("option");
+    inOpt.value = "in";
+    inOpt.textContent = "入口 (in)";
+    undergroundSelect.appendChild(inOpt);
+
+    const outOpt = doc.createElement("option");
+    outOpt.value = "out";
+    outOpt.textContent = "出口 (out)";
+    undergroundSelect.appendChild(outOpt);
+  }
+  undergroundSelect.addEventListener?.("change", (e) => {
+    const target = e.target as HTMLSelectElement;
+    if (currentCoord && (target.value === "in" || target.value === "out")) {
+      callbacks.onSetUndergroundMode?.(currentCoord.x, currentCoord.y, target.value);
+    }
+  });
+  panel.appendChild(undergroundSelect);
 
   // Sensor alert display area
   const sensorAlertLabel = doc.createElement("div");
@@ -107,6 +151,7 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
   panel.appendChild(sensorAlertLabel);
 
   const sensorAlertInfo = doc.createElement("div");
+  sensorAlertInfo.className = "inspector-sensor-alert";
   sensorAlertInfo.style.cssText = "display:none;font-size:11px;color:#ffeb3b;padding:4px;background:rgba(255,235,59,0.1);border-radius:4px;min-height:20px";
   panel.appendChild(sensorAlertInfo);
 
@@ -215,11 +260,29 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
     }
   }
 
-  function updateBuildingInfo(building: BuildingState | null, coord: { x: number; y: number } | null): void {
+  function updateBuildingInfo(
+    building: BuildingState | null,
+    coord: { x: number; y: number } | null,
+    deposit: ResourceDeposit | null
+  ): void {
+    if (deposit) {
+      const materialName = MATERIAL_CATALOG[deposit.material]?.nameJa ?? deposit.material;
+      const pct = deposit.initialAmount > 0
+        ? Math.max(0, Math.min(100, Math.round((deposit.remaining / deposit.initialAmount) * 100)))
+        : 0;
+      depositInfo.textContent = `鉱脈: ${materialName} / 残量 ${deposit.remaining} (${pct}%)`;
+      depositInfo.style.display = "block";
+    } else {
+      depositInfo.textContent = "";
+      depositInfo.style.display = "none";
+    }
+
     if (!building) {
-      infoDiv.textContent = LABELS.none;
+      const coordText = coord ? ` (${coord.x}, ${coord.y})` : "";
+      infoDiv.textContent = deposit && coord ? `${LABELS.none}${coordText}` : LABELS.none;
       repairBtn.style.display = recipeLabel.style.display = recipeSelect.style.display = "none";
       filterLabel.style.display = filterSelect.style.display = "none";
+      undergroundLabel.style.display = undergroundSelect.style.display = "none";
       sensorAlertLabel.style.display = sensorAlertInfo.style.display = "none";
       lastPopulatedType = null;
       return;
@@ -237,6 +300,7 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
     if (building.type === "smelter" || building.type === "assembler") {
       recipeLabel.style.display = recipeSelect.style.display = "block";
       filterLabel.style.display = filterSelect.style.display = "none";
+      undergroundLabel.style.display = undergroundSelect.style.display = "none";
       sensorAlertLabel.style.display = sensorAlertInfo.style.display = "none";
       if (building.type !== lastPopulatedType) {
         populateRecipes(building.type);
@@ -259,6 +323,7 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
     } else if (building.type === "filter_splitter") {
       recipeLabel.style.display = recipeSelect.style.display = "none";
       filterLabel.style.display = filterSelect.style.display = "block";
+      undergroundLabel.style.display = undergroundSelect.style.display = "none";
       sensorAlertLabel.style.display = sensorAlertInfo.style.display = "none";
       if (!filterMaterialsPopulated) {
         populateFilterMaterials();
@@ -270,14 +335,26 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
         filterSelect.value = currentFilter;
       }
       lastPopulatedType = null;
+    } else if (building.type === "underground_belt") {
+      recipeLabel.style.display = recipeSelect.style.display = "none";
+      filterLabel.style.display = filterSelect.style.display = "none";
+      undergroundLabel.style.display = undergroundSelect.style.display = "block";
+      sensorAlertLabel.style.display = sensorAlertInfo.style.display = "none";
+      const desiredMode: UndergroundMode = building.undergroundMode ?? "in";
+      if (undergroundSelect.value !== desiredMode) {
+        undergroundSelect.value = desiredMode;
+      }
+      lastPopulatedType = null;
     } else if (building.type === "sensor" && coord) {
       recipeLabel.style.display = recipeSelect.style.display = "none";
       filterLabel.style.display = filterSelect.style.display = "none";
+      undergroundLabel.style.display = undergroundSelect.style.display = "none";
       sensorAlertLabel.style.display = sensorAlertInfo.style.display = "block";
-      // worldStateForRecipeCheck is not available here, need to get it from update
+      lastPopulatedType = null;
     } else {
       recipeLabel.style.display = recipeSelect.style.display = "none";
       filterLabel.style.display = filterSelect.style.display = "none";
+      undergroundLabel.style.display = undergroundSelect.style.display = "none";
       sensorAlertLabel.style.display = sensorAlertInfo.style.display = "none";
       lastPopulatedType = null;
     }
@@ -287,14 +364,16 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
     currentCoord = coord;
     worldStateForRecipeCheck = world;
     let building: BuildingState | null = null;
+    let deposit: ResourceDeposit | null = null;
     if (coord && coord.x >= 0 && coord.x < world.width && coord.y >= 0 && coord.y < world.height) {
       const tile = world.tiles[coord.y]?.[coord.x];
       if (tile?.buildingId) building = world.buildings[tile.buildingId] ?? null;
+      if (tile?.deposit) deposit = tile.deposit;
     }
-    updateBuildingInfo(building, coord);
+    updateBuildingInfo(building, coord, deposit);
     
-    // Auto-hide panel when no building is selected
-    if (!building) {
+    // Auto-hide panel only when neither building nor deposit is present (or coord === null)
+    if (!coord || (!building && !deposit)) {
       panel.style.display = "none";
     } else {
       panel.style.display = "";

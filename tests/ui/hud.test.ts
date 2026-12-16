@@ -28,15 +28,22 @@ class MockElement {
     }
     return current?.parentNode === this;
   }
-  querySelectorAll(sel: string): MockElement[] { 
-    if (sel === ".speed-btn") return this.children.filter(c => c.className.includes("speed-btn"));
-    if (sel === ".tech-btn") return this.children.filter(c => c.className.includes("tech-btn"));
-    if (sel === ".hud-item") return this.children.filter(c => c.className.includes("hud-item"));
-    if (sel === ".tech-drawer") return this.children.filter(c => c.className.includes("tech-drawer"));
-    if (sel === ".seed-popover") return this.children.filter(c => c.className.includes("seed-popover"));
-    if (sel === ".info-drawer") return this.children.filter(c => c.className.includes("info-drawer"));
-    if (sel === ".info-toggle-btn") return this.children.filter(c => c.className.includes("info-toggle-btn"));
-    return [];
+  querySelector(sel: string): MockElement | null {
+    return this.querySelectorAll(sel)[0] ?? null;
+  }
+  querySelectorAll(sel: string): MockElement[] {
+    const res: MockElement[] = [];
+    const cls = sel.startsWith(".") ? sel.slice(1) : null;
+    const visit = (el: MockElement): void => {
+      for (const c of el.children) {
+        if (cls && c.className.split(/\s+/).includes(cls)) {
+          res.push(c);
+        }
+        visit(c);
+      }
+    };
+    visit(this);
+    return res;
   }
   classList = { 
     add: (cls: string) => { if (!this.className.includes(cls)) this.className += ` ${cls}`; }, 
@@ -140,16 +147,16 @@ describe("mountHud", () => {
     handle.destroy();
   });
 
-  it("should update SPM display when world changes", () => {
+  it("should update SPM and IPM display when world changes", () => {
     const handle = mountHud(container as unknown as HTMLElement);
-    const spmEl = container.children[0]!.children[0]!;
+    const spmEl = container.querySelector(".spm-display")!;
     const w1 = makeWorld(); w1.deliveryHistory = [{ tick: 50, material: "circuit_board", amount: 10 }];
     handle.update(w1);
     const first = spmEl.textContent;
     const w2 = makeWorld(); w2.tick = 999; w2.deliveryHistory = [{ tick: 950, material: "automation_module", amount: 20 }];
     handle.update(w2);
     expect(spmEl.textContent).not.toBe(first);
-    expect(spmEl.textContent).toBe("SPM:20");
+    expect(spmEl.textContent).toBe("IPM:20 SPM:20");
     handle.destroy();
   });
 
@@ -164,13 +171,12 @@ describe("mountHud", () => {
     const handle = mountHud(container as unknown as HTMLElement);
     const empty: WorldState = { seed: 42, width: 10, height: 10, tick: 0, rngState: 42, tiles: [], buildings: {}, nextBuildingId: 1, hubOrigin: { x: 0, y: 0 }, delivered: {}, deliveryHistory: [], unlockedTechs: [], completedQuests: [], researchPoints: 0, tutorialPhase: 0, completedTutorialSteps: [], activeQuests: [], nextQuestId: 0 };
     handle.update(empty);
-    expect(container.children[0]!.children[0]!.textContent).toBe("SPM:0");
-    const speedControls = container.children[0]!.children[1]!;
-    expect(speedControls.querySelectorAll(".speed-btn").length).toBe(4);
-    expect(container.children[0]!.children[2]!.textContent).toBe("稼働/故障：0 / 0");
-    expect(container.children[0]!.children[3]!.textContent).toBe("RP:0");
-    expect(container.children[0]!.children[4]!.textContent).toBe("チュートリアル：未開始");
-    expect(container.children[0]!.children[5]!.textContent).toBe("クエスト：なし");
+    expect(container.querySelector(".spm-display")!.textContent).toBe("IPM:0 SPM:0");
+    expect(container.querySelectorAll(".speed-btn").length).toBe(4);
+    expect(container.querySelector(".building-counts")!.textContent).toBe("稼働/故障：0 / 0");
+    expect(container.querySelector(".research-points")!.textContent).toBe("RP:0");
+    expect(container.querySelector(".tutorial-display")!.textContent).toBe("チュートリアル：未開始");
+    expect(container.querySelector(".quests-display")!.textContent).toBe("クエスト：なし");
     handle.destroy();
   });
 
@@ -365,36 +371,43 @@ describe("mountHud", () => {
     handle.destroy();
   });
 
-  it("should create 8 tech buttons on mount for all TECH_CATALOG entries", () => {
+  it("should create 10 tech buttons on mount (8 TECH_CATALOG + 2 endless research entries)", () => {
     const handle = mountHud(container as unknown as HTMLElement);
     const world = makeWorld();
     world.researchPoints = 1000; // 十分な RP
     handle.update(world);
     
-    const techDrawer = container.children[1]!;  // tech-drawer popover
+    const techDrawer = container.querySelector(".tech-drawer")!;
     const buttons = techDrawer.querySelectorAll(".tech-btn");
     
-    // Should have exactly 8 tech buttons
-    expect(buttons.length).toBe(8);
+    // 8 base techs + 2 endless techs (endless_mining, endless_crafting)
+    expect(buttons.length).toBe(10);
     
-    // Check expected tech labels exist (with RP cost from TECH_CATALOG)
     const texts = buttons.map(b => b.textContent);
     expect(texts[0]).toBe("フィルター分配機 (80RP)");
-    expect(texts.length).toBe(8);
+    expect(texts[8]).toContain("採掘効率強化 Lv.0");
+    expect(texts[9]).toContain("加工速度強化 Lv.0");
     
     handle.destroy();
   });
 
-  it("should hide tech tree when all 8 techs are unlocked", () => {
+  it("keeps tech drawer accessible for endless research when all 8 base techs are unlocked while hiding .tech-badge", () => {
     const handle = mountHud(container as unknown as HTMLElement);
     const world = makeWorld();
+    world.researchPoints = 1000;
     world.unlockedTechs = ["underground_belt", "filter_splitter", "high_efficiency", 
       "sensor", "recycler", "advanced_smelting", "electronics", "automation"];
     
     handle.update(world);
     
-    const techToggleBtn = container.children[0]!.children[6]!;
-    expect(techToggleBtn.style.display).toBe("none");
+    const techToggleBtn = container.querySelector(".tech-toggle-btn")!;
+    const badge = container.querySelector(".tech-badge")!;
+    const endlessBtns = container.querySelectorAll(".endless-tech-btn");
+    expect(techToggleBtn.style.display).not.toBe("none");
+    expect(badge.style.display).toBe("none");
+    expect(endlessBtns).toHaveLength(2);
+    expect(endlessBtns[0]!.disabled).toBe(false);
+    expect(endlessBtns[0]!.textContent).toContain("300RP");
     
     handle.destroy();
   });
@@ -405,17 +418,17 @@ describe("mountHud", () => {
     
     // First update with no techs unlocked
     handle.update(world);
-    const techDrawer = container.children[1]!;  // tech-drawer popover
+    const techDrawer = container.querySelector(".tech-drawer")!;
     const buttonsBefore = techDrawer.querySelectorAll(".tech-btn");
-    expect(buttonsBefore.length).toBe(8);
+    expect(buttonsBefore.length).toBe(10);
     
     // Unlock one tech and update
     world.unlockedTechs = ["filter_splitter"];
     handle.update(world);
     
-    // The same button element should be hidden/disabled, not recreated
+    // The same button elements are preserved, not recreated
     const buttonsAfter = techDrawer.querySelectorAll(".tech-btn");
-    expect(buttonsAfter.length).toBe(8);
+    expect(buttonsAfter.length).toBe(10);
     
     handle.destroy();
   });
@@ -664,24 +677,23 @@ describe("mountHud", () => {
     const empty: WorldState = { seed: 42, width: 10, height: 10, tick: 0, rngState: 42, tiles: [], buildings: {}, nextBuildingId: 1, hubOrigin: { x: 0, y: 0 }, delivered: {}, deliveryHistory: [], unlockedTechs: [], completedQuests: [], researchPoints: 0, tutorialPhase: 0, completedTutorialSteps: [], activeQuests: [], nextQuestId: 0 };
     handle.update(empty);
     
-    const hud = container.children[0]!;
-    expect(hud.children[0]!.textContent).toBe("SPM:0");
-    expect(hud.children[2]!.textContent).toBe("稼働/故障：0 / 0");
-    expect(hud.children[3]!.textContent).toBe("RP:0");
-    expect(hud.children[4]!.textContent).toBe("チュートリアル：未開始");
-    expect(hud.children[5]!.textContent).toBe("クエスト：なし");
+    expect(container.querySelector(".spm-display")!.textContent).toBe("IPM:0 SPM:0");
+    expect(container.querySelector(".building-counts")!.textContent).toBe("稼働/故障：0 / 0");
+    expect(container.querySelector(".research-points")!.textContent).toBe("RP:0");
+    expect(container.querySelector(".tutorial-display")!.textContent).toBe("チュートリアル：未開始");
+    expect(container.querySelector(".quests-display")!.textContent).toBe("クエスト：なし");
     handle.destroy();
   });
 
-  it("should create exactly 8 tech buttons in drawer", () => {
+  it("should create all 10 tech buttons in drawer (8 base + 2 endless)", () => {
     const handle = mountHud(container as unknown as HTMLElement);
     const world = makeWorld();
     world.researchPoints = 1000;
     handle.update(world);
     
-    const techDrawer = container.children[1]!;  // tech-drawer popover
+    const techDrawer = container.querySelector(".tech-drawer")!;
     const buttons = techDrawer.querySelectorAll(".tech-btn");
-    expect(buttons.length).toBe(8);
+    expect(buttons.length).toBe(10);
     
     // Find specific buttons by their labels
     const filterSplitterBtn = Array.from(buttons).find((b: any) => b.textContent?.includes("フィルター分配機"));
@@ -1020,6 +1032,46 @@ describe("mountHud", () => {
     expect(advBtn!.textContent).toBe("高度精錬技術 (240RP)");
     expect(badge!.style.display).not.toBe("none");
     expect(badge!.textContent).toBe("1");
+
+    handle.destroy();
+  });
+
+  it("displays power, stockpile, endgame rank, and syncs X-Ray and Mute toggles", () => {
+    const onToggleXRay = vi.fn();
+    const onToggleMute = vi.fn();
+    const handle = mountHud(container as unknown as HTMLElement, { onToggleXRay, onToggleMute });
+
+    const world = makeWorld();
+    world.tick = 1000;
+    world.power = { supplyKw: 100, demandKw: 200, powerRatio: 0.5, generatorCount: 0, activeGeneratorCount: 0 };
+    world.stockpile = { iron_plate: 12, copper_plate: 8, iron_gear: 5, copper_wire: 3 };
+    world.deliveryHistory = [{ tick: 900, material: "automation_module", amount: 30 }];
+    handle.update(world);
+
+    const powerEl = container.querySelector(".power-display")!;
+    expect(powerEl.textContent).toBe("電力:100kW / 200kW (50%)");
+    expect(powerEl.getAttribute("data-power-warning")).toBe("true");
+
+    const stockpileEl = container.querySelector(".stockpile-display")!;
+    expect(stockpileEl.textContent).toBe("資材 鉄板:12 銅板:8 歯車:5 銅線:3");
+
+    const rankEl = container.querySelector(".rank-display")!;
+    expect(rankEl.textContent).toBe("ランク:Silver");
+    expect(rankEl.getAttribute("data-rank")).toBe("silver");
+
+    const xrayBtn = container.querySelector(".xray-btn")!;
+    xrayBtn.dispatchEvent("click");
+    expect(onToggleXRay).toHaveBeenCalledTimes(1);
+    expect(xrayBtn.getAttribute("data-active")).toBe("true");
+    handle.setXRayActive?.(false);
+    expect(xrayBtn.getAttribute("data-active")).toBe("false");
+
+    const muteBtn = container.querySelector(".mute-btn")!;
+    muteBtn.dispatchEvent("click");
+    expect(onToggleMute).toHaveBeenCalledTimes(1);
+    expect(muteBtn.textContent).toBe("ミュート");
+    handle.setMuted?.(false);
+    expect(muteBtn.textContent).toBe("音声");
 
     handle.destroy();
   });

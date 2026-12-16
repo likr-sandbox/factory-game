@@ -1005,15 +1005,25 @@ export class FactoryScene extends Scene {
           if (this.inputState?.mode === "demolish") {
             return;
           }
+          if (
+            isTouchInput &&
+            (this.inputState?.mode === "inspect" || this.inputState?.eyedropPending)
+          ) {
+            return;
+          }
         }
 
         if (
+          !this.inputState?.eyedropPending &&
           this.inputState?.mode === "place" &&
           this.inputState.selectedBuilding === "belt"
         ) {
           startBeltDrag(this.inputState, tileX, tileY);
           this.dragStartTile = { x: tileX, y: tileY };
-        } else if (this.inputState?.mode === "demolish") {
+        } else if (
+          !this.inputState?.eyedropPending &&
+          this.inputState?.mode === "demolish"
+        ) {
           demolishDragStart(this.inputState, tileX, tileY);
           this.beltDragPreview?.showDemolishRect(
             computeDemolishRect(tileX, tileY, tileX, tileY)
@@ -1024,6 +1034,7 @@ export class FactoryScene extends Scene {
             return;
           }
           const prevMode = this.inputState.mode;
+          const wasEyedrop = this.inputState.eyedropPending;
           const result = handleTileClick(
             this.world,
             this.inputState,
@@ -1031,7 +1042,7 @@ export class FactoryScene extends Scene {
             tileY
           );
           if (result.success) {
-            if (prevMode === "place") {
+            if (!wasEyedrop && prevMode === "place") {
               playSfx("place");
             }
             if (
@@ -1044,6 +1055,11 @@ export class FactoryScene extends Scene {
                 this.inputState.inspectedCoord.x,
                 this.inputState.inspectedCoord.y
               );
+            } else if (wasEyedrop && this.inputState.mode === "place") {
+              this.modeOverlay?.setMode("place");
+              this.modeOverlay?.setHoveredTile(null, null);
+              this.modeOverlay?.setSelectedTile(null, null);
+              this.refreshPlacementGhost();
             }
             this.emitWorldMutated();
           } else {
@@ -1208,6 +1224,37 @@ export class FactoryScene extends Scene {
                   (pointer as { pointerType?: string }).pointerType === "touch";
                 if (isTouchInput) {
                   if (
+                    this.inputState.mode === "inspect" ||
+                    this.inputState.eyedropPending
+                  ) {
+                    const result = handleTileClick(
+                      this.world,
+                      this.inputState,
+                      tileX,
+                      tileY
+                    );
+                    if (result.success) {
+                      if (
+                        (this.inputState.mode as string) === "inspect" &&
+                        this.modeOverlay &&
+                        this.inputState.inspectedCoord
+                      ) {
+                        this.modeOverlay.setMode("inspect");
+                        this.modeOverlay.setSelectedTile(
+                          this.inputState.inspectedCoord.x,
+                          this.inputState.inspectedCoord.y
+                        );
+                      } else if ((this.inputState.mode as string) === "place") {
+                        this.modeOverlay?.setMode("place");
+                        this.modeOverlay?.setHoveredTile(null, null);
+                        this.modeOverlay?.setSelectedTile(null, null);
+                        this.refreshPlacementGhost();
+                      }
+                      this.emitWorldMutated();
+                    } else {
+                      this.events.emit("actionFailed", result.error);
+                    }
+                  } else if (
                     this.inputState.mode === "place" &&
                     this.inputState.selectedBuilding !== "belt"
                   ) {

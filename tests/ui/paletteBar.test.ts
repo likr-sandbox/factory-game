@@ -51,28 +51,26 @@ class MockElement {
 
   appendChild(child: MockElement): void { child.parentNode = this; this.children.push(child); }
   removeChild(child: MockElement): void { const i = this.children.indexOf(child); if (i !== -1) { this.children.splice(i, 1); child.parentNode = null; } }
+  public attributes: Map<string, string> = new Map();
+  setAttribute(name: string, value: string): void { this.attributes.set(name, value); }
+  getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
   querySelector(sel: string): MockElement | null {
-    if (sel.startsWith(".") && this.className.includes(sel.slice(1))) return this;
-    if (sel === "button" && this.tagName === "BUTTON") return this;
-    for (const c of this.children) {
-      const found = c.querySelector(sel);
-      if (found) return found;
-    }
-    return null;
+    return this.querySelectorAll(sel)[0] ?? null;
   }
   querySelectorAll(sel: string): MockElement[] {
     const res: MockElement[] = [];
+    const attrMatch = sel.match(/^\[([^=\]]+)="([^"]+)"\]$/);
     const checkMatch = (el: MockElement): void => {
       if (sel === "button" && el.tagName === "BUTTON") res.push(el);
-      else if (sel.startsWith(".") && el.className.includes(sel.slice(1))) res.push(el);
+      else if (sel.startsWith(".") && el.className.split(/\s+/).includes(sel.slice(1))) res.push(el);
+      else if (attrMatch && el.getAttribute(attrMatch[1]!) === attrMatch[2]) res.push(el);
       for (const c of el.children) checkMatch(c);
     };
-    // Start from this element's children, not including self
     for (const c of this.children) checkMatch(c);
     return res;
   }
   addEventListener(evt: string, h: (e: unknown) => void): void { (this as unknown as Record<string, unknown>)["on" + evt] = h; }
-  dispatchEvent(evt: string): void { const h = (this as unknown as Record<string, unknown>)["on" + evt]; if (typeof h === "function") h({}); }
+  dispatchEvent(evt: string, payload: unknown = {}): void { const h = (this as unknown as Record<string, unknown>)["on" + evt]; if (typeof h === "function") h(payload); }
   tagName = "DIV";
 }
 
@@ -89,23 +87,86 @@ describe("mountPaletteBar", () => {
   let container: MockElement; let doc: MockDocument;
   beforeEach(() => { doc = new MockDocument(); container = doc.createElement("div"); });
 
-  it("renders Japanese building buttons including filter_splitter, underground_belt, recycler, sensor, and coal_generator", () => {
+  it("renders Japanese building buttons via semantic queries including quick actions and pre-selection bar", () => {
     const onBuildingSelect = vi.fn();
-    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect, onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
-    const btns = container.querySelectorAll("button");
-    expect(btns.length).toBe(14); // 10 building + 4 action (including 移動)
-    expect(btns[0]!.textContent).toBe("採掘機");
-    expect(btns[1]!.textContent).toBe("コンベア");
-    expect(btns[2]!.textContent).toBe("分配器");
-    expect(btns[3]!.textContent).toBe("フィルター分配機");
-    expect(btns[4]!.textContent).toBe("交差ブリッジ");
-    expect(btns[5]!.textContent).toBe("溶鉱炉");
-    expect(btns[6]!.textContent).toBe("組立機");
-    expect(btns[7]!.textContent).toBe("不純物処理炉");
-    expect(btns[8]!.textContent).toBe("センサー");
-    expect(btns[9]!.textContent).toBe("石炭火力");
-    btns[9]!.dispatchEvent("click");
+    const onFlipCorner = vi.fn();
+    const onEyedropMode = vi.fn();
+    const onToggleXRay = vi.fn();
+    const onSelectRecipe = vi.fn();
+    const onSelectFilter = vi.fn();
+    const onSelectUndergroundMode = vi.fn();
+
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect,
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+      onFlipCorner,
+      onEyedropMode,
+      onToggleXRay,
+      onSelectRecipe,
+      onSelectFilter,
+      onSelectUndergroundMode,
+    });
+
+    const allBtns = container.querySelectorAll("button");
+    expect(allBtns.length).toBe(17); // 10 building + 7 action (移動, 回転, 撤去, 調査, コーナー切替, スポイト, 透過)
+
+    const buildingBtns = container.querySelectorAll(".palette-btn");
+    expect(buildingBtns).toHaveLength(10);
+    expect(container.querySelector('[data-building="miner"]')!.textContent).toBe("採掘機");
+    expect(container.querySelector('[data-building="filter_splitter"]')!.textContent).toBe("フィルター分配機");
+    expect(container.querySelector('[data-building="coal_generator"]')!.textContent).toBe("石炭火力");
+
+    container.querySelector('[data-building="coal_generator"]')!.dispatchEvent("click");
     expect(onBuildingSelect).toHaveBeenCalledWith("coal_generator");
+
+    // Quick action buttons
+    container.querySelector(".palette-corner-btn")!.dispatchEvent("click");
+    expect(onFlipCorner).toHaveBeenCalledTimes(1);
+    container.querySelector(".palette-eyedrop-btn")!.dispatchEvent("click");
+    expect(onEyedropMode).toHaveBeenCalledTimes(1);
+    const xrayBtn = container.querySelector(".palette-xray-btn")!;
+    xrayBtn.dispatchEvent("click");
+    expect(onToggleXRay).toHaveBeenCalledTimes(1);
+    handle.setXRayActive?.(true);
+    expect(xrayBtn.className).toContain("active");
+
+    // Pre-selection bar: smelter recipe, filter_splitter filter, underground_belt mode
+    const world = createWorld(42);
+    world.unlockedTechs.push("filter_splitter", "underground_belt");
+    const s = createInputState();
+    s.mode = "place";
+    s.selectedBuilding = "smelter";
+    s.selectedRecipe = "iron_plate";
+    handle.sync(world, s);
+
+    const preselectBar = container.querySelector(".palette-preselect-bar")!;
+    const recipeSel = container.querySelector(".palette-recipe-select")!;
+    const filterSel = container.querySelector(".palette-filter-select")!;
+    const ugSel = container.querySelector(".palette-underground-select")!;
+    expect(preselectBar.style.display).toBe("flex");
+    expect(recipeSel.style.display).not.toBe("none");
+    expect(filterSel.style.display).toBe("none");
+
+    recipeSel.value = "copper_plate";
+    recipeSel.dispatchEvent("change", { target: recipeSel });
+    expect(onSelectRecipe).toHaveBeenCalledWith("copper_plate");
+
+    s.selectedBuilding = "filter_splitter";
+    handle.sync(world, s);
+    expect(filterSel.style.display).not.toBe("none");
+    filterSel.value = "slag";
+    filterSel.dispatchEvent("change", { target: filterSel });
+    expect(onSelectFilter).toHaveBeenCalledWith("slag");
+
+    s.selectedBuilding = "underground_belt";
+    handle.sync(world, s);
+    expect(ugSel.style.display).not.toBe("none");
+    ugSel.value = "out";
+    ugSel.dispatchEvent("change", { target: ugSel });
+    expect(onSelectUndergroundMode).toHaveBeenCalledWith("out");
+
     handle.destroy();
   });
 
@@ -260,10 +321,10 @@ describe("mountPaletteBar", () => {
     const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect, onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
     
     const allBtns = container.querySelectorAll("button");
-    expect(allBtns.length).toBe(14); // 10 building + 4 action (including 移動)
+    expect(allBtns.length).toBe(17); // 10 building + 7 action
     
-    // Verify building buttons have canvas icons and labels (first 10 buttons)
-    const buildingBtns = Array.from(allBtns).slice(0, 10);
+    // Verify building buttons have canvas icons and labels (10 .palette-btn buttons)
+    const buildingBtns = container.querySelectorAll(".palette-btn");
     expect(buildingBtns.length).toBe(10);
     
     for (const btn of buildingBtns) {
