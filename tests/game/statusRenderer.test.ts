@@ -141,6 +141,12 @@ describe("shouldShowStatusOverlay", () => {
     expect(shouldShowStatusOverlay(createBuilding({ type: "smelter", load: OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO - 1 }))).toBe(false);
   });
 
+  it("should stay false at 55% sensor clamp (3960) and become true at >= 60% (4320)", () => {
+    expect(HIGH_LOAD_WARNING_RATIO).toBe(0.6);
+    expect(shouldShowStatusOverlay(createBuilding({ type: "smelter", load: 3960 }))).toBe(false);
+    expect(shouldShowStatusOverlay(createBuilding({ type: "smelter", load: 4320 }))).toBe(true);
+  });
+
   it("should not show high-load warning for faulted buildings", () => {
     expect(shouldShowStatusOverlay(createBuilding({ type: "smelter", faulted: true, load: OVERLOAD_THRESHOLD }))).toBe(false);
   });

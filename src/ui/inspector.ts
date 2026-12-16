@@ -3,6 +3,13 @@ import type { WorldState, BuildingState, RecipeId, MaterialId } from "../sim/typ
 import { RECIPE_CATALOG, MATERIAL_CATALOG } from "../sim/catalog";
 import { TICKS_PER_SECOND } from "../sim/constants";
 import { isRecipeUnlocked } from "../sim/progression";
+import {
+  OVERLOAD_THRESHOLD,
+  SENSOR_MIN_POWER_RATIO,
+  SENSOR_HIGH_LOAD_ALERT_RATIO,
+  SENSOR_LOW_DEPOSIT_RATIO,
+  JAM_ALERT_THRESHOLD,
+} from "../sim/reliability";
 
 export interface InspectorCallbacks {
   onRepair: (x: number, y: number) => void;
@@ -144,31 +151,63 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
   }
 
   function updateSensorAlerts(world: WorldState, coord: { x: number; y: number }): void {
-    // Check adjacent tiles for alerts (faulted buildings or low flow)
-    const directions = ["N", "E", "S", "W"] as const;
+    const sensorTile = world.tiles[coord.y]?.[coord.x];
+    const sensor = sensorTile?.buildingId ? world.buildings[sensorTile.buildingId] : undefined;
+    if (sensor?.faulted) {
+      sensorAlertInfo.textContent = "センサー故障中";
+      return;
+    }
+    if ((world.power?.powerRatio ?? 1) < SENSOR_MIN_POWER_RATIO) {
+      sensorAlertInfo.textContent = "電力不足のため停止";
+      return;
+    }
+
+    // Check 3x3 Chebyshev neighborhood (excluding center) for alerts
     const alerts: string[] = [];
-    
-    for (const dir of directions) {
-      let nx = coord.x, ny = coord.y;
-      if (dir === "N") ny--;
-      else if (dir === "E") nx++;
-      else if (dir === "S") ny++;
-      else if (dir === "W") nx--;
-      
-      if (nx >= 0 && nx < world.width && ny >= 0 && ny < world.height) {
+    const seenBuildings = new Set<string>();
+
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const nx = coord.x + dx;
+        const ny = coord.y + dy;
+        if (nx < 0 || nx >= world.width || ny < 0 || ny >= world.height) continue;
+
         const tile = world.tiles[ny]?.[nx];
-        if (tile?.buildingId) {
-          const building = world.buildings[tile.buildingId];
-          if (building) {
-            if (building.faulted) {
-              alerts.push(`${dir}:故障`);
+        if (!tile?.buildingId) continue;
+        const building = world.buildings[tile.buildingId];
+        if (!building || seenBuildings.has(building.id)) continue;
+        seenBuildings.add(building.id);
+
+        const buildingName = BUILDING_NAMES[building.type] ?? building.type;
+        const label = `${buildingName}(${nx},${ny})`;
+
+        if (building.faulted) {
+          alerts.push(`${label}:故障`);
+        }
+        if (!building.faulted && building.load >= OVERLOAD_THRESHOLD * SENSOR_HIGH_LOAD_ALERT_RATIO) {
+          alerts.push(`${label}:高負荷`);
+        }
+        if (building.blockedTicks >= JAM_ALERT_THRESHOLD) {
+          alerts.push(`${label}:詰まり`);
+        }
+        if (building.type === "miner") {
+          const minerTile = world.tiles[building.y]?.[building.x];
+          const deposit = minerTile?.deposit;
+          if (deposit) {
+            if (deposit.remaining <= 0) {
+              alerts.push(`${label}:枯渇`);
+            } else if (
+              deposit.initialAmount > 0 &&
+              deposit.remaining / deposit.initialAmount < SENSOR_LOW_DEPOSIT_RATIO
+            ) {
+              alerts.push(`${label}:鉱脈残少`);
             }
-            // Could also check belt flow here if needed
           }
         }
       }
     }
-    
+
     if (alerts.length > 0) {
       sensorAlertInfo.textContent = alerts.join(", ");
     } else {

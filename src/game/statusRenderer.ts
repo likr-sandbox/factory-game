@@ -9,7 +9,7 @@
 import type { BuildingState, WorldState, MaterialId, BeltItem } from "../sim/types";
 import { BELT_MOVE_INTERVAL } from "../sim/catalog";
 import { RECIPE_CATALOG } from "../sim/catalog";
-import { OVERLOAD_THRESHOLD } from "../sim/reliability";
+import { OVERLOAD_THRESHOLD, HIGH_LOAD_WARNING_RATIO } from "../sim/reliability";
 import { SHADING_PALETTE, getMaterialColor } from "./palette";
 import type { GameObjects } from "phaser";
 type Graphics = GameObjects.Graphics;
@@ -20,7 +20,7 @@ type Graphics = GameObjects.Graphics;
 
 export const TILE_SIZE = 32;
 export const BLOCKED_TICKS_THRESHOLD = 10;
-export const HIGH_LOAD_WARNING_RATIO = 0.6;
+export { HIGH_LOAD_WARNING_RATIO } from "../sim/reliability";
 
 // ============================================================================
 // Overlay Map Types

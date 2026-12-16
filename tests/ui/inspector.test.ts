@@ -244,6 +244,34 @@ describe("createInspector", () => {
     expect(infoDiv.textContent).toContain("120t");
     expect(infoDiv.textContent).toContain("2.0秒");
 
+    // sensor displays 3x3 alerts, clean status, low power pause, and sensor fault status
+    const sensorWorld = createWorld(42);
+    const sensor = addBuilding(sensorWorld, 10, 10, "sensor");
+    const sensorAlertDiv = panel.children[panel.children.length - 1]!;
+    // Clean initially
+    handle.update(sensorWorld, { x: 10, y: 10 });
+    expect(sensorAlertDiv.textContent).toContain("異常なし");
+
+    // 3x3 neighbor high_load, jam, low_deposit
+    addBuilding(sensorWorld, 9, 9, "smelter", { load: 5000 });
+    addBuilding(sensorWorld, 11, 10, "belt", { blockedTicks: 180 });
+    sensorWorld.tiles[11]![10]!.deposit = { material: "iron_ore", remaining: 5, initialAmount: 100 };
+    addBuilding(sensorWorld, 10, 11, "miner");
+    handle.update(sensorWorld, { x: 10, y: 10 });
+    expect(sensorAlertDiv.textContent).toContain("高負荷");
+    expect(sensorAlertDiv.textContent).toContain("詰まり");
+    expect(sensorAlertDiv.textContent).toContain("鉱脈残少");
+
+    // Low power pauses sensor
+    sensorWorld.power = { supplyKw: 10, demandKw: 100, powerRatio: 0.4, generatorCount: 0, activeGeneratorCount: 0 };
+    handle.update(sensorWorld, { x: 10, y: 10 });
+    expect(sensorAlertDiv.textContent).toContain("電力不足のため停止");
+
+    // Faulted sensor overrides alerts
+    sensor.faulted = true;
+    handle.update(sensorWorld, { x: 10, y: 10 });
+    expect(sensorAlertDiv.textContent).toContain("センサー故障中");
+
     handle.destroy();
   });
 });
