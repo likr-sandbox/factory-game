@@ -4,34 +4,79 @@ import { mountPaletteBar } from "../../src/ui/paletteBar";
 import { createInspector } from "../../src/ui/inspector";
 import { createWorld } from "../../src/sim/world";
 import { createInputState } from "../../src/game/input";
+import { MATERIAL_CATALOG } from "../../src/sim/catalog";
 
 // Lightweight DOM stub with parentNode tracking and recursive querySelector
 class MockElement {
   public children: MockElement[] = [];
-  private _textContent: string = "";
+  private _textContent = "";
   public style: Record<string, string> = {};
   public parentNode: MockElement | null = null;
   public ownerDocument: MockDocument | null = null;
   public dataset: Record<string, string> = {};
-  public disabled: boolean = false;
-  public title: string = "";
-  public value: string = "";
+  public disabled = false;
+  public title = "";
+  public value = "";
+  public type = "";
+  public width = 0;
+  public height = 0;
   private classListArr: string[] = [];
-  private _classList: { add(...cls: string[]): void; remove(...cls: string[]): void; toggle(cls: string, force?: boolean): void };
+  private _classList: {
+    add(...cls: string[]): void;
+    remove(...cls: string[]): void;
+    contains(cls: string): boolean;
+    toggle(cls: string, force?: boolean): void;
+  };
 
   constructor() {
     this._classList = {
-      add: (...cls) => { cls.forEach(c => { if (!this.classListArr.includes(c)) this.classListArr.push(c); }); },
-      remove: (...cls) => { cls.forEach(c => { const i = this.classListArr.indexOf(c); if (i !== -1) this.classListArr.splice(i, 1); }); },
-      toggle: (c, force) => { if (force !== undefined) force ? !this.classListArr.includes(c) && this.classListArr.push(c) : this.classListArr.splice(this.classListArr.indexOf(c), 1); else { const i = this.classListArr.indexOf(c); i === -1 ? this.classListArr.push(c) : this.classListArr.splice(i, 1); } },
+      add: (...cls) => {
+        cls.forEach((c) => {
+          if (!this.classListArr.includes(c)) this.classListArr.push(c);
+        });
+      },
+      remove: (...cls) => {
+        cls.forEach((c) => {
+          const i = this.classListArr.indexOf(c);
+          if (i !== -1) this.classListArr.splice(i, 1);
+        });
+      },
+      contains: (c) => this.classListArr.includes(c),
+      toggle: (c, force) => {
+        if (force !== undefined) {
+          if (force) {
+            if (!this.classListArr.includes(c)) this.classListArr.push(c);
+          } else {
+            const i = this.classListArr.indexOf(c);
+            if (i !== -1) this.classListArr.splice(i, 1);
+          }
+        } else {
+          const i = this.classListArr.indexOf(c);
+          if (i === -1) this.classListArr.push(c);
+          else this.classListArr.splice(i, 1);
+        }
+      },
     };
   }
 
-  get classList(): { add(...cls: string[]): void; remove(...cls: string[]): void; toggle(cls: string, force?: boolean): void } {
+  get classList() {
     return this._classList;
   }
-  get className(): string { return this.classListArr.join(" "); }
-  set className(v: string) { this.classListArr = v.trim() ? v.split(/\s+/) : []; }
+  get className(): string {
+    return this.classListArr.join(" ");
+  }
+  set className(v: string) {
+    this.classListArr = v.trim() ? v.split(/\s+/) : [];
+  }
+
+  get innerHTML(): string {
+    return "";
+  }
+  set innerHTML(_v: string) {
+    while (this.children.length > 0) {
+      this.removeChild(this.children[this.children.length - 1]!);
+    }
+  }
 
   get textContent(): string {
     let text = this._textContent;
@@ -42,26 +87,42 @@ class MockElement {
   }
   set textContent(v: string) {
     this._textContent = v;
-    // Clear children when setting textContent directly
     while (this.children.length > 0) {
       const child = this.children[this.children.length - 1]!;
       this.removeChild(child);
     }
   }
 
-  appendChild(child: MockElement): void { child.parentNode = this; this.children.push(child); }
-  removeChild(child: MockElement): void { const i = this.children.indexOf(child); if (i !== -1) { this.children.splice(i, 1); child.parentNode = null; } }
+  appendChild(child: MockElement): void {
+    child.parentNode = this;
+    this.children.push(child);
+  }
+  removeChild(child: MockElement): void {
+    const i = this.children.indexOf(child);
+    if (i !== -1) {
+      this.children.splice(i, 1);
+      child.parentNode = null;
+    }
+  }
+  remove(): void {
+    this.parentNode?.removeChild(this);
+  }
   public attributes: Map<string, string> = new Map();
-  setAttribute(name: string, value: string): void { this.attributes.set(name, value); }
-  getAttribute(name: string): string | null { return this.attributes.get(name) ?? null; }
+  setAttribute(name: string, value: string): void {
+    this.attributes.set(name, value);
+  }
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
   querySelector(sel: string): MockElement | null {
     return this.querySelectorAll(sel)[0] ?? null;
   }
   querySelectorAll(sel: string): MockElement[] {
     const res: MockElement[] = [];
-    const attrMatch = sel.match(/^\[([^=\]]+)="([^"]+)"\]$/);
+    const attrMatch = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
     const checkMatch = (el: MockElement): void => {
       if (sel === "button" && el.tagName === "BUTTON") res.push(el);
+      else if (sel === "canvas" && el.tagName === "CANVAS") res.push(el);
       else if (sel.startsWith(".") && el.className.split(/\s+/).includes(sel.slice(1))) res.push(el);
       else if (attrMatch && el.getAttribute(attrMatch[1]!) === attrMatch[2]) res.push(el);
       for (const c of el.children) checkMatch(c);
@@ -69,25 +130,34 @@ class MockElement {
     for (const c of this.children) checkMatch(c);
     return res;
   }
-  addEventListener(evt: string, h: (e: unknown) => void): void { (this as unknown as Record<string, unknown>)["on" + evt] = h; }
-  dispatchEvent(evt: string, payload: unknown = {}): void { const h = (this as unknown as Record<string, unknown>)["on" + evt]; if (typeof h === "function") h(payload); }
+  addEventListener(evt: string, h: (e: unknown) => void): void {
+    (this as unknown as Record<string, unknown>)["on" + evt] = h;
+  }
+  dispatchEvent(evt: string, payload: unknown = {}): void {
+    const h = (this as unknown as Record<string, unknown>)["on" + evt];
+    if (typeof h === "function") h(payload);
+  }
   tagName = "DIV";
 }
 
 class MockDocument {
-  createElement(tag: string): MockElement { 
-    const el = new MockElement(); 
-    el.ownerDocument = this; 
-    el.tagName = tag.toUpperCase(); 
-    return el; 
+  createElement(tag: string): MockElement {
+    const el = new MockElement();
+    el.ownerDocument = this;
+    el.tagName = tag.toUpperCase();
+    return el;
   }
 }
 
 describe("mountPaletteBar", () => {
-  let container: MockElement; let doc: MockDocument;
-  beforeEach(() => { doc = new MockDocument(); container = doc.createElement("div"); });
+  let container: MockElement;
+  let doc: MockDocument;
+  beforeEach(() => {
+    doc = new MockDocument();
+    container = doc.createElement("div");
+  });
 
-  it("renders Japanese building buttons via semantic queries including quick actions and pre-selection bar", () => {
+  it("renders industrial building buttons with dividers, hotkeys, icons, actions, and chip pre-selection bar", () => {
     const onBuildingSelect = vi.fn();
     const onFlipCorner = vi.fn();
     const onEyedropMode = vi.fn();
@@ -109,14 +179,17 @@ describe("mountPaletteBar", () => {
       onSelectUndergroundMode,
     });
 
-    const allBtns = container.querySelectorAll("button");
-    expect(allBtns.length).toBe(17); // 10 building + 7 action (移動, 回転, 撤去, 調査, コーナー切替, スポイト, 透過)
-
     const buildingBtns = container.querySelectorAll(".palette-btn");
     expect(buildingBtns).toHaveLength(10);
-    expect(container.querySelector('[data-building="miner"]')!.textContent).toBe("採掘機");
-    expect(container.querySelector('[data-building="filter_splitter"]')!.textContent).toBe("フィルター分配機");
-    expect(container.querySelector('[data-building="coal_generator"]')!.textContent).toBe("石炭火力");
+    expect(container.querySelectorAll(".palette-divider")).toHaveLength(2);
+    expect(container.querySelectorAll(".palette-action-btn")).toHaveLength(7);
+    expect(container.querySelectorAll(".quick-pill-btn")).toHaveLength(4);
+
+    expect(container.querySelector('[data-building="miner"]')!.querySelector(".palette-label")!.textContent).toBe("採掘ドリル");
+    expect(container.querySelector('[data-building="miner"]')!.querySelector(".palette-hotkey")!.textContent).toBe("1");
+    expect(container.querySelector('[data-building="filter_splitter"]')!.querySelector(".palette-label")!.textContent).toBe("フィルター分配機");
+    expect(container.querySelector('[data-building="coal_generator"]')!.querySelector(".palette-label")!.textContent).toBe("石炭火力発電所");
+    expect(container.querySelector('[data-building="coal_generator"]')!.querySelector(".palette-hotkey")!.textContent).toBe("0");
 
     container.querySelector('[data-building="coal_generator"]')!.dispatchEvent("click");
     expect(onBuildingSelect).toHaveBeenCalledWith("coal_generator");
@@ -132,7 +205,7 @@ describe("mountPaletteBar", () => {
     handle.setXRayActive?.(true);
     expect(xrayBtn.className).toContain("active");
 
-    // Pre-selection bar: smelter recipe, filter_splitter filter, underground_belt mode
+    // Pre-selection sub-tray with chip selectors: smelter recipe, filter_splitter 5x3 grid, underground_belt mode
     const world = createWorld(42);
     world.unlockedTechs.push("filter_splitter", "underground_belt");
     const s = createInputState();
@@ -142,105 +215,137 @@ describe("mountPaletteBar", () => {
     handle.sync(world, s);
 
     const preselectBar = container.querySelector(".palette-preselect-bar")!;
-    const recipeSel = container.querySelector(".palette-recipe-select")!;
-    const filterSel = container.querySelector(".palette-filter-select")!;
-    const ugSel = container.querySelector(".palette-underground-select")!;
-    expect(preselectBar.style.display).toBe("flex");
-    expect(recipeSel.style.display).not.toBe("none");
-    expect(filterSel.style.display).toBe("none");
+    const recipeChipsEl = container.querySelector(".palette-recipe-chips")!;
+    const filterChipsEl = container.querySelector(".palette-filter-chips")!;
+    const ugChipsEl = container.querySelector(".palette-underground-chips")!;
+    expect(preselectBar.className).toContain("visible");
+    expect(preselectBar.getAttribute("data-visible")).toBe("true");
+    expect(recipeChipsEl.style.display).not.toBe("none");
+    expect(filterChipsEl.style.display).toBe("none");
+    expect(ugChipsEl.style.display).toBe("none");
 
-    recipeSel.value = "copper_plate";
-    recipeSel.dispatchEvent("change", { target: recipeSel });
+    const copperChip = recipeChipsEl.querySelector('[data-recipe-id="copper_plate"]')!;
+    expect(copperChip.querySelector("canvas")).toBeTruthy();
+    copperChip.dispatchEvent("click");
     expect(onSelectRecipe).toHaveBeenCalledWith("copper_plate");
 
+    // Locked recipe chip should be disabled and ignore click
+    const steelChip = recipeChipsEl.querySelector('[data-recipe-id="steel_plate"]')!;
+    expect(steelChip.disabled).toBe(true);
+    steelChip.dispatchEvent("click");
+    expect(onSelectRecipe).toHaveBeenCalledTimes(1);
+
+    // Filter splitter 5x3 grid: なし + all 14 materials = 15 chips
     s.selectedBuilding = "filter_splitter";
     handle.sync(world, s);
-    expect(filterSel.style.display).not.toBe("none");
-    filterSel.value = "slag";
-    filterSel.dispatchEvent("change", { target: filterSel });
+    expect(filterChipsEl.style.display).not.toBe("none");
+    expect(filterChipsEl.className).toContain("filter-chip-grid");
+    const filterChips = filterChipsEl.querySelectorAll(".palette-filter-chip");
+    expect(filterChips).toHaveLength(1 + Object.keys(MATERIAL_CATALOG).length);
+
+    const slagChip = filterChipsEl.querySelector('[data-filter-material="slag"]')!;
+    expect(slagChip.querySelector("canvas")).toBeTruthy();
+    slagChip.dispatchEvent("click");
     expect(onSelectFilter).toHaveBeenCalledWith("slag");
 
+    const noneFilterChip = filterChipsEl.querySelector('[data-filter-material=""]')!;
+    noneFilterChip.dispatchEvent("click");
+    expect(onSelectFilter).toHaveBeenCalledWith(null);
+
+    // Underground belt mode chips
     s.selectedBuilding = "underground_belt";
     handle.sync(world, s);
-    expect(ugSel.style.display).not.toBe("none");
-    ugSel.value = "out";
-    ugSel.dispatchEvent("change", { target: ugSel });
+    expect(ugChipsEl.style.display).not.toBe("none");
+    const ugOutChip = ugChipsEl.querySelector('[data-underground-mode="out"]')!;
+    ugOutChip.dispatchEvent("click");
     expect(onSelectUndergroundMode).toHaveBeenCalledWith("out");
 
+    const ugAutoChip = ugChipsEl.querySelector('[data-underground-mode=""]')!;
+    ugAutoChip.dispatchEvent("click");
+    expect(onSelectUndergroundMode).toHaveBeenCalledWith(null);
+
     handle.destroy();
   });
 
-  it("includes 移動 (pan) button in action group", () => {
+  it("includes 移動 (pan) button in action group and highlights via .selected class", () => {
     const onPanMode = vi.fn();
-    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect: vi.fn(), onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn(), onPanMode });
-    const wrapper = container.children[0]!;
-    const actionGroup = wrapper.children[1]!;
-    const panBtn = Array.from(actionGroup.children).find(b => b.textContent === "移動") as MockElement;
-    expect(panBtn).toBeDefined();
-    expect(panBtn!.className).toContain("palette-action-btn");
-    
-    panBtn!.dispatchEvent("click");
-    expect(onPanMode).toHaveBeenCalled();
-    
-    handle.destroy();
-  });
-
-  it("highlights 移動 button when inputState.mode is 'pan'", () => {
     const inputState = createInputState();
-    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect: vi.fn(), onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn(), onPanMode: vi.fn() });
-    
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+      onPanMode,
+    });
+
     const world = createWorld(42);
     handle.sync(world, inputState);
-    
-    const wrapper = container.children[0]!;
-    const actionGroup = wrapper.children[1]!;
-    const panBtn = Array.from(actionGroup.children).find(b => b.textContent === "移動") as MockElement;
-    
-    // Initially not highlighted
-    expect(panBtn!.className).not.toContain("selected");
-    expect(panBtn!.style.borderColor).toBe("");
-    
-    // Set to pan mode and sync
+
+    const panBtn = container.querySelector(".palette-pan-btn")!;
+    expect(panBtn.textContent).toBe("移動");
+    expect(panBtn.className).toContain("palette-action-btn");
+    expect(panBtn.className).not.toContain("selected");
+
+    panBtn.dispatchEvent("click");
+    expect(onPanMode).toHaveBeenCalled();
+
     inputState.mode = "pan";
     handle.sync(world, inputState);
-    
-    // Should be highlighted
-    expect(panBtn!.className).toContain("selected");
-    expect(panBtn!.style.borderColor).toBe("#e94560");
-    
+    expect(panBtn.className).toContain("selected");
+    expect(panBtn.getAttribute("aria-pressed")).toBe("true");
+
     handle.destroy();
   });
 
   it("toggles rotation [R] and demolish [X] mode on action button clicks", () => {
-    let rotateCalled = false, demolishCalled = false;
-    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect: vi.fn(), onRotate: () => rotateCalled = true, onDemolish: () => demolishCalled = true, onInspectToggle: vi.fn() });
-    const rotBtn = Array.from(container.children[0]!.children[1]!.children).find(b => b.textContent === "回転 [R]") as MockElement;
-    const demBtn = Array.from(container.children[0]!.children[1]!.children).find(b => b.textContent === "撤去 [X]") as MockElement;
-    rotBtn!.dispatchEvent("click"); expect(rotateCalled).toBe(true);
-    demBtn!.dispatchEvent("click"); expect(demolishCalled).toBe(true);
+    let rotateCalled = false;
+    let demolishCalled = false;
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: () => (rotateCalled = true),
+      onDemolish: () => (demolishCalled = true),
+      onInspectToggle: vi.fn(),
+    });
+    const rotBtn = container.querySelector(".palette-rotate-btn")!;
+    const demBtn = container.querySelector(".palette-demolish-btn")!;
+    rotBtn.dispatchEvent("click");
+    expect(rotateCalled).toBe(true);
+    demBtn.dispatchEvent("click");
+    expect(demolishCalled).toBe(true);
     handle.destroy();
   });
 
-  it("highlights selected building and inspect/demolish modes via sync()", () => {
+  it("highlights selected building and inspect/demolish modes via CSS classes (no legacy inline hex colors)", () => {
     const inputState = createInputState();
-    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect: vi.fn(), onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+    });
     handle.sync(createWorld(42), inputState);
-    // Access belt button directly via buildingGroup (wrapper.children[0])
-    const wrapper = container.children[0]!;
-    const buildingGroup = wrapper.children[0]!;
-    const beltBtn = buildingGroup.children[1] as MockElement; // Second button is "コンベア"
-    // Check that belt button has selected styling (borderColor set to #e94560)
-    expect(beltBtn.style.borderColor).toBe("#e94560");
-    inputState.mode = "inspect"; inputState.selectedBuilding = null;
+
+    const beltBtn = container.querySelector('[data-building="belt"]')!;
+    expect(beltBtn.className).toContain("selected");
+    expect(beltBtn.style.borderColor).toBeUndefined();
+
+    inputState.mode = "inspect";
+    inputState.selectedBuilding = null;
     handle.sync(createWorld(42), inputState);
-    const actionGroup = wrapper.children[1]!;
-    const inspectBtn = Array.from(actionGroup.children).find(b => b.textContent === "調査") as MockElement;
-    expect(inspectBtn!.className).toContain("selected");
+    const inspectBtn = container.querySelector(".palette-inspect-btn")!;
+    expect(inspectBtn.className).toContain("selected");
+    expect(beltBtn.className).not.toContain("selected");
+
     handle.destroy();
   });
 
   it("destroy() removes wrapper from parent", () => {
-    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect: vi.fn(), onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+    });
     expect(container.children.length).toBe(1);
     handle.destroy();
     expect(container.children.length).toBe(0);
@@ -248,246 +353,424 @@ describe("mountPaletteBar", () => {
 
   it("updates direction indicator with N/E/S/W via sync()", () => {
     const inputState = createInputState();
-    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect: vi.fn(), onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
-    
-    // Call sync to initialize direction indicator
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+    });
+
     handle.sync(createWorld(42), inputState);
-    
-    // Check initial direction (default is E)
-    const wrapper = container.children[0]!;
-    const actionGroup = wrapper.children[1]!;
-    const directionIndicator = Array.from(actionGroup.children).find(c => c.className.includes("direction-indicator")) as MockElement;
-    expect(directionIndicator!.textContent).toContain("向き：E");
-    
-    // Update to different directions
+    const directionIndicator = container.querySelector(".direction-indicator")!;
+    expect(directionIndicator.textContent).toContain("向き：E");
+
     inputState.direction = "N";
     handle.sync(createWorld(42), inputState);
-    expect(directionIndicator!.textContent).toContain("向き：N");
-    
+    expect(directionIndicator.textContent).toContain("向き：N");
+
     inputState.direction = "S";
     handle.sync(createWorld(42), inputState);
-    expect(directionIndicator!.textContent).toContain("向き：S");
-    
+    expect(directionIndicator.textContent).toContain("向き：S");
+
     inputState.direction = "W";
     handle.sync(createWorld(42), inputState);
-    expect(directionIndicator!.textContent).toContain("向き：W");
-    
+    expect(directionIndicator.textContent).toContain("向き：W");
+
     handle.destroy();
   });
 
-  it("disables locked building buttons with opacity and tooltip", () => {
+  it("disables locked building buttons with .locked class and applies .insufficient-cost when stockpile lacks resources", () => {
     const world = createWorld(42);
-    // Only unlock underground_belt tech, so filter_splitter, sensor, recycler remain locked
     world.unlockedTechs = ["underground_belt"];
-    
-    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect: vi.fn(), onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
+    world.stockpile = { iron_plate: 2 }; // Enough for belt (1), short for miner (6 iron_plate, 2 iron_gear)
+
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+    });
     handle.sync(world, createInputState());
-    
-    const allBtns = container.querySelectorAll("button");
-    const sensorBtn = Array.from(allBtns).find(b => b.textContent === "センサー") as MockElement;
-    const recyclerBtn = Array.from(allBtns).find(b => b.textContent === "不純物処理炉") as MockElement;
-    
-    // Locked buttons should be disabled with dimmed style
-    expect(sensorBtn!.disabled).toBe(true);
-    expect(sensorBtn!.style.opacity).toBe("0.5");
-    expect(sensorBtn!.title).toBe("未解放（テック研究が必要）");
-    expect(sensorBtn!.className).toContain("locked");
-    
-    expect(recyclerBtn!.disabled).toBe(true);
-    expect(recyclerBtn!.style.opacity).toBe("0.5");
-    
+
+    const sensorBtn = container.querySelector('[data-building="sensor"]')!;
+    const recyclerBtn = container.querySelector('[data-building="recycler"]')!;
+    const beltBtn = container.querySelector('[data-building="belt"]')!;
+    const minerBtn = container.querySelector('[data-building="miner"]')!;
+
+    expect(sensorBtn.disabled).toBe(true);
+    expect(sensorBtn.className).toContain("locked");
+    expect(sensorBtn.title).toContain("未解放（テック研究が必要）");
+    expect(recyclerBtn.disabled).toBe(true);
+    expect(recyclerBtn.className).toContain("locked");
+
+    expect(beltBtn.disabled).toBe(false);
+    expect(beltBtn.className).not.toContain("insufficient-cost");
+    expect(minerBtn.disabled).toBe(false);
+    expect(minerBtn.className).toContain("insufficient-cost");
+    expect(minerBtn.getAttribute("data-insufficient-cost")).toBe("true");
+
     handle.destroy();
   });
 
-  it("setFeedback displays and clears feedback messages", () => {
-    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect: vi.fn(), onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
-    
-    const wrapper = container.children[0]!;
-    const feedbackElement = Array.from(wrapper.children).find(c => c.className.includes("palette-feedback")) as MockElement;
-    
-    // Set feedback message
-    handle.setFeedback("鉱床外");
-    expect(feedbackElement!.textContent).toBe("鉱床外");
-    
-    // Clear feedback
-    handle.setFeedback(null);
-    expect(feedbackElement!.textContent).toBe("");
-    
+  it("shows and hides .palette-tooltip with cost and power info on hover/focus", () => {
+    const world = createWorld(42);
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+    });
+    handle.sync(world, createInputState());
+
+    const tooltip = container.querySelector(".palette-tooltip")!;
+    const minerBtn = container.querySelector('[data-building="miner"]')!;
+    expect(tooltip.className).not.toContain("visible");
+
+    minerBtn.dispatchEvent("mouseenter");
+    expect(tooltip.className).toContain("visible");
+    expect(tooltip.textContent).toContain("採掘ドリル");
+    expect(tooltip.textContent).toContain("10kW");
+
+    minerBtn.dispatchEvent("mouseleave");
+    expect(tooltip.className).not.toContain("visible");
+
     handle.destroy();
   });
 
-  it("creates canvas icon elements and label spans for building buttons without crashing in Node DOM stub", () => {
-    const onBuildingSelect = vi.fn();
-    const handle = mountPaletteBar(container as unknown as HTMLElement, { onBuildingSelect, onRotate: vi.fn(), onDemolish: vi.fn(), onInspectToggle: vi.fn() });
-    
-    const allBtns = container.querySelectorAll("button");
-    expect(allBtns.length).toBe(17); // 10 building + 7 action
-    
-    // Verify building buttons have canvas icons and labels (10 .palette-btn buttons)
+  it("setFeedback displays and clears feedback messages with tone and 2500ms auto-dismiss", () => {
+    vi.useFakeTimers();
+    try {
+      const handle = mountPaletteBar(container as unknown as HTMLElement, {
+        onBuildingSelect: vi.fn(),
+        onRotate: vi.fn(),
+        onDemolish: vi.fn(),
+        onInspectToggle: vi.fn(),
+      });
+
+      const feedbackElement = container.querySelector(".palette-feedback")!;
+
+      handle.setFeedback("鉱床外");
+      expect(feedbackElement.textContent).toBe("鉱床外");
+      expect(feedbackElement.getAttribute("data-tone")).toBe("error");
+      expect(feedbackElement.className).toContain("visible");
+
+      vi.advanceTimersByTime(2500);
+      expect(feedbackElement.textContent).toBe("");
+      expect(feedbackElement.className).not.toContain("visible");
+
+      handle.setFeedback("コピーする建物をクリック", "info");
+      expect(feedbackElement.getAttribute("data-tone")).toBe("info");
+      expect(feedbackElement.className).toContain("tone-info");
+
+      handle.setFeedback("セーブしました", "success");
+      expect(feedbackElement.getAttribute("data-tone")).toBe("success");
+      expect(feedbackElement.className).toContain("tone-success");
+      expect(feedbackElement.className).not.toContain("tone-info");
+
+      handle.setFeedback(null);
+      expect(feedbackElement.textContent).toBe("");
+      expect(feedbackElement.className).not.toContain("visible");
+
+      handle.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("syncs .touch-quick-pill visibility, belt drag toggle, demolish range toggle, and cancel callback", () => {
+    const onRotate = vi.fn();
+    const onFlipCorner = vi.fn();
+    const onToggleTouchDrag = vi.fn();
+    const onCancelMode = vi.fn();
+
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate,
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+      onFlipCorner,
+      onToggleTouchDrag,
+      onCancelMode,
+    });
+
+    const world = createWorld(42);
+    const s = createInputState();
+    s.mode = "place";
+    s.selectedBuilding = "belt";
+    s.direction = "N";
+    s.touchDragEnabled = true;
+    handle.sync(world, s);
+
+    const pill = container.querySelector(".touch-quick-pill")!;
+    expect(pill.className).toContain("visible");
+    expect(pill.getAttribute("data-visible")).toBe("true");
+    const rotBtn = container.querySelector(".quick-pill-rotate-btn")!;
+    const dragBtn = container.querySelector(".quick-pill-drag-btn")!;
+    const cornerBtn = container.querySelector(".quick-pill-corner-btn")!;
+    const cancelBtn = container.querySelector(".quick-pill-cancel-btn")!;
+
+    expect(rotBtn.textContent).toBe("向き:N ↻");
+    expect(dragBtn.textContent).toBe("連続敷設");
+    expect(dragBtn.className).toContain("active");
+    expect(cornerBtn.style.display).toBe("");
+
+    rotBtn.dispatchEvent("click");
+    dragBtn.dispatchEvent("click");
+    cornerBtn.dispatchEvent("click");
+    cancelBtn.dispatchEvent("click");
+    expect(onRotate).toHaveBeenCalledTimes(1);
+    expect(onToggleTouchDrag).toHaveBeenCalledTimes(1);
+    expect(onFlipCorner).toHaveBeenCalledTimes(1);
+    expect(onCancelMode).toHaveBeenCalledTimes(1);
+
+    s.mode = "demolish";
+    s.touchDragEnabled = false;
+    handle.sync(world, s);
+    expect(pill.className).toContain("visible");
+    expect(rotBtn.style.display).toBe("none");
+    expect(cornerBtn.style.display).toBe("none");
+    expect(dragBtn.textContent).toBe("範囲解体");
+    expect(dragBtn.className).not.toContain("active");
+
+    s.mode = "inspect";
+    s.selectedBuilding = null;
+    handle.sync(world, s);
+    expect(pill.className).not.toContain("visible");
+    expect(pill.getAttribute("data-visible")).toBe("false");
+
+    handle.destroy();
+  });
+
+  it("creates 32x32 canvas icons, hotkeys, and label spans for building buttons safely", () => {
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+    });
+
     const buildingBtns = container.querySelectorAll(".palette-btn");
     expect(buildingBtns.length).toBe(10);
-    
+
     for (const btn of buildingBtns) {
-      // Each building button should have at least 2 children: canvas and span
-      expect(btn.children.length).toBeGreaterThanOrEqual(2);
-      
-      // Check for canvas.icon element
+      expect(btn.children.length).toBeGreaterThanOrEqual(3);
+      const hotkey = btn.querySelector(".palette-hotkey");
+      expect(hotkey).toBeDefined();
       const canvas = btn.querySelector(".palette-icon");
       expect(canvas).toBeDefined();
       expect(canvas!.tagName).toBe("CANVAS");
-      
-      // Check for label span
+      expect(canvas!.width).toBe(32);
+      expect(canvas!.height).toBe(32);
       const label = btn.querySelector(".palette-label");
       expect(label).toBeDefined();
       expect(label!.tagName).toBe("SPAN");
     }
-    
-    // Verify text content still works correctly (combines child text)
-    const minerBtn = allBtns[0]!;
-    expect(minerBtn.textContent).toContain("採掘機");
-    
+
     handle.destroy();
   });
 });
 
 describe("createInspector", () => {
-  let container: MockElement; let doc: MockDocument;
-  beforeEach(() => { doc = new MockDocument(); container = doc.createElement("div"); });
+  let container: MockElement;
+  let doc: MockDocument;
+  beforeEach(() => {
+    doc = new MockDocument();
+    container = doc.createElement("div");
+  });
 
-  it("shows repair button for faulted building and recipe select for smelter/assembler", () => {
-    const onRepair = vi.fn(), onSetRecipe = vi.fn();
+  it("shows repair button for faulted building and recipe chips for smelter/assembler", () => {
+    const onRepair = vi.fn();
+    const onSetRecipe = vi.fn();
     const handle = createInspector(container as unknown as HTMLElement, { onRepair, onSetRecipe });
     const world = createWorld(42);
     world.tiles[31]![31]!.buildingId = "smelter1";
-    world.buildings["smelter1"] = { id: "smelter1", type: "smelter", x: 31, y: 31, direction: "N", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: true, load: 0, idleTicks: 0, blockedTicks: 0, recipeId: "iron_plate" };
+    world.buildings["smelter1"] = {
+      id: "smelter1",
+      type: "smelter",
+      x: 31,
+      y: 31,
+      direction: "N",
+      inputBuffer: {},
+      outputBuffer: {},
+      beltItems: [],
+      craftProgress: 0,
+      roundRobinIndex: 0,
+      faulted: true,
+      load: 0,
+      idleTicks: 0,
+      blockedTicks: 0,
+      recipeId: "iron_plate",
+    };
     handle.update(world, { x: 31, y: 31 });
     const panel = container.children[0]!;
-    const repairBtn = panel.children.find(c => c.textContent === "修理") as MockElement;
-    expect(repairBtn!.style.display).toBe("block");
-    const recipeSel = panel.children.find(c => c.tagName === "SELECT") as MockElement;
-    expect(recipeSel).toBeDefined();
+    const repairBtn = panel.querySelector(".inspector-repair-btn")!;
+    expect(repairBtn.style.display).toBe("block");
+    const recipeChips = panel.querySelector('[data-testid="inspector-recipe-chips"]')!;
+    expect(recipeChips).toBeTruthy();
+    expect(recipeChips.style.display).not.toBe("none");
     handle.destroy();
   });
 
   it("displays building name with coordinates and fault status", () => {
-    const onRepair = vi.fn(), onSetRecipe = vi.fn();
-    const handle = createInspector(container as unknown as HTMLElement, { onRepair, onSetRecipe });
+    const handle = createInspector(container as unknown as HTMLElement, {
+      onRepair: vi.fn(),
+      onSetRecipe: vi.fn(),
+    });
     const world = createWorld(42);
-    // Set building at (10, 20) - ensure tile exists and building is linked
     world.tiles[20]![10]!.buildingId = "assembler1";
-    world.buildings["assembler1"] = { id: "assembler1", type: "assembler", x: 10, y: 20, direction: "E", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: false, load: 0, idleTicks: 0, blockedTicks: 0, recipeId: "copper_wire" };
+    world.buildings["assembler1"] = {
+      id: "assembler1",
+      type: "assembler",
+      x: 10,
+      y: 20,
+      direction: "E",
+      inputBuffer: {},
+      outputBuffer: {},
+      beltItems: [],
+      craftProgress: 0,
+      roundRobinIndex: 0,
+      faulted: false,
+      load: 0,
+      idleTicks: 0,
+      blockedTicks: 0,
+      recipeId: "copper_wire",
+    };
     handle.update(world, { x: 10, y: 20 });
     const panel = container.children[0]!;
-    const infoDiv = panel.children[1]!; // Header is now children[0], infoDiv is children[1]
+    const infoDiv = panel.querySelector(".inspector-info")!;
     expect(infoDiv.textContent).toContain("組立機 (10, 20)");
     handle.destroy();
   });
 
   it("calls onRepair callback when repair button clicked", () => {
-    const onRepair = vi.fn(), onSetRecipe = vi.fn();
-    const handle = createInspector(container as unknown as HTMLElement, { onRepair, onSetRecipe });
+    const onRepair = vi.fn();
+    const handle = createInspector(container as unknown as HTMLElement, {
+      onRepair,
+      onSetRecipe: vi.fn(),
+    });
     const world = createWorld(42);
     world.tiles[5]![5]!.buildingId = "smelter1";
-    world.buildings["smelter1"] = { id: "smelter1", type: "smelter", x: 5, y: 5, direction: "N", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: true, load: 0, idleTicks: 0, blockedTicks: 0, recipeId: "iron_plate" };
+    world.buildings["smelter1"] = {
+      id: "smelter1",
+      type: "smelter",
+      x: 5,
+      y: 5,
+      direction: "N",
+      inputBuffer: {},
+      outputBuffer: {},
+      beltItems: [],
+      craftProgress: 0,
+      roundRobinIndex: 0,
+      faulted: true,
+      load: 0,
+      idleTicks: 0,
+      blockedTicks: 0,
+      recipeId: "iron_plate",
+    };
     handle.update(world, { x: 5, y: 5 });
-    const panel = container.children[0]!;
-    const repairBtn = panel.children.find(c => c.textContent === "修理") as MockElement;
-    repairBtn!.dispatchEvent("click");
+    const repairBtn = container.querySelector(".inspector-repair-btn")!;
+    repairBtn.dispatchEvent("click");
     expect(onRepair).toHaveBeenCalledWith(5, 5);
     handle.destroy();
   });
 
-  it("calls onSetRecipe callback when recipe selected", () => {
-    const onRepair = vi.fn(), onSetRecipe = vi.fn();
-    const handle = createInspector(container as unknown as HTMLElement, { onRepair, onSetRecipe });
+  it("calls onSetRecipe callback when recipe chip clicked", () => {
+    const onSetRecipe = vi.fn();
+    const handle = createInspector(container as unknown as HTMLElement, {
+      onRepair: vi.fn(),
+      onSetRecipe,
+    });
     const world = createWorld(42);
     world.tiles[12]![8]!.buildingId = "smelter1";
-    world.buildings["smelter1"] = { id: "smelter1", type: "smelter", x: 8, y: 12, direction: "N", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: false, load: 0, idleTicks: 0, blockedTicks: 0, recipeId: "iron_plate" };
+    world.buildings["smelter1"] = {
+      id: "smelter1",
+      type: "smelter",
+      x: 8,
+      y: 12,
+      direction: "N",
+      inputBuffer: {},
+      outputBuffer: {},
+      beltItems: [],
+      craftProgress: 0,
+      roundRobinIndex: 0,
+      faulted: false,
+      load: 0,
+      idleTicks: 0,
+      blockedTicks: 0,
+      recipeId: "iron_plate",
+    };
     handle.update(world, { x: 8, y: 12 });
-    const panel = container.children[0]!;
-    const recipeSelect = panel.children.find(c => c.tagName === "SELECT") as MockElement;
-    // Find an existing recipe option from the populated select
-    const options = recipeSelect.querySelectorAll("option");
-    if (options.length > 1) {
-      // Use second option (first is blank)
-      const selOption = options[1]!;
-      recipeSelect.value = (selOption as unknown as Record<string, string>).value || "copper_wire";
-    } else {
-      recipeSelect.value = "copper_wire";
-    }
-    const handler = (recipeSelect as unknown as Record<string, (e: unknown) => void | undefined>).onchange;
-    if (handler) handler({ target: recipeSelect });
-    expect(onSetRecipe).toHaveBeenCalledWith(8, 12, recipeSelect.value);
+    const copperChip = container.querySelector('[data-recipe-id="copper_plate"]')!;
+    copperChip.dispatchEvent("click");
+    expect(onSetRecipe).toHaveBeenCalledWith(8, 12, "copper_plate");
     handle.destroy();
   });
 
   it("destroy() removes panel from parent", () => {
-    const handle = createInspector(container as unknown as HTMLElement, { onRepair: vi.fn(), onSetRecipe: vi.fn() });
+    const handle = createInspector(container as unknown as HTMLElement, {
+      onRepair: vi.fn(),
+      onSetRecipe: vi.fn(),
+    });
     expect(container.children.length).toBe(1);
     handle.destroy();
     expect(container.children.length).toBe(0);
   });
 
-  it("hides inspector panel when coord is null", () => {
-    const onRepair = vi.fn(), onSetRecipe = vi.fn();
-    const handle = createInspector(container as unknown as HTMLElement, { onRepair, onSetRecipe });
+  it("hides inspector panel when coord is null or tile has no building, and shows when selected", () => {
+    const handle = createInspector(container as unknown as HTMLElement, {
+      onRepair: vi.fn(),
+      onSetRecipe: vi.fn(),
+    });
     const world = createWorld(42);
-    
-    // Initially panel should be visible
+
     const panel = container.children[0]!;
     expect(panel.style.display).not.toBe("none");
-    
-    // Hide when coord is null
+
     handle.update(world, null);
     expect(panel.style.display).toBe("none");
-    
-    handle.destroy();
-  });
 
-  it("hides inspector panel when tile has no building", () => {
-    const onRepair = vi.fn(), onSetRecipe = vi.fn();
-    const handle = createInspector(container as unknown as HTMLElement, { onRepair, onSetRecipe });
-    const world = createWorld(42);
-    
-    // Update with coord but no building on that tile
     handle.update(world, { x: 10, y: 10 });
-    const panel = container.children[0]!;
     expect(panel.style.display).toBe("none");
-    
-    handle.destroy();
-  });
 
-  it("shows inspector panel when a building is selected", () => {
-    const onRepair = vi.fn(), onSetRecipe = vi.fn();
-    const handle = createInspector(container as unknown as HTMLElement, { onRepair, onSetRecipe });
-    const world = createWorld(42);
-    
-    // First hide the panel
-    handle.update(world, null);
-    const panel = container.children[0]!;
-    expect(panel.style.display).toBe("none");
-    
-    // Show panel when building is selected
     world.tiles[15]![15]!.buildingId = "smelter1";
-    world.buildings["smelter1"] = { id: "smelter1", type: "smelter", x: 15, y: 15, direction: "N", inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: false, load: 0, idleTicks: 0, blockedTicks: 0, recipeId: "iron_plate" };
+    world.buildings["smelter1"] = {
+      id: "smelter1",
+      type: "smelter",
+      x: 15,
+      y: 15,
+      direction: "N",
+      inputBuffer: {},
+      outputBuffer: {},
+      beltItems: [],
+      craftProgress: 0,
+      roundRobinIndex: 0,
+      faulted: false,
+      load: 0,
+      idleTicks: 0,
+      blockedTicks: 0,
+      recipeId: "iron_plate",
+    };
     handle.update(world, { x: 15, y: 15 });
     expect(panel.style.display).not.toBe("none");
-    
+
     handle.destroy();
   });
 
   it("includes close (×) button and calls onClose callback when clicked", () => {
     const onClose = vi.fn();
-    const handle = createInspector(container as unknown as HTMLElement, { onRepair: vi.fn(), onSetRecipe: vi.fn(), onClose });
-    
-    const panel = container.children[0]!;
-    const closeBtn = panel.querySelector(".inspector-close-btn") as MockElement;
+    const handle = createInspector(container as unknown as HTMLElement, {
+      onRepair: vi.fn(),
+      onSetRecipe: vi.fn(),
+      onClose,
+    });
+
+    const closeBtn = container.querySelector(".inspector-close-btn")!;
     expect(closeBtn).toBeDefined();
-    expect(closeBtn!.textContent).toBe("×");
-    
-    closeBtn!.dispatchEvent("click");
+    expect(closeBtn.textContent).toBe("×");
+
+    closeBtn.dispatchEvent("click");
     expect(onClose).toHaveBeenCalled();
-    
+
     handle.destroy();
   });
 });

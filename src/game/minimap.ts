@@ -3,7 +3,7 @@
 
 import type { WorldState, Tile, BuildingState } from "../sim/types";
 import type { Point } from "./iso";
-import { TERRAIN_PALETTE, DEPOSIT_PALETTE, BUILDING_PALETTE, SC2K_PALETTE } from "./palette";
+import { TERRAIN_PALETTE, DEPOSIT_PALETTE, BUILDING_PALETTE } from "./palette";
 
 // ============================================================================
 // Constants
@@ -214,7 +214,7 @@ function drawBuilding(
 
   // Fault indicator
   if (building.faulted) {
-    ctx.strokeStyle = "#FF0000";
+    ctx.strokeStyle = "#D9303E";
     ctx.lineWidth = 1;
     ctx.strokeRect(center.x - 1.5, center.y - 1.5, 3, 3);
   }
@@ -232,7 +232,7 @@ function drawHub(
     tileToMinimap(originX + HUB_SIZE, originY + HUB_SIZE),
     tileToMinimap(originX, originY + HUB_SIZE),
   ];
-  drawDiamondPolygon(ctx, pts, BUILDING_PALETTE.hub.hex, "#FFFFFF", 1);
+  drawDiamondPolygon(ctx, pts, BUILDING_PALETTE.hub.hex, "#ECEEF2", 1);
 }
 
 /** Draw camera view polygon (from isometric corners or fallback axis-aligned tile rect) */
@@ -241,7 +241,7 @@ function drawCameraView(
   pts: readonly [Point, Point, Point, Point]
 ): void {
   ctx.setLineDash([3, 2]);
-  drawDiamondPolygon(ctx, pts, undefined, "#00FF00", 1);
+  drawDiamondPolygon(ctx, pts, undefined, "#E8A838", 1);
   ctx.setLineDash([]);
 }
 
@@ -253,12 +253,12 @@ function drawPlayerMarker(
 ): void {
   const { x: pxX, y: pxY } = tileToMinimap(tileX, tileY);
 
-  ctx.fillStyle = "#FFFF00";
+  ctx.fillStyle = "#E8A838";
   ctx.beginPath();
   ctx.arc(pxX, pxY, 2.5, 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.strokeStyle = "#000000";
+  ctx.strokeStyle = "#1E222A";
   ctx.lineWidth = 1;
   ctx.stroke();
 }
@@ -267,10 +267,10 @@ function drawPlayerMarker(
 function drawCompassLabels(ctx: CanvasRenderingContext2D): void {
   if (typeof ctx.fillText !== "function") return;
   ctx.save?.();
-  ctx.font = "bold 9px monospace";
+  ctx.font = "bold 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillStyle = "#C4CAD4";
+  ctx.fillStyle = "#9EA6B4";
   ctx.fillText("N", 98, 30); // NE edge
   ctx.fillText("E", 98, 98); // SE edge
   ctx.fillText("S", 30, 98); // SW edge
@@ -289,9 +289,9 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
 
   const world = state.world;
 
-  // Clear canvas and fill SC2K outer background
+  // Clear canvas and fill SC2K recessed slate background
   ctx.clearRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
-  ctx.fillStyle = SC2K_PALETTE.bg;
+  ctx.fillStyle = "#13171E";
   ctx.fillRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
 
   const worldHeight = world.height;
@@ -307,7 +307,7 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
   ];
 
   const drawTerrainLayer = (targetCtx: CanvasRenderingContext2D) => {
-    targetCtx.fillStyle = SC2K_PALETTE.bg;
+    targetCtx.fillStyle = "#13171E";
     targetCtx.fillRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
 
     const hasClip =
@@ -342,8 +342,8 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
       targetCtx.restore?.();
     }
 
-    // Diamond perimeter border
-    drawDiamondPolygon(targetCtx, diamondBounds, undefined, "#3D4859", 1);
+    // Diamond perimeter border (SC2K slate frame)
+    drawDiamondPolygon(targetCtx, diamondBounds, undefined, "#2D3542", 1);
   };
 
   // Use offscreen static terrain + deposit cache when Canvas2D drawImage is supported
@@ -520,6 +520,7 @@ export function mountMinimap(
   // Create toggle button
   const toggleButton = doc.createElement("button") as HTMLButtonElement;
   toggleButton.className = "minimap-toggle-btn";
+  toggleButton.setAttribute?.("type", "button");
   toggleButton.textContent = "ミニマップ";
   
   // Assemble container
@@ -535,14 +536,20 @@ export function mountMinimap(
   const isContainerVisible = options.visible ?? true;
   const isInitialCollapsed = options.initialCollapsed ?? false;
   let isCanvasVisible = !isInitialCollapsed;
-  minimapContainer.style.display = isContainerVisible ? "block" : "none";
+  if (minimapContainer.style) {
+    minimapContainer.style.display = isContainerVisible ? "block" : "none";
+  }
+  minimapContainer.setAttribute?.("data-collapsed", isInitialCollapsed ? "true" : "false");
+  toggleButton.setAttribute?.("aria-expanded", isCanvasVisible ? "true" : "false");
   // If initialCollapsed is true, hide the canvas but keep the container visible
-  if (isInitialCollapsed) {
+  if (isInitialCollapsed && canvas.style) {
     canvas.style.display = "none";
   }
   
   // Set touchAction to none to prevent scrolling/zooming on mobile during touch interactions
-  canvas.style.touchAction = "none";
+  if (canvas.style) {
+    canvas.style.touchAction = "none";
+  }
   
   // Helper function to scale coordinates from CSS pixels to internal canvas coordinates
   function scaleCoordinates(
@@ -558,132 +565,115 @@ export function mountMinimap(
     return { x: canvasX, y: canvasY };
   }
   
-  // Setup event handlers
+  // Setup pointer event handlers with pointer capture directly on canvas
   let isPointerDown = false;
-  
+  let activePointerId: number | null = null;
+
+  const getCapturableCanvas = (): {
+    setPointerCapture?: (id: number) => void;
+    releasePointerCapture?: (id: number) => void;
+  } =>
+    canvas as unknown as {
+      setPointerCapture?: (id: number) => void;
+      releasePointerCapture?: (id: number) => void;
+    };
+
+  const resetPointerDrag = () => {
+    isPointerDown = false;
+    dragState.isDragging = false;
+    activePointerId = null;
+  };
+
   const handlePointerDown = (event: Event) => {
-    const pointerEvent = event as PointerEvent | TouchEvent;
-    if (event.target !== canvas || !currentMinimap) return;
-    
-    let clientX: number, clientY: number;
-    
-    if ("clientX" in pointerEvent && "clientY" in pointerEvent) {
-      // PointerEvent or MouseEvent
-      clientX = pointerEvent.clientX;
-      clientY = pointerEvent.clientY;
-    } else if ("touches" in pointerEvent && pointerEvent.touches.length > 0) {
-      // TouchEvent
-      const touch = pointerEvent.touches[0];
-      if (!touch) return;
-      clientX = touch.clientX;
-      clientY = touch.clientY;
-    } else {
-      return;
+    const pointerEvent = event as PointerEvent;
+    if ((event.target !== undefined && event.target !== canvas) || !currentMinimap) return;
+    if (typeof pointerEvent.clientX !== "number" || typeof pointerEvent.clientY !== "number") return;
+
+    event.preventDefault?.();
+
+    activePointerId = typeof pointerEvent.pointerId === "number" ? pointerEvent.pointerId : null;
+    if (activePointerId !== null) {
+      try {
+        getCapturableCanvas().setPointerCapture?.(activePointerId);
+      } catch {
+        // Ignore capture errors for synthetic/mocked pointer events
+      }
     }
-    
+
     const rect = canvas.getBoundingClientRect();
-    const scaled = scaleCoordinates(clientX, clientY, rect);
-    
+    const scaled = scaleCoordinates(pointerEvent.clientX, pointerEvent.clientY, rect);
+
     isPointerDown = true;
     dragState.isDragging = true;
     dragState.lastX = scaled.x;
     dragState.lastY = scaled.y;
-    
+
     handleClick(currentMinimap, scaled);
   };
-  
-  const handlePointerUp = () => {
-    isPointerDown = false;
-    dragState.isDragging = false;
-  };
-  
+
   const handlePointerMove = (event: Event) => {
-    const pointerEvent = event as PointerEvent | TouchEvent;
-    if (!isPointerDown || event.target !== canvas || !currentMinimap) return;
-    
-    let clientX: number, clientY: number;
-    
-    if ("clientX" in pointerEvent && "clientY" in pointerEvent) {
-      // PointerEvent or MouseEvent
-      clientX = pointerEvent.clientX;
-      clientY = pointerEvent.clientY;
-    } else if ("touches" in pointerEvent && pointerEvent.touches.length > 0) {
-      // TouchEvent
-      const touch = pointerEvent.touches[0];
-      if (!touch) return;
-      clientX = touch.clientX;
-      clientY = touch.clientY;
-    } else {
+    const pointerEvent = event as PointerEvent;
+    if (!isPointerDown || !currentMinimap) return;
+    if (activePointerId !== null && pointerEvent.pointerId !== activePointerId) return;
+    if (typeof pointerEvent.clientX !== "number" || typeof pointerEvent.clientY !== "number") return;
+
+    const rect = canvas.getBoundingClientRect();
+    const scaled = scaleCoordinates(pointerEvent.clientX, pointerEvent.clientY, rect);
+
+    dragState.lastX = scaled.x;
+    dragState.lastY = scaled.y;
+
+    handleDrag(currentMinimap, scaled);
+  };
+
+  const handlePointerEnd = (event: Event) => {
+    const pointerEvent = event as PointerEvent;
+    if (
+      activePointerId !== null &&
+      pointerEvent?.pointerId !== undefined &&
+      pointerEvent.pointerId !== activePointerId
+    ) {
       return;
     }
-    
-    const rect = canvas.getBoundingClientRect();
-    const scaled = scaleCoordinates(clientX, clientY, rect);
-    
-    handleDrag(currentMinimap, scaled);
-  };
-  
-  const handlePointerCancel = () => {
-    isPointerDown = false;
-    dragState.isDragging = false;
-  };
-  
-  // Add pointer/touch event listeners to canvas
-  canvas.addEventListener("pointerdown", handlePointerDown);
-  
-  // Keep mousedown for backward compatibility with existing code
-  const handleMouseDownCompat = (event: MouseEvent) => {
-    if (event.target === canvas && currentMinimap) {
-      // Convert mouse coordinates to scaled coordinates
-      const rect = canvas.getBoundingClientRect();
-      const scaled = scaleCoordinates(event.clientX, event.clientY, rect);
-      
-      isPointerDown = true;
-      dragState.isDragging = true;
-      dragState.lastX = scaled.x;
-      dragState.lastY = scaled.y;
-      
-      handleClick(currentMinimap, scaled);
+
+    if (activePointerId !== null) {
+      try {
+        getCapturableCanvas().releasePointerCapture?.(activePointerId);
+      } catch {
+        // Ignore release errors if capture was already released
+      }
     }
+
+    resetPointerDrag();
   };
-  
-  const handleMouseUpCompat = () => {
-    isPointerDown = false;
-    dragState.isDragging = false;
+
+  const handleLostPointerCapture = (event: Event) => {
+    const pointerEvent = event as PointerEvent;
+    if (
+      activePointerId !== null &&
+      pointerEvent?.pointerId !== undefined &&
+      pointerEvent.pointerId !== activePointerId
+    ) {
+      return;
+    }
+
+    resetPointerDrag();
   };
-  
-  const handleMouseMoveCompat = (event: MouseEvent) => {
-    if (!isPointerDown || event.target !== canvas || !currentMinimap) return;
-    
-    const rect = canvas.getBoundingClientRect();
-    const scaled = scaleCoordinates(event.clientX, event.clientY, rect);
-    
-    handleDrag(currentMinimap, scaled);
-  };
-  
-  canvas.addEventListener("mousedown", handleMouseDownCompat);
-  
-  // Only add global event listeners if window is available (browser environment)
-  if (typeof window !== "undefined") {
-    window.addEventListener("pointerup", handlePointerUp);
-    window.addEventListener("pointermove", handlePointerMove);
-    window.addEventListener("pointercancel", handlePointerCancel);
-    
-    // Fallback touch event listeners for browsers without full pointer event support
-    window.addEventListener("touchstart", handlePointerDown, { passive: false });
-    window.addEventListener("touchend", handlePointerUp);
-    window.addEventListener("touchmove", handlePointerMove, { passive: false });
-    window.addEventListener("touchcancel", handlePointerCancel);
-    
-    // Mouse compatibility global listeners
-    window.addEventListener("mouseup", handleMouseUpCompat);
-    window.addEventListener("mousemove", handleMouseMoveCompat);
-  }
+
+  canvas.addEventListener("pointerdown", handlePointerDown);
+  canvas.addEventListener("pointermove", handlePointerMove);
+  canvas.addEventListener("pointerup", handlePointerEnd);
+  canvas.addEventListener("pointercancel", handlePointerEnd);
+  canvas.addEventListener("lostpointercapture", handleLostPointerCapture);
   
   // Toggle button handler - only hide/show canvas, not the entire container
   const handleToggle = () => {
     isCanvasVisible = !isCanvasVisible;
-    canvas.style.display = isCanvasVisible ? "block" : "none";
+    if (canvas.style) {
+      canvas.style.display = isCanvasVisible ? "block" : "none";
+    }
+    minimapContainer.setAttribute?.("data-collapsed", isCanvasVisible ? "false" : "true");
+    toggleButton.setAttribute?.("aria-expanded", isCanvasVisible ? "true" : "false");
     if (currentMinimap) {
       currentMinimap.isCanvasVisible = isCanvasVisible;
       currentMinimap.isVisible = isCanvasVisible;
@@ -723,25 +713,12 @@ export function mountMinimap(
     /** Destroy minimap and clean up event listeners */
     destroy(): void {
       canvas.removeEventListener("pointerdown", handlePointerDown);
-      canvas.removeEventListener("mousedown", handleMouseDownCompat);
-      
-      // Only remove global event listeners if window is available
-      if (typeof window !== "undefined") {
-        window.removeEventListener("pointerup", handlePointerUp);
-        window.removeEventListener("pointermove", handlePointerMove);
-        window.removeEventListener("pointercancel", handlePointerCancel);
-        
-        // Remove touch fallback listeners
-        window.removeEventListener("touchstart", handlePointerDown);
-        window.removeEventListener("touchend", handlePointerUp);
-        window.removeEventListener("touchmove", handlePointerMove);
-        window.removeEventListener("touchcancel", handlePointerCancel);
-        
-        // Remove mouse compatibility listeners
-        window.removeEventListener("mouseup", handleMouseUpCompat);
-        window.removeEventListener("mousemove", handleMouseMoveCompat);
-      }
-      
+      canvas.removeEventListener("pointermove", handlePointerMove);
+      canvas.removeEventListener("pointerup", handlePointerEnd);
+      canvas.removeEventListener("pointercancel", handlePointerEnd);
+      canvas.removeEventListener("lostpointercapture", handleLostPointerCapture);
+
+      resetPointerDrag();
       toggleButton.removeEventListener("click", handleToggle);
       minimapContainer.remove();
       currentMinimap = null;
@@ -750,7 +727,11 @@ export function mountMinimap(
     /** Set minimap visibility */
     setVisible(visible: boolean): void {
       isCanvasVisible = visible;
-      canvas.style.display = visible ? "block" : "none";
+      if (canvas.style) {
+        canvas.style.display = visible ? "block" : "none";
+      }
+      minimapContainer.setAttribute?.("data-collapsed", visible ? "false" : "true");
+      toggleButton.setAttribute?.("aria-expanded", visible ? "true" : "false");
       if (currentMinimap) {
         currentMinimap.isCanvasVisible = visible;
         currentMinimap.isVisible = visible;

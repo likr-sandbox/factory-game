@@ -1,11 +1,12 @@
 // Manual input controller for gameplay tool state and action dispatchers
-import type { WorldState, Direction, BuildingState, RecipeId, MaterialId, ActionResult, BuildingType, UndergroundMode } from "../sim/types";
+import type { WorldState, Direction, BuildingState, RecipeId, MaterialId, ActionResult, ActionError, BuildingType, UndergroundMode } from "../sim/types";
 import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, inferUndergroundMode } from "../sim/actions";
 import { isHubTile, getTile, inBounds } from "../sim/world";
-import { RECIPE_CATALOG } from "../sim/catalog";
+import { RECIPE_CATALOG, BUILDING_CATALOG, MATERIAL_CATALOG } from "../sim/catalog";
 import { isRecipeUnlocked, isBuildingUnlocked } from "../sim/progression";
 
 export type InputMode = "place" | "pan" | "demolish" | "inspect";
+export type PlacementValidity = "valid" | "replace" | "invalid";
 
 export interface InputState {
   mode: InputMode;
@@ -15,6 +16,7 @@ export interface InputState {
   selectedFilter: MaterialId | null;
   selectedUndergroundMode?: UndergroundMode | null;
   eyedropPending?: boolean;
+  touchDragEnabled?: boolean;
   inspectedCoord: { x: number; y: number } | null;
   cornerFirst: "x" | "y";
   isDraggingBelt: boolean;
@@ -40,6 +42,7 @@ const initialState: InputState = {
   selectedFilter: null,
   selectedUndergroundMode: null,
   eyedropPending: false,
+  touchDragEnabled: false,
   inspectedCoord: null,
   cornerFirst: "x",
   isDraggingBelt: false,
@@ -60,6 +63,15 @@ export function rotateDirection(dir: Direction): Direction {
     case "E": return "S";
     case "S": return "W";
     case "W": return "N";
+  }
+}
+
+export function rotateCounterClockwise(dir: Direction): Direction {
+  switch (dir) {
+    case "N": return "W";
+    case "W": return "S";
+    case "S": return "E";
+    case "E": return "N";
   }
 }
 
@@ -110,13 +122,22 @@ export function handleTileClick(
     const filter = state.selectedBuilding === "splitter" || state.selectedBuilding === "filter_splitter"
       ? state.selectedFilter ?? undefined
       : undefined;
-    const undergroundMode =
-      state.selectedBuilding === "underground_belt"
-        ? state.selectedUndergroundMode ??
-          (Number.isInteger(x) && Number.isInteger(y)
-            ? inferUndergroundMode(world, x, y, state.direction)
-            : undefined)
-        : undefined;
+    let undergroundMode: UndergroundMode | undefined = undefined;
+    if (state.selectedBuilding === "underground_belt") {
+      if (state.selectedUndergroundMode != null) {
+        undergroundMode = state.selectedUndergroundMode;
+      } else if (Number.isInteger(x) && Number.isInteger(y)) {
+        const existingTile = getTile(world, x, y);
+        const existingBuilding = existingTile?.buildingId
+          ? world.buildings[existingTile.buildingId]
+          : undefined;
+        if (existingBuilding?.type === "underground_belt") {
+          undergroundMode = undefined;
+        } else {
+          undergroundMode = inferUndergroundMode(world, x, y, state.direction);
+        }
+      }
+    }
     return placeBuilding(world, {
       x, y,
       type: state.selectedBuilding,
@@ -170,6 +191,7 @@ export function cancelBeltDrag(state: InputState): void {
   state.isDraggingBelt = false;
   state.dragStartX = null;
   state.dragStartY = null;
+  state.touchDragEnabled = false;
 }
 
 export function flipCornerFirst(state: InputState): "x" | "y" {
@@ -226,6 +248,7 @@ export function cancelDemolishDrag(state: InputState): void {
   state.isDraggingDemolish = false;
   state.demolishStartX = null;
   state.demolishStartY = null;
+  state.touchDragEnabled = false;
 }
 
 export function eyedropAt(
@@ -279,56 +302,51 @@ export function repairBuilding(world: WorldState, x: number, y: number): ActionR
 // ============================================================================
 
 /**
- * Check if a building can be placed at the given coordinates.
- * Validates: bounds, terrain (grass only), empty tile, not hub, tech unlocked, miner deposit remaining > 0.
+ * Determine placement validity status ("valid" | "replace" | "invalid") and optional error
+ * symmetrically with placeBuilding smart replacement and net stockpile cost rules.
  */
-export function canPlaceBuildingAt(
+export function getPlacementStatus(
   world: WorldState,
   state: InputState,
   x: number,
   y: number
-): ActionResult {
+): { status: PlacementValidity; error?: ActionError } {
   const buildingType = state.selectedBuilding;
   if (!buildingType) {
-    return { success: false, error: { code: "NO_BUILDING_SELECTED", message: "No building selected" } };
+    return { status: "invalid", error: { code: "NO_BUILDING_SELECTED", message: "No building selected" } };
   }
 
   // Validate coordinates are integers
   if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
-    return { success: false, error: { code: "INVALID_INPUT", message: `x and y must be integers`, details: { x, y } } };
+    return { status: "invalid", error: { code: "INVALID_INPUT", message: `x and y must be integers`, details: { x, y } } };
   }
 
   // Check bounds
   if (!inBounds(world, x, y)) {
-    return { success: false, error: { code: "OUT_OF_BOUNDS", message: `Position (${x},${y}) is out of bounds`, details: { x, y } } };
+    return { status: "invalid", error: { code: "OUT_OF_BOUNDS", message: `Position (${x},${y}) is out of bounds`, details: { x, y } } };
   }
 
   const tile = getTile(world, x, y)!;
 
   // Check terrain (only grass allowed)
   if (tile.terrain === "water" || tile.terrain === "rock") {
-    return { success: false, error: { code: "INVALID_TERRAIN", message: `Cannot place on ${tile.terrain}`, details: { x, y, terrain: tile.terrain } } };
+    return { status: "invalid", error: { code: "INVALID_TERRAIN", message: `Cannot place on ${tile.terrain}`, details: { x, y, terrain: tile.terrain } } };
   }
 
   // Check hub type (cannot place on hub tiles) - check BEFORE occupied check
   if (isHubTile(world, x, y)) {
-    return { success: false, error: { code: "HUB_PROTECTED", message: `Cannot place on hub tile`, details: { x, y } } };
-  }
-
-  // Check if already has a building
-  if (tile.buildingId !== null) {
-    return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+    return { status: "invalid", error: { code: "HUB_PROTECTED", message: `Cannot place on hub tile`, details: { x, y } } };
   }
 
   // Check if building type is unlocked
   if (!isBuildingUnlocked(world, buildingType)) {
-    return { success: false, error: { code: "TECH_LOCKED", message: `Building type ${buildingType} is not unlocked`, details: { x, y, type: buildingType } } };
+    return { status: "invalid", error: { code: "TECH_LOCKED", message: `Building type ${buildingType} is not unlocked`, details: { x, y, type: buildingType } } };
   }
 
   // Miner must be placed on deposit with remaining > 0
   if (buildingType === "miner") {
     if (!tile.deposit || tile.deposit.remaining <= 0) {
-      return { success: false, error: { code: "NO_DEPOSIT", message: `Miner requires a deposit with remaining > 0`, details: { x, y } } };
+      return { status: "invalid", error: { code: "NO_DEPOSIT", message: `Miner requires a deposit with remaining > 0`, details: { x, y } } };
     }
   }
 
@@ -340,7 +358,7 @@ export function canPlaceBuildingAt(
       const recipeEntry = RECIPE_CATALOG[candidateRecipe];
       const isMatchingType = recipeEntry?.building === buildingType;
       const isUnlocked = isRecipeUnlocked(world, candidateRecipe);
-      
+
       if (isMatchingType && isUnlocked) {
         recipeId = candidateRecipe;
       } else {
@@ -351,22 +369,161 @@ export function canPlaceBuildingAt(
     }
 
     if (!recipeId) {
-      return { success: false, error: { code: "MISSING_RECIPE", message: `${buildingType} requires a recipeId`, details: { x, y, type: buildingType } } };
+      return { status: "invalid", error: { code: "MISSING_RECIPE", message: `${buildingType} requires a recipeId`, details: { x, y, type: buildingType } } };
     }
 
     // Validate recipe belongs to correct building type
     const recipe = RECIPE_CATALOG[recipeId];
     if (recipe && recipe.building !== buildingType) {
-      return { success: false, error: { code: "INVALID_RECIPE", message: `Recipe ${recipeId} is for ${recipe.building}, not ${buildingType}`, details: { x, y, recipeId, type: buildingType } } };
+      return { status: "invalid", error: { code: "INVALID_RECIPE", message: `Recipe ${recipeId} is for ${recipe.building}, not ${buildingType}`, details: { x, y, recipeId, type: buildingType } } };
     }
 
     // Check if recipe is unlocked
     if (!isRecipeUnlocked(world, recipeId)) {
-      return { success: false, error: { code: "TECH_LOCKED", message: `Recipe ${recipeId} is not unlocked`, details: { x, y, recipeId } } };
+      return { status: "invalid", error: { code: "TECH_LOCKED", message: `Recipe ${recipeId} is not unlocked`, details: { x, y, recipeId } } };
     }
   }
 
-  return { success: true, worldTick: world.tick };
+  // Validate filterMaterial if provided for filter_splitter
+  if (buildingType === "filter_splitter" && state.selectedFilter != null) {
+    if (!Object.prototype.hasOwnProperty.call(MATERIAL_CATALOG, state.selectedFilter)) {
+      return { status: "invalid", error: { code: "INVALID_INPUT", message: `Unknown material: ${state.selectedFilter}`, details: { x, y, filterMaterial: state.selectedFilter } } };
+    }
+  }
+
+  // Validate undergroundMode if provided
+  if (buildingType === "underground_belt") {
+    const ugMode = state.selectedUndergroundMode;
+    if (ugMode !== undefined && ugMode !== null && ugMode !== "in" && ugMode !== "out") {
+      return { status: "invalid", error: { code: "INVALID_INPUT", message: `Invalid undergroundMode: ${ugMode}`, details: { x, y, undergroundMode: ugMode } } };
+    }
+  }
+
+  // Check if occupied by existing building -> smart replacement matrix & net cost
+  if (tile.buildingId !== null) {
+    const existing = world.buildings[tile.buildingId];
+    if (!existing || existing.type === "hub") {
+      return { status: "invalid", error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+    }
+
+    const isSameType = existing.type === buildingType;
+    const isBeltToNonHub = existing.type === "belt" && buildingType !== "belt";
+    const isBidirectionalPair =
+      (existing.type === "splitter" && buildingType === "filter_splitter") ||
+      (existing.type === "filter_splitter" && buildingType === "splitter") ||
+      (existing.type === "underground_belt" && buildingType === "belt") ||
+      (existing.type === "belt" && buildingType === "underground_belt");
+
+    if (!isSameType && !isBeltToNonHub && !isBidirectionalPair) {
+      return { status: "invalid", error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+    }
+
+    if (isSameType) {
+      if (
+        buildingType === "underground_belt" &&
+        state.selectedUndergroundMode === "out" &&
+        (existing.undergroundMode ?? "in") !== "out" &&
+        (existing.undergroundTransit?.length ?? 0) > 0
+      ) {
+        return {
+          status: "invalid",
+          error: {
+            code: "INVALID_STATE",
+            message: `Cannot switch underground_belt to 'out' while items are in transit`,
+            details: { x, y, transitCount: existing.undergroundTransit!.length },
+          },
+        };
+      }
+      return { status: "replace" };
+    }
+
+    // Rule 2: underground_belt -> belt transit safety
+    if (
+      existing.type === "underground_belt" &&
+      buildingType === "belt" &&
+      (existing.undergroundTransit?.length ?? 0) > 0
+    ) {
+      return {
+        status: "invalid",
+        error: {
+          code: "INVALID_STATE",
+          message: `Cannot replace underground_belt while items are in transit`,
+          details: { x, y, transitCount: existing.undergroundTransit!.length },
+        },
+      };
+    }
+
+    // Rules 1 & 2: net cost validation against stockpile
+    const refund = BUILDING_CATALOG[existing.type].cost;
+    const newCost = BUILDING_CATALOG[buildingType].cost;
+    const missing: Partial<Record<MaterialId, number>> = {};
+    const mats = new Set([...Object.keys(refund), ...Object.keys(newCost)]);
+    for (const mat of mats) {
+      const matId = mat as MaterialId;
+      const netDelta = (newCost[matId] ?? 0) - (refund[matId] ?? 0);
+      if (netDelta > 0) {
+        const available = world.stockpile?.[matId] ?? 0;
+        if (available < netDelta) {
+          missing[matId] = netDelta - available;
+        }
+      }
+    }
+    if (Object.keys(missing).length > 0) {
+      return {
+        status: "invalid",
+        error: {
+          code: "INSUFFICIENT_RESOURCES",
+          message: `Insufficient resources to replace ${existing.type} with ${buildingType}`,
+          details: { type: buildingType, missing },
+        },
+      };
+    }
+
+    return { status: "replace" };
+  }
+
+  // Empty tile: check stockpile cost
+  const cost = BUILDING_CATALOG[buildingType].cost;
+  const missing: Partial<Record<MaterialId, number>> = {};
+  for (const [mat, amount] of Object.entries(cost)) {
+    if (amount === undefined || amount <= 0) continue;
+    const matId = mat as MaterialId;
+    const available = world.stockpile?.[matId] ?? 0;
+    if (available < amount) {
+      missing[matId] = amount - available;
+    }
+  }
+  if (Object.keys(missing).length > 0) {
+    return {
+      status: "invalid",
+      error: {
+        code: "INSUFFICIENT_RESOURCES",
+        message: `Insufficient resources to place ${buildingType}`,
+        details: { type: buildingType, missing },
+      },
+    };
+  }
+
+  return { status: "valid" };
+}
+
+/**
+ * Check if a building can be placed (or smartly replaced) at the given coordinates.
+ */
+export function canPlaceBuildingAt(
+  world: WorldState,
+  state: InputState,
+  x: number,
+  y: number
+): ActionResult {
+  const { status, error } = getPlacementStatus(world, state, x, y);
+  if (status === "valid" || status === "replace") {
+    return { success: true, worldTick: world.tick };
+  }
+  return {
+    success: false,
+    error: error ?? { code: "INVALID_INPUT", message: "Invalid placement" },
+  };
 }
 
 /**
@@ -455,8 +612,12 @@ export function computeBeltPreviewPath(
       return { x, y, valid: false, error: { code: "INVALID_TERRAIN", message: `Cannot place on ${tile.terrain}` } };
     }
 
-    // Check if occupied by existing building
+    // Check if occupied by existing building (existing belts allow in-place direction update)
     if (tile.buildingId !== null) {
+      const existing = world.buildings[tile.buildingId];
+      if (existing?.type === "belt") {
+        return { x, y, valid: true };
+      }
       return { x, y, valid: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) is occupied by building ${tile.buildingId}` } };
     }
 

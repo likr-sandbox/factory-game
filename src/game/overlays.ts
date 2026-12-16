@@ -1,7 +1,10 @@
 // Isometric overlay controllers: PlacementGhost, BeltDragPreview, and ModeOverlay
 import type { Scene, GameObjects } from "phaser";
-import type { Direction, BuildingType } from "../sim/types";
-import type { DemolishRect } from "./input";
+import type { Direction, BuildingType, WorldState, UndergroundMode, BuildingState } from "../sim/types";
+import type { DemolishRect, PlacementValidity } from "./input";
+import { inferUndergroundMode } from "../sim/actions";
+import { UNDERGROUND_RANGE } from "../sim/catalog";
+import { directionDelta, getTile, inBounds } from "../sim/world";
 import { getBuildingTextureKey } from "./sprites/buildings";
 import {
   tileToScreen,
@@ -56,6 +59,75 @@ function tracePolygon(
   graphics.closePath();
 }
 
+function getPlacementStatusColor(status: PlacementValidity): number {
+  switch (status) {
+    case "valid":
+      return 0x00ff00;
+    case "replace":
+      return 0xe8a838;
+    case "invalid":
+      return 0xff0000;
+  }
+}
+
+function findUndergroundGhostPartner(
+  world: WorldState,
+  tileX: number,
+  tileY: number,
+  direction: Direction,
+  undergroundMode?: UndergroundMode | null
+): BuildingState | null {
+  if (!Number.isInteger(tileX) || !Number.isInteger(tileY)) return null;
+  if (!world.tiles || world.tiles.length === 0 || !inBounds(world, tileX, tileY)) return null;
+
+  const currentTile = getTile(world, tileX, tileY);
+  const existing = currentTile?.buildingId ? world.buildings[currentTile.buildingId] : undefined;
+  const effectiveMode: UndergroundMode =
+    undergroundMode === "in" || undergroundMode === "out"
+      ? undergroundMode
+      : existing?.type === "underground_belt"
+        ? (existing.undergroundMode ?? "in")
+        : inferUndergroundMode(world, tileX, tileY, direction);
+
+  const { dx, dy } = directionDelta(direction);
+
+  if (effectiveMode === "in") {
+    for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
+      const nx = tileX + dx * step;
+      const ny = tileY + dy * step;
+      if (!inBounds(world, nx, ny)) break;
+      const targetTile = getTile(world, nx, ny);
+      if (!targetTile?.buildingId) continue;
+      const target = world.buildings[targetTile.buildingId];
+      if (!target || target.type !== "underground_belt" || target.direction !== direction) {
+        continue;
+      }
+      if (target.undergroundMode === "out") {
+        return target;
+      }
+      break;
+    }
+  } else {
+    for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
+      const px = tileX - dx * step;
+      const py = tileY - dy * step;
+      if (!inBounds(world, px, py)) break;
+      const targetTile = getTile(world, px, py);
+      if (!targetTile?.buildingId) continue;
+      const target = world.buildings[targetTile.buildingId];
+      if (!target || target.type !== "underground_belt" || target.direction !== direction) {
+        continue;
+      }
+      if ((target.undergroundMode ?? "in") === "in") {
+        return target;
+      }
+      break;
+    }
+  }
+
+  return null;
+}
+
 /**
  * PlacementGhost manages a semi-transparent isometric preview sprite for building placement
  */
@@ -76,8 +148,13 @@ export class PlacementGhost {
     tileY: number,
     building: BuildingType,
     direction: Direction,
-    valid: boolean = true
+    validOrStatus: boolean | PlacementValidity = true,
+    options?: { world?: WorldState; undergroundMode?: UndergroundMode | null }
   ): void {
+    const status: PlacementValidity =
+      typeof validOrStatus === "boolean"
+        ? (validOrStatus ? "valid" : "invalid")
+        : validOrStatus;
     const textureKey = `${getBuildingTextureKey(building, direction, 0)}_ok`;
     if (!this.sprite) {
       this.sprite = this.scene.add.sprite(0, 0, textureKey);
@@ -106,7 +183,7 @@ export class PlacementGhost {
 
     this.graphics.clear();
 
-    const color = valid ? 0x00ff00 : 0xff0000;
+    const color = getPlacementStatusColor(status);
     const diamond = isHub
       ? getRectDiamondPoints(tileX, tileY, 2, 2)
       : getTileDiamondPoints(tileX, tileY);
@@ -119,8 +196,48 @@ export class PlacementGhost {
     tracePolygon(this.graphics, diamond);
     this.graphics.strokePath();
 
+    // Sensor 3x3 Chebyshev monitoring perimeter outline
+    if (building === "sensor") {
+      const sensorRange = getRectDiamondPoints(tileX - 1, tileY - 1, 3, 3);
+      this.graphics.lineStyle(1.5, 0x34b89a, 0.65);
+      tracePolygon(this.graphics, sensorRange);
+      this.graphics.strokePath();
+    }
+
+    // Underground belt partner dashed connection line within UNDERGROUND_RANGE
+    if (building === "underground_belt" && options?.world) {
+      const partner = findUndergroundGhostPartner(
+        options.world,
+        tileX,
+        tileY,
+        direction,
+        options.undergroundMode
+      );
+      if (partner) {
+        const partnerPos = tileToScreen(partner.x, partner.y);
+        const dx = partnerPos.x - screenPos.x;
+        const dy = partnerPos.y - screenPos.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 0) {
+          const linkColor = status === "replace" ? 0xe8a838 : 0x34b89a;
+          const dashLen = 6;
+          const gapLen = 4;
+          const stepLen = dashLen + gapLen;
+          this.graphics.lineStyle(2, linkColor, 0.85);
+          this.graphics.beginPath();
+          for (let d = 0; d < dist; d += stepLen) {
+            const t0 = d / dist;
+            const t1 = Math.min(1, (d + dashLen) / dist);
+            this.graphics.moveTo(screenPos.x + dx * t0, screenPos.y + dy * t0);
+            this.graphics.lineTo(screenPos.x + dx * t1, screenPos.y + dy * t1);
+          }
+          this.graphics.strokePath();
+        }
+      }
+    }
+
     // Draw isometric direction arrow from footprint center
-    this.drawDirectionArrow(direction, screenPos.x, screenPos.y, valid);
+    this.drawDirectionArrow(direction, screenPos.x, screenPos.y, color);
 
     this.graphics.setVisible(true);
   }
@@ -132,7 +249,7 @@ export class PlacementGhost {
     direction: Direction,
     centerX: number,
     centerY: number,
-    valid: boolean
+    arrowColor: number
   ): void {
     if (!this.graphics) return;
 
@@ -155,7 +272,6 @@ export class PlacementGhost {
     const hx2 = endX - ux * headLen - px * headWidth;
     const hy2 = endY - uy * headLen - py * headWidth;
 
-    const arrowColor = valid ? 0x00ff00 : 0xff0000;
     this.graphics.lineStyle(3, arrowColor, 0.85);
     this.graphics.beginPath();
     this.graphics.moveTo(startX, startY);
@@ -188,9 +304,10 @@ export class PlacementGhost {
     tileY: number,
     building: BuildingType,
     direction: Direction,
-    valid: boolean = true
+    validOrStatus: boolean | PlacementValidity = true,
+    options?: { world?: WorldState; undergroundMode?: UndergroundMode | null }
   ): void {
-    this.show(tileX, tileY, building, direction, valid);
+    this.show(tileX, tileY, building, direction, validOrStatus, options);
   }
 
   /**
@@ -333,12 +450,24 @@ export class BeltDragPreview {
   }
 }
 
+const MAX_WEBMCP_HIGHLIGHTS = 8;
+const WEBMCP_HIGHLIGHT_FADE_MS = 400;
+
+export interface WebMcpHighlightEntry {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  expiresAt: number;
+  durationMs: number;
+}
+
 /**
  * ModeOverlay manages mode-specific isometric visual overlays:
  * - camera.worldView-culled isometric tile diamond grid (OVERLAY_DEPTH = 2000)
  * - Red dashed isometric diamond for demolish hover
  * - Cyan solid isometric diamond for inspect selection
- * - WebMCP AI target highlight (WEBMCP_HIGHLIGHT_DEPTH = 2800) with timestamp expiry
+ * - WebMCP AI target highlight queue (up to 8 concurrent pulsing highlights, WEBMCP_HIGHLIGHT_DEPTH = 2800)
  */
 export class ModeOverlay {
   private graphics: GameObjects.Graphics | null = null;
@@ -349,13 +478,7 @@ export class ModeOverlay {
   private selectedTile: { x: number; y: number } | null = null;
   private lastViewportKey: string | null = null;
   private isHidden = false;
-  private activeHighlight: {
-    x: number;
-    y: number;
-    width: number;
-    height: number;
-    expiresAt: number;
-  } | null = null;
+  private activeHighlights: WebMcpHighlightEntry[] = [];
 
   constructor(scene: Scene) {
     this.scene = scene;
@@ -512,6 +635,13 @@ export class ModeOverlay {
   }
 
   /**
+   * Return the number of currently active WebMCP highlights.
+   */
+  getActiveHighlightCount(): number {
+    return this.activeHighlights.length;
+  }
+
+  /**
    * Highlight a single tile for WebMCP tool feedback (WEBMCP_HIGHLIGHT_DEPTH = 2800)
    */
   highlightTile(
@@ -524,7 +654,8 @@ export class ModeOverlay {
   }
 
   /**
-   * Highlight a rectangular tile area for WebMCP tool feedback (WEBMCP_HIGHLIGHT_DEPTH = 2800)
+   * Highlight a rectangular tile area for WebMCP tool feedback (WEBMCP_HIGHLIGHT_DEPTH = 2800).
+   * Supports up to 8 concurrent pulsing highlights with smooth 400ms fade-out.
    */
   highlightRect(
     x: number,
@@ -537,19 +668,24 @@ export class ModeOverlay {
     const w = Math.max(1, width);
     const h = Math.max(1, height);
     const ttl = Math.max(1, durationMs);
-    this.activeHighlight = {
+    this.activeHighlights = this.activeHighlights.filter((entry) => nowMs < entry.expiresAt);
+    this.activeHighlights.push({
       x,
       y,
       width: w,
       height: h,
       expiresAt: nowMs + ttl,
-    };
+      durationMs: ttl,
+    });
+    while (this.activeHighlights.length > MAX_WEBMCP_HIGHLIGHTS) {
+      this.activeHighlights.shift();
+    }
 
     if (!this.highlightGraphics) {
       this.highlightGraphics = this.scene.add.graphics();
     }
     this.highlightGraphics.setDepth(WEBMCP_HIGHLIGHT_DEPTH);
-    this.drawWebMcpHighlight();
+    this.drawWebMcpHighlight(nowMs);
 
     // Optional Phaser timer cleanup when running inside Phaser scene; never required in headless tests
     const timeApi = (
@@ -563,52 +699,65 @@ export class ModeOverlay {
   }
 
   /**
-   * Clear WebMCP highlight if timestamp has expired
+   * Prune expired WebMCP highlights and redraw active pulsing/fading entries
    */
   updateHighlight(nowMs: number = Date.now()): void {
-    if (!this.activeHighlight) return;
-    if (nowMs >= this.activeHighlight.expiresAt) {
+    if (this.activeHighlights.length === 0) return;
+    this.activeHighlights = this.activeHighlights.filter((entry) => nowMs < entry.expiresAt);
+    if (this.activeHighlights.length === 0) {
       this.clearHighlight();
+      return;
     }
+    this.drawWebMcpHighlight(nowMs);
   }
 
   /**
    * Immediately clear the WebMCP highlight graphics
    */
   clearHighlight(): void {
-    this.activeHighlight = null;
+    this.activeHighlights = [];
     if (this.highlightGraphics) {
       this.highlightGraphics.clear();
       this.highlightGraphics.setVisible(false);
     }
   }
 
-  private drawWebMcpHighlight(): void {
-    if (!this.highlightGraphics || !this.activeHighlight) return;
-
-    const { x, y, width, height } = this.activeHighlight;
-    const diamond = getRectDiamondPoints(x, y, width, height);
+  private drawWebMcpHighlight(nowMs: number = Date.now()): void {
+    if (!this.highlightGraphics || this.activeHighlights.length === 0) return;
 
     this.highlightGraphics.clear();
-    this.highlightGraphics.fillStyle(0x00e5ff, 0.18);
-    tracePolygon(this.highlightGraphics, diamond);
-    this.highlightGraphics.fillPath?.();
 
-    this.highlightGraphics.lineStyle(3, 0x00e5ff, 0.95);
-    tracePolygon(this.highlightGraphics, diamond);
-    this.highlightGraphics.strokePath();
+    for (const entry of this.activeHighlights) {
+      const remaining = Math.max(0, entry.expiresAt - nowMs);
+      const fade =
+        remaining < WEBMCP_HIGHLIGHT_FADE_MS
+          ? Math.max(0, remaining / WEBMCP_HIGHLIGHT_FADE_MS)
+          : 1;
+      const pulse = 0.78 + 0.22 * Math.sin(nowMs * 0.01);
+      const alpha = Math.max(0, Math.min(1, fade * pulse));
 
-    // Inner accent ring
-    this.highlightGraphics.lineStyle(1, 0xffd166, 0.85);
-    const inset = 2;
-    const inner: [Point, Point, Point, Point] = [
-      { x: diamond[0].x, y: diamond[0].y + inset },
-      { x: diamond[1].x - inset * 2, y: diamond[1].y },
-      { x: diamond[2].x, y: diamond[2].y - inset },
-      { x: diamond[3].x + inset * 2, y: diamond[3].y },
-    ];
-    tracePolygon(this.highlightGraphics, inner);
-    this.highlightGraphics.strokePath();
+      const diamond = getRectDiamondPoints(entry.x, entry.y, entry.width, entry.height);
+
+      this.highlightGraphics.fillStyle(0x38bdf8, 0.18 * fade);
+      tracePolygon(this.highlightGraphics, diamond);
+      this.highlightGraphics.fillPath?.();
+
+      this.highlightGraphics.lineStyle(3, 0x38bdf8, 0.95 * alpha);
+      tracePolygon(this.highlightGraphics, diamond);
+      this.highlightGraphics.strokePath();
+
+      // Inner accent ring
+      this.highlightGraphics.lineStyle(1, 0xffd166, 0.85 * alpha);
+      const inset = 2;
+      const inner: [Point, Point, Point, Point] = [
+        { x: diamond[0].x, y: diamond[0].y + inset },
+        { x: diamond[1].x - inset * 2, y: diamond[1].y },
+        { x: diamond[2].x, y: diamond[2].y - inset },
+        { x: diamond[3].x + inset * 2, y: diamond[3].y },
+      ];
+      tracePolygon(this.highlightGraphics, inner);
+      this.highlightGraphics.strokePath();
+    }
 
     this.highlightGraphics.setVisible(true);
   }
@@ -749,7 +898,7 @@ export class ModeOverlay {
       this.highlightGraphics.destroy();
       this.highlightGraphics = null;
     }
-    this.activeHighlight = null;
+    this.activeHighlights = [];
     this.isHidden = false;
     this.lastViewportKey = null;
   }

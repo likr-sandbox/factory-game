@@ -21,6 +21,7 @@ describe("createPhaserConfig", () => {
     expect(config.pixelArt).toBe(true);
     expect(config.roundPixels).toBe(true);
     expect(config.antialias).toBe(false);
+    expect(config.disableContextMenu).toBe(true);
     expect(config.parent).toBe("game-container");
     expect(config.backgroundColor).toBe("#141923");
     expect("physics" in config).toBe(false);

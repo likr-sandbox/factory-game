@@ -1,13 +1,17 @@
-// Collapsible tutorial mission guide card
+// Collapsible tutorial mission guide card with integrated active delivery quests
 // Pure TypeScript - DOM elements via container.ownerDocument only, ZERO Phaser imports
 
-import type { WorldState } from "../sim/types";
+import type { MaterialId, WorldState } from "../sim/types";
 import {
   getTutorialProgress,
   getTutorialStepsForPhase,
   type TutorialPhase,
   type TutorialStep,
 } from "../sim/progression";
+import { MATERIAL_CATALOG } from "../sim/catalog";
+import { TICKS_PER_MINUTE } from "../sim/constants";
+import { getActiveQuests, getQuestProgress, QUEST_DURATION_TICKS } from "../sim/quests";
+import { createMaterialIconCanvas } from "./iconHelpers";
 
 export interface TutorialCardOptions {
   onToggle?: (collapsed: boolean) => void;
@@ -38,11 +42,13 @@ export function mountTutorialCard(
   let isCollapsed = Boolean(options.initialCollapsed);
   let renderedPhase: TutorialPhase | null = null;
   let stepNodes: StepNodeEntry[] = [];
+  let questRowNodes: HTMLElement[] = [];
+  let lastQuestsSignature: string | null = null;
 
   const cardEl = doc.createElement("div");
   cardEl.className = "tutorial-card";
-  cardEl.setAttribute("data-phase", "0");
-  cardEl.setAttribute("data-complete", "false");
+  cardEl.setAttribute?.("data-phase", "0");
+  cardEl.setAttribute?.("data-complete", "false");
 
   // Header
   const headerEl = doc.createElement("div");
@@ -69,7 +75,7 @@ export function mountTutorialCard(
 
   const toggleBtn = doc.createElement("button");
   toggleBtn.className = "tutorial-card-toggle";
-  toggleBtn.setAttribute("type", "button");
+  toggleBtn.setAttribute?.("type", "button");
 
   headerEl.appendChild(titleGroupEl);
   headerEl.appendChild(toggleBtn);
@@ -87,22 +93,50 @@ export function mountTutorialCard(
 
   const completeEl = doc.createElement("div");
   completeEl.className = "tutorial-card-complete";
-  completeEl.style.display = "none";
+  if (completeEl.style) {
+    completeEl.style.display = "none";
+  }
   completeEl.textContent = "全フェーズ完了！自動化ラインをさらに拡張しましょう。";
+
+  // Integrated delivery quests section
+  const questsSectionEl = doc.createElement("div");
+  questsSectionEl.className = "tutorial-quests-section";
+  questsSectionEl.setAttribute?.("data-has-quests", "false");
+
+  const questsHeaderEl = doc.createElement("div");
+  questsHeaderEl.className = "tutorial-quests-header";
+  questsHeaderEl.textContent = "納品リクエスト";
+
+  const questsEmptyEl = doc.createElement("div");
+  questsEmptyEl.className = "tutorial-quests-empty";
+  questsEmptyEl.textContent = "アクティブなリクエストなし";
+
+  const questsListEl = doc.createElement("div");
+  questsListEl.className = "tutorial-quests-list";
+  if (questsListEl.style) {
+    questsListEl.style.display = "none";
+  }
+
+  questsSectionEl.appendChild(questsHeaderEl);
+  questsSectionEl.appendChild(questsEmptyEl);
+  questsSectionEl.appendChild(questsListEl);
 
   bodyEl.appendChild(descriptionEl);
   bodyEl.appendChild(checklistEl);
   bodyEl.appendChild(completeEl);
+  bodyEl.appendChild(questsSectionEl);
 
   cardEl.appendChild(headerEl);
   cardEl.appendChild(bodyEl);
   container.appendChild(cardEl);
 
   function applyCollapsedState(): void {
-    bodyEl.style.display = isCollapsed ? "none" : "";
+    if (bodyEl.style) {
+      bodyEl.style.display = isCollapsed ? "none" : "";
+    }
     toggleBtn.textContent = isCollapsed ? "展開" : "折りたたみ";
-    toggleBtn.setAttribute("aria-expanded", isCollapsed ? "false" : "true");
-    cardEl.setAttribute("data-collapsed", isCollapsed ? "true" : "false");
+    toggleBtn.setAttribute?.("aria-expanded", isCollapsed ? "false" : "true");
+    cardEl.setAttribute?.("data-collapsed", isCollapsed ? "true" : "false");
     if (isCollapsed) {
       cardEl.classList?.add?.("collapsed");
     } else {
@@ -113,7 +147,9 @@ export function mountTutorialCard(
   function rebuildChecklist(phase: TutorialPhase): void {
     for (const entry of stepNodes) {
       if (entry.li.parentNode === checklistEl) {
-        checklistEl.removeChild(entry.li);
+        checklistEl.removeChild?.(entry.li);
+      } else {
+        entry.li.remove?.();
       }
     }
     stepNodes = [];
@@ -127,8 +163,8 @@ export function mountTutorialCard(
     for (const step of steps) {
       const li = doc.createElement("li");
       li.className = "tutorial-card-step";
-      li.setAttribute("data-step-id", step.id);
-      li.setAttribute("data-completed", "false");
+      li.setAttribute?.("data-step-id", step.id);
+      li.setAttribute?.("data-completed", "false");
 
       const checkEl = doc.createElement("span");
       checkEl.className = "tutorial-step-check";
@@ -161,7 +197,158 @@ export function mountTutorialCard(
     }
   }
 
-  toggleBtn.addEventListener("click", () => {
+  function updateQuestsSection(world: WorldState): void {
+    const activeQuests = getActiveQuests(world);
+    const items: Array<{
+      questId: string;
+      material: string;
+      current: number;
+      target: number;
+      remainingMinutes: number;
+      rewardPoints: number;
+      showReward: boolean;
+    }> = [];
+
+    for (const quest of activeQuests) {
+      const dynQuest = quest as {
+        targets?: Record<string, number>;
+        rewardPoints?: number;
+      };
+      if (!dynQuest.targets) {
+        continue;
+      }
+      const progress = getQuestProgress(quest);
+      const remainingTicks = Math.max(
+        0,
+        QUEST_DURATION_TICKS - (world.tick - quest.startedAtTick)
+      );
+      const remainingMinutes = Math.ceil(remainingTicks / TICKS_PER_MINUTE);
+      const rewardPoints = dynQuest.rewardPoints ?? 0;
+
+      let firstTarget = true;
+      for (const [material, prog] of Object.entries(progress)) {
+        items.push({
+          questId: quest.questId,
+          material,
+          current: prog.current,
+          target: prog.target,
+          remainingMinutes,
+          rewardPoints,
+          showReward: firstTarget,
+        });
+        firstTarget = false;
+      }
+    }
+
+    const signature = items
+      .map(
+        (it) =>
+          `${it.questId}:${it.material}:${it.current}/${it.target}:${it.remainingMinutes}:${it.rewardPoints}`
+      )
+      .join("|");
+
+    if (signature === lastQuestsSignature) {
+      return;
+    }
+    lastQuestsSignature = signature;
+
+    for (const row of questRowNodes) {
+      if (row.parentNode === questsListEl) {
+        questsListEl.removeChild?.(row);
+      } else {
+        row.remove?.();
+      }
+    }
+    questRowNodes = [];
+
+    if (items.length === 0) {
+      questsSectionEl.setAttribute?.("data-has-quests", "false");
+      if (questsEmptyEl.style) {
+        questsEmptyEl.style.display = "";
+      }
+      if (questsListEl.style) {
+        questsListEl.style.display = "none";
+      }
+      return;
+    }
+
+    questsSectionEl.setAttribute?.("data-has-quests", "true");
+    if (questsEmptyEl.style) {
+      questsEmptyEl.style.display = "none";
+    }
+    if (questsListEl.style) {
+      questsListEl.style.display = "";
+    }
+
+    for (const item of items) {
+      const rowEl = doc.createElement("div");
+      rowEl.className = "quest-row";
+      rowEl.setAttribute?.("data-quest-id", item.questId);
+      rowEl.setAttribute?.("data-material", item.material);
+
+      const iconEl = createMaterialIconCanvas(doc, item.material as MaterialId, 16);
+      iconEl.className = "quest-icon";
+
+      const infoEl = doc.createElement("div");
+      infoEl.className = "quest-info";
+
+      const topRowEl = doc.createElement("div");
+      topRowEl.className = "quest-title-row";
+
+      const nameEl = doc.createElement("span");
+      nameEl.className = "quest-material-name";
+      nameEl.textContent =
+        MATERIAL_CATALOG[item.material as MaterialId]?.nameJa ?? item.material;
+
+      const countEl = doc.createElement("span");
+      countEl.className = "quest-count";
+      countEl.textContent = `${item.current}/${item.target}`;
+
+      topRowEl.appendChild(nameEl);
+      topRowEl.appendChild(countEl);
+
+      const barEl = doc.createElement("div");
+      barEl.className = "quest-progress-bar";
+
+      const fillEl = doc.createElement("div");
+      fillEl.className = "quest-progress-fill";
+      const pct =
+        item.target > 0
+          ? Math.max(0, Math.min(100, Math.round((item.current / item.target) * 100)))
+          : 0;
+      if (fillEl.style) {
+        fillEl.style.width = `${pct}%`;
+      }
+      fillEl.setAttribute?.("data-percent", String(pct));
+      barEl.appendChild(fillEl);
+
+      infoEl.appendChild(topRowEl);
+      infoEl.appendChild(barEl);
+
+      const metaEl = doc.createElement("div");
+      metaEl.className = "quest-meta";
+
+      const timeEl = doc.createElement("span");
+      timeEl.className = "quest-time";
+      timeEl.textContent = `残り${item.remainingMinutes}分`;
+
+      const rewardEl = doc.createElement("span");
+      rewardEl.className = "quest-reward";
+      rewardEl.textContent = item.showReward ? `+${item.rewardPoints} RP` : "";
+
+      metaEl.appendChild(timeEl);
+      metaEl.appendChild(rewardEl);
+
+      rowEl.appendChild(iconEl);
+      rowEl.appendChild(infoEl);
+      rowEl.appendChild(metaEl);
+
+      questsListEl.appendChild(rowEl);
+      questRowNodes.push(rowEl);
+    }
+  }
+
+  toggleBtn.addEventListener?.("click", () => {
     isCollapsed = !isCollapsed;
     applyCollapsedState();
     options.onToggle?.(isCollapsed);
@@ -174,8 +361,8 @@ export function mountTutorialCard(
       const progress = getTutorialProgress(world);
       const completedSet = new Set(world.completedTutorialSteps ?? []);
 
-      cardEl.setAttribute("data-phase", String(progress.phase));
-      cardEl.setAttribute("data-complete", progress.isComplete ? "true" : "false");
+      cardEl.setAttribute?.("data-phase", String(progress.phase));
+      cardEl.setAttribute?.("data-complete", progress.isComplete ? "true" : "false");
 
       if (progress.phase !== renderedPhase) {
         rebuildChecklist(progress.phase);
@@ -185,7 +372,11 @@ export function mountTutorialCard(
         phaseEl.textContent = "未開始";
         progressEl.textContent = "0/0";
         descriptionEl.textContent = "チュートリアル未開始";
-        completeEl.style.display = "none";
+        if (completeEl.style) {
+          completeEl.style.display = "none";
+        }
+        cardEl.classList?.remove?.("is-complete");
+        updateQuestsSection(world);
         return;
       }
 
@@ -196,10 +387,14 @@ export function mountTutorialCard(
 
       if (progress.isComplete) {
         descriptionEl.textContent = "全フェーズのミッションを達成しました！";
-        completeEl.style.display = "";
+        if (completeEl.style) {
+          completeEl.style.display = "";
+        }
         cardEl.classList?.add?.("is-complete");
       } else {
-        completeEl.style.display = "none";
+        if (completeEl.style) {
+          completeEl.style.display = "none";
+        }
         cardEl.classList?.remove?.("is-complete");
         descriptionEl.textContent = progress.currentStep
           ? progress.currentStep.descriptionJa
@@ -210,8 +405,8 @@ export function mountTutorialCard(
         const isDone = completedSet.has(entry.step.id);
         const isActive = !isDone && progress.currentStep?.id === entry.step.id;
 
-        entry.li.setAttribute("data-completed", isDone ? "true" : "false");
-        entry.li.setAttribute("data-active", isActive ? "true" : "false");
+        entry.li.setAttribute?.("data-completed", isDone ? "true" : "false");
+        entry.li.setAttribute?.("data-active", isActive ? "true" : "false");
 
         if (isDone) {
           entry.li.classList?.add?.("completed");
@@ -227,6 +422,8 @@ export function mountTutorialCard(
           entry.checkEl.textContent = "○";
         }
       }
+
+      updateQuestsSection(world);
     },
 
     setCollapsed(collapsed: boolean): void {
@@ -236,7 +433,7 @@ export function mountTutorialCard(
 
     destroy(): void {
       if (cardEl.parentNode === container) {
-        container.removeChild(cardEl);
+        container.removeChild?.(cardEl);
       } else {
         cardEl.remove?.();
       }

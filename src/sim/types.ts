@@ -237,6 +237,7 @@ export interface PlaceBuildingInput {
   recipeId?: RecipeId;
   filterMaterial?: MaterialId;
   undergroundMode?: UndergroundMode;
+  replace?: boolean;
 }
 
 export interface PlaceBeltLineInput {

@@ -1,9 +1,9 @@
-// Japanese bottom building palette bar for building selection and actions
+// Japanese bottom building palette dock with category dividers, icons, tooltips, and chip sub-tray
 import type { WorldState, BuildingType, RecipeId, MaterialId, UndergroundMode } from "../sim/types";
 import type { InputState } from "../game/input";
-import { RECIPE_CATALOG, MATERIAL_CATALOG } from "../sim/catalog";
+import { BUILDING_CATALOG, RECIPE_CATALOG, MATERIAL_CATALOG } from "../sim/catalog";
 import { isBuildingUnlocked, isRecipeUnlocked } from "../sim/progression";
-import { drawBuilding } from "../game/sprites/buildings";
+import { createBuildingIconCanvas, createMaterialIconCanvas, getBuildingDisplayName } from "./iconHelpers";
 
 export interface PaletteBarOptions {
   onBuildingSelect: (building: Exclude<BuildingType, "hub">) => void;
@@ -17,30 +17,88 @@ export interface PaletteBarOptions {
   onFlipCorner?: () => void;
   onEyedropMode?: () => void;
   onToggleXRay?: () => void;
+  onToggleTouchDrag?: () => void;
+  onCancelMode?: () => void;
 }
+
+export type FeedbackTone = "error" | "info" | "success";
 
 export interface PaletteBarHandle {
   sync: (world: WorldState, inputState: InputState) => void;
-  setFeedback: (message: string | null) => void;
+  setFeedback: (message: string | null, tone?: FeedbackTone) => void;
   setXRayActive?: (active: boolean) => void;
   destroy: () => void;
 }
 
-const BUILDING_LABELS: Record<string, string> = {
-  miner: "採掘機", belt: "コンベア", splitter: "分配器",
-  filter_splitter: "フィルター分配機", underground_belt: "交差ブリッジ",
-  smelter: "溶鉱炉", assembler: "組立機", recycler: "不純物処理炉", sensor: "センサー",
-  coal_generator: "石炭火力",
+const BUILDING_GROUPS: ReadonlyArray<ReadonlyArray<Exclude<BuildingType, "hub">>> = [
+  ["miner", "belt", "splitter", "filter_splitter", "underground_belt"],
+  ["smelter", "assembler", "recycler"],
+  ["sensor", "coal_generator"],
+];
+
+const BUILDING_TYPES: ReadonlyArray<Exclude<BuildingType, "hub">> = BUILDING_GROUPS.flat();
+
+const BUILDING_HOTKEYS: Record<Exclude<BuildingType, "hub">, string> = {
+  miner: "1",
+  belt: "2",
+  splitter: "3",
+  filter_splitter: "4",
+  underground_belt: "5",
+  smelter: "6",
+  assembler: "7",
+  recycler: "8",
+  sensor: "9",
+  coal_generator: "0",
+};
+
+const BUILDING_POWER_TEXT: Record<Exclude<BuildingType, "hub">, string> = {
+  miner: "消費 10kW",
+  belt: "消費 0kW",
+  splitter: "消費 0kW",
+  filter_splitter: "消費 0kW",
+  underground_belt: "消費 0kW",
+  smelter: "消費 20–30kW",
+  assembler: "消費 20–35kW",
+  recycler: "消費 20kW",
+  sensor: "消費 5kW",
+  coal_generator: "発電 +150kW",
 };
 
 const ACTION_LABELS = {
+  pan: "移動",
   rotate: "回転 [R]",
   demolish: "撤去 [X]",
   inspect: "調査",
-  corner: "コーナー切替 [Tab]",
+  corner: "L字 [Tab]",
   eyedrop: "スポイト [Q]",
   xray: "透過 [V]",
 };
+
+function formatBuildingCost(type: Exclude<BuildingType, "hub">): string {
+  const cost = BUILDING_CATALOG[type]?.cost ?? {};
+  const entries = Object.entries(cost).filter(([, amount]) => typeof amount === "number" && amount > 0);
+  if (entries.length === 0) {
+    return "コスト: なし";
+  }
+  return entries
+    .map(([mat, amount]) => `${MATERIAL_CATALOG[mat as MaterialId]?.nameJa ?? mat}×${amount}`)
+    .join(" ");
+}
+
+function getMissingCostParts(world: WorldState, type: Exclude<BuildingType, "hub">): string[] {
+  const cost = BUILDING_CATALOG[type]?.cost ?? {};
+  const stockpile = world.stockpile ?? {};
+  const missing: string[] = [];
+  for (const [mat, req] of Object.entries(cost)) {
+    if (typeof req !== "number" || req <= 0) continue;
+    const have = stockpile[mat as MaterialId] ?? 0;
+    if (have < req) {
+      const matName = MATERIAL_CATALOG[mat as MaterialId]?.nameJa ?? mat;
+      missing.push(`${matName} -${req - have}`);
+    }
+  }
+  return missing;
+}
 
 export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptions): PaletteBarHandle {
   const doc = container.ownerDocument;
@@ -48,311 +106,436 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   const wrapper = doc.createElement("div");
   wrapper.className = "palette-wrapper";
-  wrapper.style.cssText = "display:flex;align-items:center;flex-wrap:nowrap;overflow-x:auto;gap:6px;width:100%";
-  container.appendChild(wrapper);
+  container.appendChild?.(wrapper);
 
   const buildingGroup = doc.createElement("div");
   buildingGroup.className = "palette-building-group";
-  buildingGroup.style.cssText = "display:flex;gap:6px;flex-shrink:0";
-  wrapper.appendChild(buildingGroup);
+  buildingGroup.setAttribute?.("role", "toolbar");
+  buildingGroup.setAttribute?.("aria-label", "建物パレット");
+  wrapper.appendChild?.(buildingGroup);
 
-  const buildingButtons: Record<string, HTMLButtonElement> = {};
-  const buildingTypes: Array<Exclude<BuildingType, "hub">> = ["miner", "belt", "splitter", "filter_splitter", "underground_belt", "smelter", "assembler", "recycler", "sensor", "coal_generator"];
+  const tooltipEl = doc.createElement("div");
+  tooltipEl.className = "palette-tooltip";
+  tooltipEl.setAttribute?.("role", "tooltip");
+  tooltipEl.setAttribute?.("aria-hidden", "true");
+  wrapper.appendChild?.(tooltipEl);
 
-  for (const type of buildingTypes) {
-    const btn = doc.createElement("button");
-    btn.className = "palette-btn";
-    btn.setAttribute?.("data-building", type);
-    btn.setAttribute?.("data-testid", `palette-building-${type}`);
-    btn.style.cssText = "display:flex;align-items:center;gap:6px;padding:6px 10px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px;font-family:'Segoe UI',sans-serif;white-space:nowrap";
-    
-    // Create canvas icon (32x32) with safe DOM stub handling
-    const canvas = doc.createElement("canvas");
-    canvas.width = 32;
-    canvas.height = 32;
-    canvas.className = "palette-icon";
-    
-    // Draw building preview if canvas context is available
-    if (typeof (canvas as unknown as Record<string, unknown>).getContext === "function" || typeof HTMLCanvasElement !== "undefined") {
-      try {
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          drawBuilding(ctx, type, "E", 0, false);
+  let lastWorld: WorldState | null = null;
+  let hoveredBuilding: Exclude<BuildingType, "hub"> | null = null;
+
+  function buildTooltipText(type: Exclude<BuildingType, "hub">, world: WorldState | null): string {
+    const name = getBuildingDisplayName(type);
+    const hotkey = BUILDING_HOTKEYS[type];
+    const costText = formatBuildingCost(type);
+    const powerText = BUILDING_POWER_TEXT[type];
+    const lines = [`${name} [${hotkey}]`, `${costText} / ${powerText}`];
+    if (world) {
+      if (!isBuildingUnlocked(world, type)) {
+        lines.push("未解放（テック研究が必要）");
+      } else {
+        const missing = getMissingCostParts(world, type);
+        if (missing.length > 0) {
+          lines.push(`資材不足: ${missing.join(", ")}`);
         }
-      } catch {
-        // Safe fallback: skip drawing in stub environments
       }
     }
-    
-    // Create label span
-    const label = doc.createElement("span");
-    label.className = "palette-label";
-    label.textContent = BUILDING_LABELS[type] ?? type;
-    
-    btn.appendChild(canvas);
-    btn.appendChild(label);
-    btn.addEventListener?.("click", () => options.onBuildingSelect(type));
-    buildingGroup.appendChild(btn);
-    buildingButtons[type] = btn;
+    return lines.join("\n");
   }
+
+  function showTooltipFor(type: Exclude<BuildingType, "hub">, btn: HTMLButtonElement): void {
+    hoveredBuilding = type;
+    tooltipEl.textContent = buildTooltipText(type, lastWorld);
+    tooltipEl.classList?.add?.("visible");
+    tooltipEl.setAttribute?.("aria-hidden", "false");
+    const rect = btn.getBoundingClientRect?.();
+    if (rect && tooltipEl.style && Number.isFinite(rect.left) && Number.isFinite(rect.top)) {
+      tooltipEl.style.left = `${Math.max(8, Math.round(rect.left))}px`;
+      tooltipEl.style.top = `${Math.max(8, Math.round(rect.top - 58))}px`;
+    }
+  }
+
+  function hideTooltip(): void {
+    hoveredBuilding = null;
+    tooltipEl.classList?.remove?.("visible");
+    tooltipEl.setAttribute?.("aria-hidden", "true");
+  }
+
+  const buildingButtons: Record<string, HTMLButtonElement> = {};
+
+  BUILDING_GROUPS.forEach((group, groupIndex) => {
+    if (groupIndex > 0) {
+      const divider = doc.createElement("span");
+      divider.className = "palette-divider";
+      divider.setAttribute?.("role", "separator");
+      divider.setAttribute?.("aria-orientation", "vertical");
+      buildingGroup.appendChild?.(divider);
+    }
+
+    for (const type of group) {
+      const btn = doc.createElement("button") as HTMLButtonElement;
+      btn.type = "button";
+      btn.className = "palette-btn";
+      btn.setAttribute?.("data-building", type);
+      btn.setAttribute?.("data-testid", `palette-building-${type}`);
+      btn.setAttribute?.("data-hotkey", BUILDING_HOTKEYS[type]);
+      btn.setAttribute?.("aria-pressed", "false");
+
+      const hotkeySpan = doc.createElement("span");
+      hotkeySpan.className = "palette-hotkey";
+      hotkeySpan.textContent = BUILDING_HOTKEYS[type];
+
+      const canvas = createBuildingIconCanvas(doc, type, "E", 32);
+      canvas.className = "palette-icon";
+
+      const label = doc.createElement("span");
+      label.className = "palette-label";
+      label.textContent = getBuildingDisplayName(type);
+
+      btn.title = `${getBuildingDisplayName(type)} [${BUILDING_HOTKEYS[type]}] - ${formatBuildingCost(type)} / ${BUILDING_POWER_TEXT[type]}`;
+      btn.appendChild?.(hotkeySpan);
+      btn.appendChild?.(canvas);
+      btn.appendChild?.(label);
+
+      btn.addEventListener?.("click", () => options.onBuildingSelect(type));
+      btn.addEventListener?.("mouseenter", () => showTooltipFor(type, btn));
+      btn.addEventListener?.("mouseleave", () => hideTooltip());
+      btn.addEventListener?.("focus", () => showTooltipFor(type, btn));
+      btn.addEventListener?.("blur", () => hideTooltip());
+
+      buildingGroup.appendChild?.(btn);
+      buildingButtons[type] = btn;
+    }
+  });
 
   const actionGroup = doc.createElement("div");
   actionGroup.className = "palette-action-group";
-  actionGroup.style.cssText = "display:flex;gap:6px;flex-shrink:0;align-items:center";
-  wrapper.appendChild(actionGroup);
+  actionGroup.setAttribute?.("role", "toolbar");
+  actionGroup.setAttribute?.("aria-label", "操作ツール");
+  wrapper.appendChild?.(actionGroup);
 
-  // Pan mode button (移動)
-  const panBtn = doc.createElement("button");
-  panBtn.textContent = "移動";
+  const panBtn = doc.createElement("button") as HTMLButtonElement;
+  panBtn.type = "button";
+  panBtn.textContent = ACTION_LABELS.pan;
   panBtn.className = "palette-action-btn palette-pan-btn";
   panBtn.setAttribute?.("data-testid", "palette-pan-btn");
-  panBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px;white-space:nowrap";
+  panBtn.setAttribute?.("aria-pressed", "false");
   panBtn.addEventListener?.("click", () => options.onPanMode?.());
-  actionGroup.appendChild(panBtn);
+  actionGroup.appendChild?.(panBtn);
 
   const directionIndicator = doc.createElement("span");
   directionIndicator.className = "direction-indicator";
-  directionIndicator.style.cssText = "font-size:12px;color:#eaeaea;margin-right:4px;white-space:nowrap";
-  actionGroup.appendChild(directionIndicator);
+  directionIndicator.textContent = "向き：E";
+  actionGroup.appendChild?.(directionIndicator);
 
-  const rotateBtn = doc.createElement("button");
+  const rotateBtn = doc.createElement("button") as HTMLButtonElement;
+  rotateBtn.type = "button";
   rotateBtn.textContent = ACTION_LABELS.rotate;
   rotateBtn.className = "palette-action-btn palette-rotate-btn";
   rotateBtn.setAttribute?.("data-testid", "palette-rotate-btn");
-  rotateBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px;white-space:nowrap";
   rotateBtn.addEventListener?.("click", options.onRotate);
-  actionGroup.appendChild(rotateBtn);
+  actionGroup.appendChild?.(rotateBtn);
 
-  const demolishBtn = doc.createElement("button");
+  const demolishBtn = doc.createElement("button") as HTMLButtonElement;
+  demolishBtn.type = "button";
   demolishBtn.textContent = ACTION_LABELS.demolish;
   demolishBtn.className = "palette-action-btn palette-demolish-btn";
   demolishBtn.setAttribute?.("data-testid", "palette-demolish-btn");
-  demolishBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px;white-space:nowrap";
+  demolishBtn.setAttribute?.("aria-pressed", "false");
   demolishBtn.addEventListener?.("click", options.onDemolish);
-  actionGroup.appendChild(demolishBtn);
+  actionGroup.appendChild?.(demolishBtn);
 
-  const inspectBtn = doc.createElement("button");
+  const inspectBtn = doc.createElement("button") as HTMLButtonElement;
+  inspectBtn.type = "button";
   inspectBtn.textContent = ACTION_LABELS.inspect;
   inspectBtn.className = "palette-action-btn palette-inspect-btn";
   inspectBtn.setAttribute?.("data-testid", "palette-inspect-btn");
-  inspectBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px;white-space:nowrap";
+  inspectBtn.setAttribute?.("aria-pressed", "false");
   inspectBtn.addEventListener?.("click", options.onInspectToggle);
-  actionGroup.appendChild(inspectBtn);
+  actionGroup.appendChild?.(inspectBtn);
 
-  const cornerBtn = doc.createElement("button");
+  const cornerBtn = doc.createElement("button") as HTMLButtonElement;
+  cornerBtn.type = "button";
   cornerBtn.textContent = ACTION_LABELS.corner;
   cornerBtn.className = "palette-action-btn palette-corner-btn";
   cornerBtn.setAttribute?.("data-testid", "palette-corner-btn");
-  cornerBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px;white-space:nowrap";
   cornerBtn.addEventListener?.("click", () => options.onFlipCorner?.());
-  actionGroup.appendChild(cornerBtn);
+  actionGroup.appendChild?.(cornerBtn);
 
-  const eyedropBtn = doc.createElement("button");
+  const eyedropBtn = doc.createElement("button") as HTMLButtonElement;
+  eyedropBtn.type = "button";
   eyedropBtn.textContent = ACTION_LABELS.eyedrop;
   eyedropBtn.className = "palette-action-btn palette-eyedrop-btn";
   eyedropBtn.setAttribute?.("data-testid", "palette-eyedrop-btn");
-  eyedropBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px;white-space:nowrap";
+  eyedropBtn.setAttribute?.("aria-pressed", "false");
   eyedropBtn.addEventListener?.("click", () => options.onEyedropMode?.());
-  actionGroup.appendChild(eyedropBtn);
+  actionGroup.appendChild?.(eyedropBtn);
 
-  const xrayBtn = doc.createElement("button");
+  const xrayBtn = doc.createElement("button") as HTMLButtonElement;
+  xrayBtn.type = "button";
   xrayBtn.textContent = ACTION_LABELS.xray;
   xrayBtn.className = "palette-action-btn palette-xray-btn";
   xrayBtn.setAttribute?.("data-testid", "palette-xray-btn");
-  xrayBtn.style.cssText = "padding:4px 8px;background:#0f3460;color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;font-size:12px;white-space:nowrap";
+  xrayBtn.setAttribute?.("aria-pressed", "false");
   xrayBtn.addEventListener?.("click", () => options.onToggleXRay?.());
-  actionGroup.appendChild(xrayBtn);
+  actionGroup.appendChild?.(xrayBtn);
 
-  // Pre-selection bar for recipe / filter / undergroundMode before placing
+  // Anchored floating sub-tray for recipe / filter / undergroundMode chip selectors
   const preselectBar = doc.createElement("div");
   preselectBar.className = "palette-preselect-bar";
   preselectBar.setAttribute?.("data-testid", "palette-preselect-bar");
-  preselectBar.style.cssText = "display:none;align-items:center;gap:6px;flex-shrink:0";
-  wrapper.appendChild(preselectBar);
+  preselectBar.setAttribute?.("data-visible", "false");
+  wrapper.appendChild?.(preselectBar);
 
-  const recipeSelect = doc.createElement("select");
-  recipeSelect.className = "palette-recipe-select";
-  recipeSelect.setAttribute?.("data-testid", "palette-recipe-select");
-  recipeSelect.style.cssText = "display:none;padding:4px 6px;background:#0f3460;color:#eaeaea;border:1px solid #4a4a6a;border-radius:4px;font-size:12px";
-  recipeSelect.addEventListener?.("change", (e) => {
-    const target = e.target as HTMLSelectElement;
-    options.onSelectRecipe?.(target.value ? (target.value as RecipeId) : null);
-  });
-  preselectBar.appendChild(recipeSelect);
-
-  const filterSelect = doc.createElement("select");
-  filterSelect.className = "palette-filter-select";
-  filterSelect.setAttribute?.("data-testid", "palette-filter-select");
-  filterSelect.style.cssText = "display:none;padding:4px 6px;background:#0f3460;color:#eaeaea;border:1px solid #4a4a6a;border-radius:4px;font-size:12px";
-  {
-    const noneOpt = doc.createElement("option");
-    noneOpt.value = "";
-    noneOpt.textContent = "フィルター: なし";
-    filterSelect.appendChild(noneOpt);
-    for (const [id, material] of Object.entries(MATERIAL_CATALOG)) {
-      const opt = doc.createElement("option");
-      opt.value = id;
-      opt.textContent = material.nameJa;
-      filterSelect.appendChild(opt);
-    }
+  // Recipe chip row (smelter / assembler)
+  const recipeChipsEl = doc.createElement("div");
+  recipeChipsEl.className = "preselect-chip-row palette-recipe-chips";
+  recipeChipsEl.setAttribute?.("data-testid", "palette-recipe-chips");
+  if (recipeChipsEl.style) {
+    recipeChipsEl.style.display = "none";
   }
-  filterSelect.addEventListener?.("change", (e) => {
-    const target = e.target as HTMLSelectElement;
-    options.onSelectFilter?.(target.value ? (target.value as MaterialId) : null);
-  });
-  preselectBar.appendChild(filterSelect);
+  preselectBar.appendChild?.(recipeChipsEl);
 
-  const undergroundSelect = doc.createElement("select");
-  undergroundSelect.className = "palette-underground-select";
-  undergroundSelect.setAttribute?.("data-testid", "palette-underground-select");
-  undergroundSelect.style.cssText = "display:none;padding:4px 6px;background:#0f3460;color:#eaeaea;border:1px solid #4a4a6a;border-radius:4px;font-size:12px";
-  {
-    const autoOpt = doc.createElement("option");
-    autoOpt.value = "";
-    autoOpt.textContent = "自動";
-    undergroundSelect.appendChild(autoOpt);
-
-    const inOpt = doc.createElement("option");
-    inOpt.value = "in";
-    inOpt.textContent = "入口 (in)";
-    undergroundSelect.appendChild(inOpt);
-
-    const outOpt = doc.createElement("option");
-    outOpt.value = "out";
-    outOpt.textContent = "出口 (out)";
-    undergroundSelect.appendChild(outOpt);
-  }
-  undergroundSelect.addEventListener?.("change", (e) => {
-    const target = e.target as HTMLSelectElement;
-    options.onSelectUndergroundMode?.(
-      target.value === "in" || target.value === "out" ? target.value : null
-    );
-  });
-  preselectBar.appendChild(undergroundSelect);
-
-  const feedbackElement = doc.createElement("span");
-  feedbackElement.className = "palette-feedback";
-  feedbackElement.style.cssText = "font-size:12px;color:#ff6b6b;margin-left:8px";
-  wrapper.appendChild(feedbackElement);
-
-  let lastRecipeBuilding: "smelter" | "assembler" | null = null;
-  let xrayActive = false;
+  const recipeChipMap: Record<string, HTMLButtonElement> = {};
 
   function populatePreselectRecipes(buildingType: "smelter" | "assembler"): void {
-    recipeSelect.innerHTML = "";
+    recipeChipsEl.innerHTML = "";
+    for (const key of Object.keys(recipeChipMap)) {
+      delete recipeChipMap[key];
+    }
     for (const [id, recipe] of Object.entries(RECIPE_CATALOG)) {
-      if (recipe.building === buildingType) {
-        const opt = doc.createElement("option");
-        opt.value = id;
-        opt.textContent = recipe.nameJa;
-        recipeSelect.appendChild(opt);
+      if (recipe.building !== buildingType) continue;
+      const chip = doc.createElement("button") as HTMLButtonElement;
+      chip.type = "button";
+      chip.className = "preselect-chip palette-recipe-chip";
+      chip.setAttribute?.("data-recipe-id", id);
+      chip.setAttribute?.("aria-pressed", "false");
+
+      const firstOutputMat = Object.keys(recipe.outputs)[0] as MaterialId | undefined;
+      if (firstOutputMat) {
+        const icon = createMaterialIconCanvas(doc, firstOutputMat, 16);
+        chip.appendChild?.(icon);
       }
+
+      const labelEl = doc.createElement("span");
+      labelEl.textContent = recipe.nameJa;
+      chip.appendChild?.(labelEl);
+
+      chip.addEventListener?.("click", () => {
+        if (chip.disabled) return;
+        options.onSelectRecipe?.(id as RecipeId);
+      });
+
+      recipeChipsEl.appendChild?.(chip);
+      recipeChipMap[id] = chip;
     }
     lastRecipeBuilding = buildingType;
   }
 
+  // Filter chip 5x3 grid (なし + 14 materials)
+  const filterChipsEl = doc.createElement("div");
+  filterChipsEl.className = "filter-chip-grid palette-filter-chips";
+  filterChipsEl.setAttribute?.("data-testid", "palette-filter-chips");
+  if (filterChipsEl.style) {
+    filterChipsEl.style.display = "none";
+  }
+  preselectBar.appendChild?.(filterChipsEl);
+
+  const filterChipMap: Record<string, HTMLButtonElement> = {};
+  {
+    const noneChip = doc.createElement("button") as HTMLButtonElement;
+    noneChip.type = "button";
+    noneChip.className = "preselect-chip palette-filter-chip";
+    noneChip.setAttribute?.("data-filter-material", "");
+    noneChip.setAttribute?.("aria-pressed", "true");
+    noneChip.textContent = "なし";
+    noneChip.addEventListener?.("click", () => options.onSelectFilter?.(null));
+    filterChipsEl.appendChild?.(noneChip);
+    filterChipMap[""] = noneChip;
+
+    for (const [id, material] of Object.entries(MATERIAL_CATALOG)) {
+      const chip = doc.createElement("button") as HTMLButtonElement;
+      chip.type = "button";
+      chip.className = "preselect-chip palette-filter-chip";
+      chip.setAttribute?.("data-filter-material", id);
+      chip.setAttribute?.("aria-pressed", "false");
+
+      const icon = createMaterialIconCanvas(doc, id as MaterialId, 16);
+      const labelEl = doc.createElement("span");
+      labelEl.textContent = material.nameJa;
+
+      chip.appendChild?.(icon);
+      chip.appendChild?.(labelEl);
+      chip.addEventListener?.("click", () => options.onSelectFilter?.(id as MaterialId));
+      filterChipsEl.appendChild?.(chip);
+      filterChipMap[id] = chip;
+    }
+  }
+
+  // Underground mode chips (自動 / 入口 in / 出口 out)
+  const undergroundChipsEl = doc.createElement("div");
+  undergroundChipsEl.className = "preselect-chip-row palette-underground-chips";
+  undergroundChipsEl.setAttribute?.("data-testid", "palette-underground-chips");
+  if (undergroundChipsEl.style) {
+    undergroundChipsEl.style.display = "none";
+  }
+  preselectBar.appendChild?.(undergroundChipsEl);
+
+  const undergroundModes: ReadonlyArray<{ value: UndergroundMode | null; attr: string; label: string }> = [
+    { value: null, attr: "", label: "自動" },
+    { value: "in", attr: "in", label: "入口 in" },
+    { value: "out", attr: "out", label: "出口 out" },
+  ];
+  const undergroundChipMap: Record<string, HTMLButtonElement> = {};
+  for (const modeOpt of undergroundModes) {
+    const chip = doc.createElement("button") as HTMLButtonElement;
+    chip.type = "button";
+    chip.className = "preselect-chip palette-underground-chip";
+    chip.setAttribute?.("data-underground-mode", modeOpt.attr);
+    chip.setAttribute?.("aria-pressed", modeOpt.value === null ? "true" : "false");
+    chip.textContent = modeOpt.label;
+    chip.addEventListener?.("click", () => options.onSelectUndergroundMode?.(modeOpt.value));
+    undergroundChipsEl.appendChild?.(chip);
+    undergroundChipMap[modeOpt.attr] = chip;
+  }
+
+  // Feedback toast
+  const feedbackElement = doc.createElement("span");
+  feedbackElement.className = "palette-feedback";
+  wrapper.appendChild?.(feedbackElement);
+
+  // Mobile/coarse-pointer floating thumb quick pill (shown in place / demolish modes)
+  const touchQuickPill = doc.createElement("div");
+  touchQuickPill.className = "touch-quick-pill";
+  touchQuickPill.setAttribute?.("data-testid", "touch-quick-pill");
+
+  const quickRotateBtn = doc.createElement("button") as HTMLButtonElement;
+  quickRotateBtn.type = "button";
+  quickRotateBtn.className = "quick-pill-btn quick-pill-rotate-btn";
+  quickRotateBtn.textContent = "向き:E ↻";
+  quickRotateBtn.addEventListener?.("click", () => options.onRotate());
+  touchQuickPill.appendChild?.(quickRotateBtn);
+
+  const quickDragBtn = doc.createElement("button") as HTMLButtonElement;
+  quickDragBtn.type = "button";
+  quickDragBtn.className = "quick-pill-btn quick-pill-drag-btn";
+  quickDragBtn.textContent = "連続敷設";
+  quickDragBtn.addEventListener?.("click", () => options.onToggleTouchDrag?.());
+  touchQuickPill.appendChild?.(quickDragBtn);
+
+  const quickCornerBtn = doc.createElement("button") as HTMLButtonElement;
+  quickCornerBtn.type = "button";
+  quickCornerBtn.className = "quick-pill-btn quick-pill-corner-btn";
+  quickCornerBtn.textContent = "L字反転";
+  quickCornerBtn.addEventListener?.("click", () => options.onFlipCorner?.());
+  touchQuickPill.appendChild?.(quickCornerBtn);
+
+  const quickCancelBtn = doc.createElement("button") as HTMLButtonElement;
+  quickCancelBtn.type = "button";
+  quickCancelBtn.className = "quick-pill-btn quick-pill-cancel-btn";
+  quickCancelBtn.textContent = "✕ 解除";
+  quickCancelBtn.addEventListener?.("click", () => options.onCancelMode?.());
+  touchQuickPill.appendChild?.(quickCancelBtn);
+
+  wrapper.appendChild?.(touchQuickPill);
+
+  let lastRecipeBuilding: "smelter" | "assembler" | null = null;
+  let xrayActive = false;
+  let feedbackTimer: ReturnType<typeof setTimeout> | null = null;
+
   populatePreselectRecipes("smelter");
+
+  const handleKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === "Escape") {
+      hideTooltip();
+    }
+  };
+  doc.addEventListener?.("keydown", handleKeyDown);
 
   function applyXRayStyle(): void {
     xrayBtn.classList?.toggle?.("active", xrayActive);
     xrayBtn.classList?.toggle?.("selected", xrayActive);
-    xrayBtn.style.borderColor = xrayActive ? "#e94560" : "";
-    xrayBtn.style.boxShadow = xrayActive ? "0 0 8px #e94560" : "";
     xrayBtn.setAttribute?.("aria-pressed", xrayActive ? "true" : "false");
   }
 
   function updateClasses(inputState: InputState): void {
-    for (const type of buildingTypes) {
+    for (const type of BUILDING_TYPES) {
       const btn = buildingButtons[type];
       if (!btn) continue;
-      if (inputState.selectedBuilding === type && inputState.mode === "place") {
-        btn.classList?.add?.("selected");
-        btn.style.borderColor = "#e94560";
-        btn.style.boxShadow = "0 0 8px #e94560";
-      } else {
-        btn.classList?.remove?.("selected");
-        btn.style.borderColor = "";
-        btn.style.boxShadow = "";
-      }
+      const isSelected = inputState.selectedBuilding === type && inputState.mode === "place";
+      btn.classList?.toggle?.("selected", isSelected);
+      btn.setAttribute?.("aria-pressed", isSelected ? "true" : "false");
     }
 
-    // Pan mode button highlighting
     const isPan = inputState.mode === "pan";
-    panBtn.style.borderColor = isPan ? "#e94560" : "";
-    panBtn.style.boxShadow = isPan ? "0 0 8px #e94560" : "";
     panBtn.classList?.toggle?.("selected", isPan);
+    panBtn.setAttribute?.("aria-pressed", isPan ? "true" : "false");
 
     const isInspect = inputState.mode === "inspect";
-    inspectBtn.style.borderColor = isInspect ? "#e94560" : "";
-    inspectBtn.style.boxShadow = isInspect ? "0 0 8px #e94560" : "";
     inspectBtn.classList?.toggle?.("selected", isInspect);
+    inspectBtn.setAttribute?.("aria-pressed", isInspect ? "true" : "false");
 
     const isDemolish = inputState.mode === "demolish";
-    demolishBtn.style.borderColor = isDemolish ? "#e94560" : "";
-    demolishBtn.style.boxShadow = isDemolish ? "0 0 8px #e94560" : "";
     demolishBtn.classList?.toggle?.("selected", isDemolish);
+    demolishBtn.setAttribute?.("aria-pressed", isDemolish ? "true" : "false");
 
-    // Quick action button states
     cornerBtn.setAttribute?.("data-corner", inputState.cornerFirst);
     cornerBtn.title = `L字経路優先: ${inputState.cornerFirst === "x" ? "X→Y" : "Y→X"}`;
 
     const isEyedrop = Boolean(inputState.eyedropPending);
-    eyedropBtn.style.borderColor = isEyedrop ? "#e94560" : "";
-    eyedropBtn.style.boxShadow = isEyedrop ? "0 0 8px #e94560" : "";
     eyedropBtn.classList?.toggle?.("selected", isEyedrop);
+    eyedropBtn.setAttribute?.("aria-pressed", isEyedrop ? "true" : "false");
 
     applyXRayStyle();
   }
 
   function sync(world: WorldState, inputState: InputState): void {
+    lastWorld = world;
     updateClasses(inputState);
 
-    // Update direction indicator
     directionIndicator.textContent = `向き：${inputState.direction}`;
 
-    // Handle locked building buttons
-    for (const type of buildingTypes) {
+    // Building lock & insufficient-cost affordance
+    for (const type of BUILDING_TYPES) {
       const btn = buildingButtons[type];
       if (!btn) continue;
       const unlocked = isBuildingUnlocked(world, type);
-      btn.disabled = !unlocked;
-      btn.classList?.toggle?.("locked", !unlocked);
       if (!unlocked) {
-        btn.style.opacity = "0.5";
-        btn.style.cursor = "not-allowed";
-        btn.title = "未解放（テック研究が必要）";
+        btn.disabled = true;
+        btn.classList?.add?.("locked");
+        btn.classList?.remove?.("insufficient-cost");
+        btn.setAttribute?.("data-insufficient-cost", "false");
+        btn.title = `${getBuildingDisplayName(type)} - 未解放（テック研究が必要）`;
       } else {
-        btn.style.opacity = "";
-        btn.style.cursor = "";
-        btn.title = "";
+        const missing = getMissingCostParts(world, type);
+        const insufficient = missing.length > 0;
+        btn.disabled = false;
+        btn.classList?.remove?.("locked");
+        btn.classList?.toggle?.("insufficient-cost", insufficient);
+        btn.setAttribute?.("data-insufficient-cost", insufficient ? "true" : "false");
+        const baseTitle = `${getBuildingDisplayName(type)} [${BUILDING_HOTKEYS[type]}] - ${formatBuildingCost(type)} / ${BUILDING_POWER_TEXT[type]}`;
+        btn.title = insufficient ? `${baseTitle} (不足: ${missing.join(", ")})` : baseTitle;
       }
     }
 
-    // Sync pre-selection controls
+    if (hoveredBuilding) {
+      tooltipEl.textContent = buildTooltipText(hoveredBuilding, world);
+    }
+
+    // Sync anchored pre-selection chip tray
     const isPlace = inputState.mode === "place";
     const selected = inputState.selectedBuilding;
     const showRecipe = isPlace && (selected === "smelter" || selected === "assembler");
     const showFilter = isPlace && selected === "filter_splitter";
     const showUnderground = isPlace && selected === "underground_belt";
+    const showPreselect = showRecipe || showFilter || showUnderground;
 
-    preselectBar.style.display = showRecipe || showFilter || showUnderground ? "flex" : "none";
+    preselectBar.classList?.toggle?.("visible", showPreselect);
+    preselectBar.setAttribute?.("data-visible", showPreselect ? "true" : "false");
 
     if (showRecipe && (selected === "smelter" || selected === "assembler")) {
       if (lastRecipeBuilding !== selected) {
         populatePreselectRecipes(selected);
       }
-      const optionList =
-        (recipeSelect as unknown as {
-          options?: ArrayLike<HTMLOptionElement>;
-          children?: ArrayLike<HTMLOptionElement>;
-        }).options ??
-        (recipeSelect as unknown as { children?: ArrayLike<HTMLOptionElement> }).children ??
-        [];
-      for (const opt of Array.from(optionList)) {
-        if (!opt.value) continue;
-        opt.disabled = !isRecipeUnlocked(world, opt.value as RecipeId);
-      }
-
       const defaultRecipe: RecipeId = selected === "smelter" ? "iron_plate" : "iron_gear";
       const candidate = inputState.selectedRecipe;
       const validSelected =
@@ -361,39 +544,105 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
         isRecipeUnlocked(world, candidate)
           ? candidate
           : defaultRecipe;
-      recipeSelect.value = validSelected;
-      recipeSelect.disabled = false;
-      recipeSelect.style.display = "";
-    } else {
-      recipeSelect.disabled = true;
-      recipeSelect.style.display = "none";
+
+      for (const [id, chip] of Object.entries(recipeChipMap)) {
+        const unlocked = isRecipeUnlocked(world, id as RecipeId);
+        const isActive = id === validSelected;
+        chip.disabled = !unlocked;
+        chip.setAttribute?.("aria-disabled", unlocked ? "false" : "true");
+        chip.classList?.toggle?.("active", isActive);
+        chip.setAttribute?.("aria-pressed", isActive ? "true" : "false");
+        chip.title = unlocked ? RECIPE_CATALOG[id as RecipeId]?.nameJa ?? id : "要研究";
+      }
+      if (recipeChipsEl.style) {
+        recipeChipsEl.style.display = "";
+      }
+    } else if (recipeChipsEl.style) {
+      recipeChipsEl.style.display = "none";
     }
 
     if (showFilter) {
-      filterSelect.value = inputState.selectedFilter ?? "";
-      filterSelect.disabled = false;
-      filterSelect.style.display = "";
-    } else {
-      filterSelect.disabled = true;
-      filterSelect.style.display = "none";
+      const activeFilter = inputState.selectedFilter ?? "";
+      for (const [matKey, chip] of Object.entries(filterChipMap)) {
+        const isActive = matKey === activeFilter;
+        chip.classList?.toggle?.("active", isActive);
+        chip.setAttribute?.("aria-pressed", isActive ? "true" : "false");
+      }
+      if (filterChipsEl.style) {
+        filterChipsEl.style.display = "";
+      }
+    } else if (filterChipsEl.style) {
+      filterChipsEl.style.display = "none";
     }
 
     if (showUnderground) {
-      undergroundSelect.value = inputState.selectedUndergroundMode ?? "";
-      undergroundSelect.disabled = false;
-      undergroundSelect.style.display = "";
-    } else {
-      undergroundSelect.disabled = true;
-      undergroundSelect.style.display = "none";
+      const activeMode = inputState.selectedUndergroundMode ?? "";
+      for (const [modeKey, chip] of Object.entries(undergroundChipMap)) {
+        const isActive = modeKey === activeMode;
+        chip.classList?.toggle?.("active", isActive);
+        chip.setAttribute?.("aria-pressed", isActive ? "true" : "false");
+      }
+      if (undergroundChipsEl.style) {
+        undergroundChipsEl.style.display = "";
+      }
+    } else if (undergroundChipsEl.style) {
+      undergroundChipsEl.style.display = "none";
     }
+
+    // Sync mobile thumb quick pill
+    const showQuickPill =
+      (inputState.mode === "place" && inputState.selectedBuilding !== null) ||
+      inputState.mode === "demolish";
+    touchQuickPill.classList?.toggle?.("visible", showQuickPill);
+    touchQuickPill.setAttribute?.("data-visible", showQuickPill ? "true" : "false");
+
+    quickRotateBtn.textContent = `向き:${inputState.direction} ↻`;
+    if (quickRotateBtn.style) {
+      quickRotateBtn.style.display = inputState.mode === "place" ? "" : "none";
+    }
+
+    const isBelt = inputState.mode === "place" && inputState.selectedBuilding === "belt";
+    const isDemolish = inputState.mode === "demolish";
+    const showDragToggle = isBelt || isDemolish;
+    if (quickDragBtn.style) {
+      quickDragBtn.style.display = showDragToggle ? "" : "none";
+    }
+    quickDragBtn.textContent = isDemolish ? "範囲解体" : "連続敷設";
+    const dragActive = Boolean(inputState.touchDragEnabled);
+    quickDragBtn.classList?.toggle?.("active", dragActive);
+    quickDragBtn.setAttribute?.("aria-pressed", dragActive ? "true" : "false");
+
+    if (quickCornerBtn.style) {
+      quickCornerBtn.style.display = isBelt ? "" : "none";
+    }
+    quickCornerBtn.setAttribute?.("data-corner", inputState.cornerFirst);
   }
 
-  function setFeedback(message: string | null): void {
+  function setFeedback(message: string | null, tone: FeedbackTone = "error"): void {
+    if (feedbackTimer !== null) {
+      clearTimeout(feedbackTimer);
+      feedbackTimer = null;
+    }
+    feedbackElement.classList?.remove?.("tone-error");
+    feedbackElement.classList?.remove?.("tone-info");
+    feedbackElement.classList?.remove?.("tone-success");
     if (message) {
       feedbackElement.textContent = message;
+      feedbackElement.setAttribute?.("data-tone", tone);
       feedbackElement.classList?.add?.("visible");
+      feedbackElement.classList?.add?.(`tone-${tone}`);
+      feedbackTimer = setTimeout(() => {
+        feedbackTimer = null;
+        feedbackElement.textContent = "";
+        feedbackElement.setAttribute?.("data-tone", "");
+        feedbackElement.classList?.remove?.("visible");
+        feedbackElement.classList?.remove?.("tone-error");
+        feedbackElement.classList?.remove?.("tone-info");
+        feedbackElement.classList?.remove?.("tone-success");
+      }, 2500);
     } else {
       feedbackElement.textContent = "";
+      feedbackElement.setAttribute?.("data-tone", "");
       feedbackElement.classList?.remove?.("visible");
     }
   }
@@ -404,7 +653,16 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   }
 
   function destroy(): void {
-    if (wrapper.parentNode) wrapper.parentNode.removeChild(wrapper);
+    if (feedbackTimer !== null) {
+      clearTimeout(feedbackTimer);
+      feedbackTimer = null;
+    }
+    doc.removeEventListener?.("keydown", handleKeyDown);
+    if (wrapper.parentNode === container) {
+      container.removeChild?.(wrapper);
+    } else {
+      wrapper.remove?.();
+    }
   }
 
   return { sync, setFeedback, setXRayActive, destroy };

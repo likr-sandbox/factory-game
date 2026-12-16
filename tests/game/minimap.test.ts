@@ -27,6 +27,13 @@ class StubCanvas {
   boundingRect: { left: number; top: number; right: number; bottom: number; width: number; height: number } | null = null;
   private ctx: StubRenderingContext2D | null = null;
   eventListeners: Map<string, Set<(e: unknown) => void>> = new Map();
+  capturedPointers: Set<number> = new Set();
+  setPointerCapture = vi.fn((pointerId: number) => {
+    this.capturedPointers.add(pointerId);
+  });
+  releasePointerCapture = vi.fn((pointerId: number) => {
+    this.capturedPointers.delete(pointerId);
+  });
 
   get touchAction(): string {
     return this.style.touchAction ?? "";
@@ -806,8 +813,8 @@ describe("Pointer and Touch Events", () => {
     expect(canvas.eventListeners.has("pointerdown")).toBe(true);
   });
 
-  it("should add mousedown event listener for backward compatibility", () => {
-    mountMinimap(container as unknown as HTMLElement, { 
+  it("should register all 5 pointer listeners directly on canvas without mousedown compat", () => {
+    const api = mountMinimap(container as unknown as HTMLElement, { 
       visible: true,
       onNavigate: onNavigateMock 
     });
@@ -815,8 +822,19 @@ describe("Pointer and Touch Events", () => {
     const minimapContainer = container.children[0] as StubElement;
     const canvas = minimapContainer.children[1] as unknown as StubCanvas;
     
-    // Check that mousedown listener was registered
-    expect(canvas.eventListeners.has("mousedown")).toBe(true);
+    expect(canvas.eventListeners.has("pointerdown")).toBe(true);
+    expect(canvas.eventListeners.has("pointermove")).toBe(true);
+    expect(canvas.eventListeners.has("pointerup")).toBe(true);
+    expect(canvas.eventListeners.has("pointercancel")).toBe(true);
+    expect(canvas.eventListeners.has("lostpointercapture")).toBe(true);
+    expect(canvas.eventListeners.has("mousedown")).toBe(false);
+
+    api.destroy();
+    expect(canvas.eventListeners.get("pointerdown")?.size ?? 0).toBe(0);
+    expect(canvas.eventListeners.get("pointermove")?.size ?? 0).toBe(0);
+    expect(canvas.eventListeners.get("pointerup")?.size ?? 0).toBe(0);
+    expect(canvas.eventListeners.get("pointercancel")?.size ?? 0).toBe(0);
+    expect(canvas.eventListeners.get("lostpointercapture")?.size ?? 0).toBe(0);
   });
 
   it("should handle pointerdown event and trigger navigation", () => {
@@ -845,15 +863,74 @@ describe("Pointer and Touch Events", () => {
     expect(tileY).toBe(10);
   });
 
-  it("should handle touchstart event as fallback", () => {
-    mountMinimap(container as unknown as HTMLElement, { 
+  it("should capture pointer on pointerdown and release on pointerup, pointercancel, and lostpointercapture", () => {
+    const world = createTestWorld();
+    const api = mountMinimap(container as unknown as HTMLElement, { 
       visible: true,
       onNavigate: onNavigateMock 
     });
-    
-    // Verify touchstart listener would be added to window in browser environment
-    // In stub environment, we verify the code path exists
-    expect(true).toBe(true);
+    api.update(world);
+
+    const minimapContainer = container.children[0] as StubElement;
+    const canvas = minimapContainer.children[1] as unknown as StubCanvas;
+    const preventDefault = vi.fn();
+    const pt = tileToMinimap(20.5, 20.5);
+
+    canvas.dispatchEvent("pointerdown", {
+      target: canvas,
+      pointerId: 7,
+      clientX: pt.x,
+      clientY: pt.y,
+      preventDefault,
+    });
+
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(canvas.setPointerCapture).toHaveBeenCalledWith(7);
+    expect(onNavigateMock).toHaveBeenCalledWith(20, 20);
+
+    // Mismatched pointerId cannot move or end the active pointer drag
+    onNavigateMock.mockClear();
+    canvas.dispatchEvent("pointermove", {
+      target: canvas,
+      pointerId: 99,
+      clientX: 10,
+      clientY: 10,
+    });
+    expect(onNavigateMock).not.toHaveBeenCalled();
+
+    // Pointerup with matching pointerId releases capture and stops drag
+    canvas.dispatchEvent("pointerup", { target: canvas, pointerId: 7 });
+    expect(canvas.releasePointerCapture).toHaveBeenCalledWith(7);
+
+    // Subsequent pointermove does not navigate after pointerup
+    canvas.dispatchEvent("pointermove", { target: canvas, pointerId: 7, clientX: 64, clientY: 64 });
+    expect(onNavigateMock).not.toHaveBeenCalled();
+
+    // Start another drag and terminate via lostpointercapture
+    canvas.dispatchEvent("pointerdown", {
+      target: canvas,
+      pointerId: 11,
+      clientX: pt.x,
+      clientY: pt.y,
+    });
+    expect(canvas.setPointerCapture).toHaveBeenCalledWith(11);
+    onNavigateMock.mockClear();
+
+    canvas.dispatchEvent("lostpointercapture", { target: canvas, pointerId: 11 });
+    canvas.dispatchEvent("pointermove", { target: canvas, pointerId: 11, clientX: 64, clientY: 64 });
+    expect(onNavigateMock).not.toHaveBeenCalled();
+
+    // Start another drag and terminate via pointercancel
+    canvas.dispatchEvent("pointerdown", {
+      target: canvas,
+      pointerId: 13,
+      clientX: pt.x,
+      clientY: pt.y,
+    });
+    canvas.dispatchEvent("pointercancel", { target: canvas, pointerId: 13 });
+    expect(canvas.releasePointerCapture).toHaveBeenCalledWith(13);
+
+    api.destroy();
   });
 
   it("should scale coordinates correctly for CSS-resized minimap (96x96px)", () => {
@@ -898,17 +975,40 @@ describe("Pointer and Touch Events", () => {
     expect(tileY).toBe(32);
   });
 
-  it("should handle pointermove event during drag", () => {
-    mountMinimap(container as unknown as HTMLElement, { 
+  it("should handle pointermove event during drag on canvas including outside bounds clamped to map", () => {
+    const world = createTestWorld();
+    const api = mountMinimap(container as unknown as HTMLElement, { 
       visible: true,
       onNavigate: onNavigateMock 
     });
+    api.update(world);
     
     const minimapContainer = container.children[0] as StubElement;
     const canvas = minimapContainer.children[1] as unknown as StubCanvas;
     
-    // Verify pointermove listener registration
-    expect(canvas.eventListeners.has("pointermove")).toBe(false); // It's on window, not canvas
+    expect(canvas.eventListeners.has("pointermove")).toBe(true);
+
+    const startPt = tileToMinimap(10.5, 10.5);
+    canvas.dispatchEvent("pointerdown", {
+      target: canvas,
+      pointerId: 3,
+      clientX: startPt.x,
+      clientY: startPt.y,
+    });
+    expect(onNavigateMock).toHaveBeenCalledWith(10, 10);
+
+    // Drag outside the 128x128 box (target may differ, coords far past bottom corner) -> clamps to map bounds
+    onNavigateMock.mockClear();
+    canvas.dispatchEvent("pointermove", {
+      target: undefined,
+      pointerId: 3,
+      clientX: 64,
+      clientY: 250,
+    });
+    expect(onNavigateMock).toHaveBeenCalledWith(63, 63);
+
+    canvas.dispatchEvent("pointerup", { target: canvas, pointerId: 3 });
+    api.destroy();
   });
 });
 
@@ -1129,7 +1229,7 @@ describe("Scaled Bounding Rect Coordinate Calculation", () => {
     onNavigateMock.mockClear();
     const pt16 = tileToMinimap(16.5, 16.5);
     canvas.boundingRect = { left: 200, top: 100, right: 264, bottom: 164, width: 64, height: 64 };
-    canvas.dispatchEvent("mousedown", { target: canvas, clientX: 200 + pt16.x * 0.5, clientY: 100 + pt16.y * 0.5 });
+    canvas.dispatchEvent("pointerdown", { target: canvas, clientX: 200 + pt16.x * 0.5, clientY: 100 + pt16.y * 0.5 });
     expect(onNavigateMock).toHaveBeenCalledWith(16, 16);
 
     api.destroy();

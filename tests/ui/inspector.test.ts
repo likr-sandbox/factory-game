@@ -3,7 +3,16 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createInspector } from "../../src/ui/inspector";
 import { createWorld } from "../../src/sim/world";
 import { MATERIAL_CATALOG, RECIPE_CATALOG } from "../../src/sim/catalog";
+import { OVERLOAD_THRESHOLD, SENSOR_NORMAL_CLAMP_RATIO } from "../../src/sim/reliability";
 import type { BuildingState, WorldState } from "../../src/sim/types";
+
+async function readInspectorSource(): Promise<string> {
+  const fsSpec = ["node", "fs"].join(":");
+  const fsMod = (await import(/* @vite-ignore */ fsSpec)) as {
+    readFileSync: (path: URL, encoding: string) => string;
+  };
+  return fsMod.readFileSync(new URL("../../src/ui/inspector.ts", import.meta.url), "utf8");
+}
 
 class MockElement {
   public tagName: string;
@@ -11,10 +20,15 @@ class MockElement {
   public textContent = "";
   public value = "";
   public disabled = false;
+  public type = "";
+  public title = "";
+  public width = 0;
+  public height = 0;
   public className = "";
   public style: Record<string, string> = {};
   public parentNode: MockElement | null = null;
   public ownerDocument: MockDocument | null = null;
+  public attributes = new Map<string, string>();
   private listeners: Record<string, Array<(e: unknown) => void>> = {};
 
   constructor(tagName = "div") {
@@ -31,6 +45,58 @@ class MockElement {
     this.children = [];
   }
 
+  setAttribute(k: string, v: string): void {
+    this.attributes.set(k, v);
+  }
+
+  getAttribute(k: string): string | null {
+    return this.attributes.get(k) ?? null;
+  }
+
+  classList = {
+    add: (cls: string) => {
+      const parts = this.className.split(/\s+/).filter(Boolean);
+      if (!parts.includes(cls)) {
+        parts.push(cls);
+        this.className = parts.join(" ");
+      }
+    },
+    remove: (cls: string) => {
+      this.className = this.className
+        .split(/\s+/)
+        .filter((c) => c && c !== cls)
+        .join(" ");
+    },
+    contains: (cls: string) => this.className.split(/\s+/).includes(cls),
+    toggle: (cls: string, force?: boolean): boolean => {
+      const has = this.classList.contains(cls);
+      const next = force ?? !has;
+      if (next) this.classList.add(cls);
+      else this.classList.remove(cls);
+      return next;
+    },
+  };
+
+  getContext(): Record<string, unknown> {
+    return new Proxy(
+      {
+        canvas: this,
+        fillStyle: "",
+        strokeStyle: "",
+        lineWidth: 1,
+        globalAlpha: 1,
+      } as Record<string, unknown>,
+      {
+        get(target, prop: string) {
+          if (prop in target) return target[prop];
+          const fn = vi.fn();
+          target[prop] = fn;
+          return fn;
+        },
+      }
+    );
+  }
+
   appendChild(child: MockElement): MockElement {
     child.parentNode = this;
     this.children.push(child);
@@ -44,6 +110,36 @@ class MockElement {
       child.parentNode = null;
     }
     return child;
+  }
+
+  querySelectorAll(selector: string): MockElement[] {
+    const results: MockElement[] = [];
+    const matches = (el: MockElement): boolean => {
+      const attrExact = selector.match(/^\[([a-zA-Z0-9_-]+)="([^"]*)"\]$/);
+      if (attrExact) {
+        return el.getAttribute(attrExact[1]!) === attrExact[2]!;
+      }
+      const attrPresence = selector.match(/^\[([a-zA-Z0-9_-]+)\]$/);
+      if (attrPresence) {
+        return el.getAttribute(attrPresence[1]!) !== null;
+      }
+      if (selector.startsWith(".")) {
+        return el.classList.contains(selector.slice(1));
+      }
+      return el.tagName === selector.toLowerCase();
+    };
+    const walk = (node: MockElement) => {
+      for (const child of node.children) {
+        if (matches(child)) results.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return results;
+  }
+
+  querySelector(selector: string): MockElement | null {
+    return this.querySelectorAll(selector)[0] ?? null;
   }
 
   addEventListener(event: string, handler: (e: unknown) => void): void {
@@ -104,7 +200,7 @@ describe("createInspector", () => {
     container.ownerDocument = new MockDocument();
   });
 
-  it("populates filter_splitter select with all 14 materials including slag and dispatches null for '- なし -'", () => {
+  it("populates filter_splitter 5x3 chip grid with 'なし' + all 14 materials with 16x16 icons and dispatches null / MaterialId", () => {
     const onRepair = vi.fn();
     const onSetRecipe = vi.fn();
     const onSetFilter = vi.fn();
@@ -120,37 +216,47 @@ describe("createInspector", () => {
     handle.update(world, { x: 5, y: 5 });
 
     const panel = container.children[0]!;
-    const selects = panel.children.filter((c) => c.tagName === "select");
-    const filterSelect = selects[1]!;
+    const filterGrid = panel.querySelector('[data-testid="inspector-filter-chips"]')!;
+    expect(filterGrid.classList.contains("filter-chip-grid")).toBe(true);
 
+    const filterChips = filterGrid.querySelectorAll("[data-filter-material]");
     const allMaterials = Object.keys(MATERIAL_CATALOG);
     expect(allMaterials).toHaveLength(14);
+    expect(filterChips).toHaveLength(1 + allMaterials.length);
 
-    // First option is "- なし -" with value "", followed by all 14 materials
-    expect(filterSelect.children).toHaveLength(1 + allMaterials.length);
-    expect(filterSelect.children[0]!.value).toBe("");
-    expect(filterSelect.children[0]!.textContent).toBe("- なし -");
+    // First chip is "なし" with data-filter-material=""
+    expect(filterChips[0]!.getAttribute("data-filter-material")).toBe("");
+    expect(filterChips[0]!.textContent).toBe("なし");
 
-    const optionValues = filterSelect.children.slice(1).map((opt) => opt.value);
-    expect(optionValues).toEqual(expect.arrayContaining(allMaterials));
-    expect(optionValues).toContain("slag");
-    expect(filterSelect.value).toBe("slag");
+    const chipMaterials = filterChips.slice(1).map((c) => c.getAttribute("data-filter-material"));
+    expect(chipMaterials).toEqual(expect.arrayContaining(allMaterials));
+    expect(chipMaterials).toContain("slag");
 
-    // Selecting "- なし -" dispatches onSetFilter(5, 5, null)
-    filterSelect.value = "";
-    filterSelect.dispatchEvent("change", { target: filterSelect });
+    // Material chips have 16x16 canvas icons
+    const slagChip = filterChips.find((c) => c.getAttribute("data-filter-material") === "slag")!;
+    const slagIcon = slagChip.querySelector("canvas")!;
+    expect(slagIcon).toBeTruthy();
+    expect(slagIcon.width).toBe(16);
+    expect(slagIcon.height).toBe(16);
+    expect(slagChip.classList.contains("active")).toBe(true);
+    expect(slagChip.getAttribute("aria-pressed")).toBe("true");
+
+    // Clicking "なし" dispatches onSetFilter(5, 5, null)
+    filterChips[0]!.dispatchEvent("click");
     expect(onSetFilter).toHaveBeenCalledWith(5, 5, null);
 
-    // Selecting a concrete material dispatches that MaterialId
-    filterSelect.value = "copper_wire";
-    filterSelect.dispatchEvent("change", { target: filterSelect });
+    // Clicking a concrete material chip dispatches that MaterialId
+    const copperWireChip = filterChips.find(
+      (c) => c.getAttribute("data-filter-material") === "copper_wire"
+    )!;
+    copperWireChip.dispatchEvent("click");
     expect(onSetFilter).toHaveBeenCalledWith(5, 5, "copper_wire");
 
     handle.destroy();
     expect(container.children).toHaveLength(0);
   });
 
-  it("refreshes recipe option.disabled dynamically after tech unlock without crashing on empty '' placeholder option", () => {
+  it("renders recipe chips with 16x16 output icons and refreshes disabled state dynamically after tech unlock", () => {
     const onRepair = vi.fn();
     const onSetRecipe = vi.fn();
     const handle = createInspector(container as unknown as HTMLElement, {
@@ -165,94 +271,162 @@ describe("createInspector", () => {
     handle.update(world, { x: 6, y: 6 });
 
     const panel = container.children[0]!;
-    const recipeSelect = panel.children.find((c) => c.tagName === "select")!;
-    const emptyOpt = recipeSelect.children.find((o) => o.value === "")!;
-    const steelOptBefore = recipeSelect.children.find((o) => o.value === "steel_plate")!;
-    const ironOptBefore = recipeSelect.children.find((o) => o.value === "iron_plate")!;
+    const recipeGroup = panel.querySelector('[data-testid="inspector-recipe-chips"]')!;
+    const chips = recipeGroup.querySelectorAll("[data-recipe-id]");
 
-    expect(emptyOpt).toBeTruthy();
-    expect(emptyOpt.disabled).toBe(false);
-    expect(ironOptBefore.disabled).toBe(false);
-    expect(steelOptBefore.disabled).toBe(true);
+    const steelChipBefore = chips.find((c) => c.getAttribute("data-recipe-id") === "steel_plate")!;
+    const ironChipBefore = chips.find((c) => c.getAttribute("data-recipe-id") === "iron_plate")!;
 
-    // Unlock advanced_smelting (which unlocks steel_plate & silicon_wafer) and update SAME smelter type
+    expect(ironChipBefore.disabled).toBe(false);
+    expect(ironChipBefore.classList.contains("active")).toBe(true);
+    expect(ironChipBefore.getAttribute("aria-pressed")).toBe("true");
+    expect(steelChipBefore.disabled).toBe(true);
+
+    // Output icon canvas is 16x16
+    const ironIcon = ironChipBefore.querySelector("canvas")!;
+    expect(ironIcon).toBeTruthy();
+    expect(ironIcon.width).toBe(16);
+    expect(ironIcon.height).toBe(16);
+
+    // Locked chip click should not dispatch
+    steelChipBefore.dispatchEvent("click");
+    expect(onSetRecipe).not.toHaveBeenCalled();
+
+    // Unlock advanced_smelting and update SAME smelter type
     world.unlockedTechs.push("advanced_smelting");
     expect(() => handle.update(world, { x: 6, y: 6 })).not.toThrow();
 
-    const steelOptAfter = recipeSelect.children.find((o) => o.value === "steel_plate")!;
-    expect(steelOptAfter.disabled).toBe(false);
-    expect(emptyOpt.disabled).toBe(false);
+    const steelChipAfter = recipeGroup.querySelector('[data-recipe-id="steel_plate"]')!;
+    expect(steelChipAfter.disabled).toBe(false);
+    steelChipAfter.dispatchEvent("click");
+    expect(onSetRecipe).toHaveBeenCalledWith(6, 6, "steel_plate");
 
-    // Also verify all smelter recipes are represented
+    // Verify all smelter recipes are represented
     const smelterRecipeIds = Object.values(RECIPE_CATALOG)
       .filter((r) => r.building === "smelter")
       .map((r) => r.id);
-    const renderedIds = recipeSelect.children.slice(1).map((o) => o.value);
+    const renderedIds = chips.map((c) => c.getAttribute("data-recipe-id"));
     expect(renderedIds).toEqual(expect.arrayContaining(smelterRecipeIds));
 
     handle.destroy();
   });
 
-  it("handles .options array on select elements, repair button, close button, and unknown building type fallback", () => {
+  it("renders header 32x32 building icon, LED statuses, repair/close/action callbacks, buffers, meters with 55% threshold, and underground chips", () => {
     const onRepair = vi.fn();
     const onSetRecipe = vi.fn();
+    const onRotate = vi.fn();
+    const onEyedrop = vi.fn();
+    const onDemolish = vi.fn();
     const onClose = vi.fn();
     const handle = createInspector(container as unknown as HTMLElement, {
       onRepair,
       onSetRecipe,
+      onRotate,
+      onEyedrop,
+      onDemolish,
       onClose,
     });
 
     const panel = container.children[0]!;
-    const recipeSelect = panel.children.find((c) => c.tagName === "select")!;
-    // Simulate browser HTMLSelectElement where .options mirrors .children
-    Object.defineProperty(recipeSelect, "options", {
-      get: () => recipeSelect.children,
-    });
-
     const world = createWorld(42);
-    addBuilding(world, 7, 7, "assembler", { faulted: true });
+    addBuilding(world, 7, 7, "assembler", {
+      direction: "S",
+      faulted: true,
+      recipeId: "iron_gear",
+      craftProgress: 30,
+      load: Math.round(OVERLOAD_THRESHOLD * SENSOR_NORMAL_CLAMP_RATIO), // 3960 (55%)
+      inputBuffer: { iron_plate: 4 },
+      outputBuffer: { iron_gear: 2 },
+    });
     handle.update(world, { x: 7, y: 7 });
 
-    const circuitOpt = recipeSelect.children.find((o) => o.value === "circuit_board")!;
-    expect(circuitOpt.disabled).toBe(true);
+    // Header 32x32 building preview canvas, title, coord, dir badge, LED, close button
+    const header = panel.querySelector(".inspector-header")!;
+    const previewCanvas = header.querySelector("canvas")!;
+    expect(previewCanvas).toBeTruthy();
+    expect(previewCanvas.width).toBe(32);
+    expect(previewCanvas.height).toBe(32);
+    expect(header.querySelector(".inspector-title")!.textContent).toBe("組立機");
+    expect(header.querySelector(".inspector-coord")!.textContent).toBe("(7, 7)");
+    expect(header.querySelector(".inspector-dir-badge")!.textContent).toBe("S");
+    const led = header.querySelector('[data-testid="inspector-led"]')!;
+    expect(led.getAttribute("data-status")).toBe("fault");
 
-    world.unlockedTechs.push("electronics");
-    handle.update(world, { x: 7, y: 7 });
-    expect(circuitOpt.disabled).toBe(false);
+    // Input/Output buffers with 16x16 material icons
+    const buffers = panel.querySelector('[data-testid="inspector-buffers"]')!;
+    expect(buffers.style.display).toBe("flex");
+    const bufferChips = buffers.querySelectorAll(".inspector-buffer-chip");
+    expect(bufferChips).toHaveLength(2);
+    expect(bufferChips[0]!.querySelector("canvas")!.width).toBe(16);
+    expect(bufferChips[0]!.querySelector("span")!.textContent).toContain("×4");
+    expect(bufferChips[1]!.querySelector("span")!.textContent).toContain("×2");
 
-    // Repair button & close button callbacks
-    const repairBtn = panel.children.find((c) => c.tagName === "button" && c.textContent === "修理")!;
+    // Craft progress & Thermal load bar with 55% threshold marker (3960 / 7200)
+    const progressFill = panel.querySelector(".inspector-progress-fill")!;
+    expect(progressFill.style.width).toBe("50%");
+    const loadFill = panel.querySelector(".inspector-load-fill")!;
+    expect(loadFill.style.width).toBe("55%");
+    const thresholdMarker = panel.querySelector('[data-testid="inspector-threshold-55"]')!;
+    expect(thresholdMarker).toBeTruthy();
+    expect(thresholdMarker.getAttribute("data-threshold")).toBe("3960");
+    expect(thresholdMarker.getAttribute("data-max")).toBe("7200");
+
+    // Repair button & action footer buttons
+    const repairBtn = panel.querySelector('[data-testid="inspector-repair-btn"]')!;
+    expect(repairBtn.style.display).toBe("block");
     repairBtn.dispatchEvent("click");
     expect(onRepair).toHaveBeenCalledWith(7, 7);
 
-    const header = panel.children[0]!;
-    const closeBtn = header.children.find((c) => c.className === "inspector-close-btn")!;
+    const rotateBtn = panel.querySelector('[data-testid="inspector-rotate-btn"]')!;
+    const eyedropBtn = panel.querySelector('[data-testid="inspector-eyedrop-btn"]')!;
+    const demolishBtn = panel.querySelector('[data-testid="inspector-demolish-btn"]')!;
+    rotateBtn.dispatchEvent("click");
+    eyedropBtn.dispatchEvent("click");
+    demolishBtn.dispatchEvent("click");
+    expect(onRotate).toHaveBeenCalledWith(7, 7);
+    expect(onEyedrop).toHaveBeenCalledWith(7, 7);
+    expect(onDemolish).toHaveBeenCalledWith(7, 7);
+
+    const closeBtn = header.querySelector('[data-testid="inspector-close-btn"]')!;
     closeBtn.dispatchEvent("click");
     expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Non-faulted building at 55% load sets LED to "warn", and below 55% sets LED to "ok"
+    addBuilding(world, 7, 8, "smelter", { faulted: false, load: 3960 });
+    handle.update(world, { x: 7, y: 8 });
+    expect(led.getAttribute("data-status")).toBe("warn");
+
+    addBuilding(world, 7, 9, "smelter", { faulted: false, load: 100 });
+    handle.update(world, { x: 7, y: 9 });
+    expect(led.getAttribute("data-status")).toBe("ok");
+
+    // Assembler recipe unlock dynamic refresh
+    world.unlockedTechs.push("electronics");
+    handle.update(world, { x: 7, y: 7 });
+    const circuitChip = panel.querySelector('[data-recipe-id="circuit_board"]')!;
+    expect(circuitChip.disabled).toBe(false);
 
     // Unknown building type falls back to building.type string instead of throwing
     addBuilding(world, 8, 8, "custom_machine" as unknown as BuildingState["type"]);
     handle.update(world, { x: 8, y: 8 });
-    const infoDiv = panel.children[1]!;
+    const infoDiv = panel.querySelector(".inspector-info")!;
     expect(infoDiv.textContent).toContain("custom_machine");
 
-    // coal_generator displays remaining fuel ticks and seconds
+    // coal_generator displays remaining fuel ticks, seconds, and fuel bar
     addBuilding(world, 9, 9, "coal_generator", { fuelTicksRemaining: 120 });
     handle.update(world, { x: 9, y: 9 });
     expect(infoDiv.textContent).toContain("石炭火力");
     expect(infoDiv.textContent).toContain("120t");
     expect(infoDiv.textContent).toContain("2.0秒");
+    expect(panel.querySelector(".inspector-fuel-fill")!.style.width).toBe("50%");
 
     // sensor displays 3x3 alerts, clean status, low power pause, and sensor fault status
     const sensorWorld = createWorld(42);
     const sensor = addBuilding(sensorWorld, 10, 10, "sensor");
-    const sensorAlertDiv = panel.children[panel.children.length - 1]!;
-    // Clean initially
+    const sensorAlertDiv = panel.querySelector('[data-testid="inspector-sensor-alert"]')!;
     handle.update(sensorWorld, { x: 10, y: 10 });
     expect(sensorAlertDiv.textContent).toContain("異常なし");
 
-    // 3x3 neighbor high_load, jam, low_deposit
     addBuilding(sensorWorld, 9, 9, "smelter", { load: 5000 });
     addBuilding(sensorWorld, 11, 10, "belt", { blockedTicks: 180 });
     sensorWorld.tiles[11]![10]!.deposit = { material: "iron_ore", remaining: 5, initialAmount: 100 };
@@ -262,17 +436,15 @@ describe("createInspector", () => {
     expect(sensorAlertDiv.textContent).toContain("詰まり");
     expect(sensorAlertDiv.textContent).toContain("鉱脈残少");
 
-    // Low power pauses sensor
     sensorWorld.power = { supplyKw: 10, demandKw: 100, powerRatio: 0.4, generatorCount: 0, activeGeneratorCount: 0 };
     handle.update(sensorWorld, { x: 10, y: 10 });
     expect(sensorAlertDiv.textContent).toContain("電力不足のため停止");
 
-    // Faulted sensor overrides alerts
     sensor.faulted = true;
     handle.update(sensorWorld, { x: 10, y: 10 });
     expect(sensorAlertDiv.textContent).toContain("センサー故障中");
 
-    // Mineral deposit readout on empty tile without building + undergroundMode switcher callback
+    // Mineral deposit readout + bar on empty tile, plus undergroundMode chips
     const onSetUndergroundMode = vi.fn();
     const ugContainer = new MockElement("div");
     ugContainer.ownerDocument = new MockDocument();
@@ -288,22 +460,32 @@ describe("createInspector", () => {
 
     const ugPanel = ugContainer.children[0]!;
     expect(ugPanel.style.display).toBe("");
-    const depositDiv = ugPanel.children.find((c) => c.className === "inspector-deposit-info")!;
+    const depositDiv = ugPanel.querySelector('[data-testid="inspector-deposit-info"]')!;
     expect(depositDiv.style.display).toBe("block");
     expect(depositDiv.textContent).toContain("銅鉱石");
     expect(depositDiv.textContent).toContain("300");
     expect(depositDiv.textContent).toContain("50%");
+    expect(ugPanel.querySelector(".inspector-deposit-fill")!.style.width).toBe("50%");
 
     addBuilding(ugWorld, 5, 4, "underground_belt", { undergroundMode: "in" });
     ugHandle.update(ugWorld, { x: 5, y: 4 });
-    const ugSelect = ugPanel.children.find((c) => c.className === "inspector-underground-select")!;
-    expect(ugSelect.style.display).toBe("block");
-    expect(ugSelect.value).toBe("in");
-    ugSelect.value = "out";
-    ugSelect.dispatchEvent("change", { target: ugSelect });
+    const inChip = ugPanel.querySelector('[data-underground-mode="in"]')!;
+    const outChip = ugPanel.querySelector('[data-underground-mode="out"]')!;
+    expect(inChip.classList.contains("active")).toBe(true);
+    expect(outChip.classList.contains("active")).toBe(false);
+    outChip.dispatchEvent("click");
     expect(onSetUndergroundMode).toHaveBeenCalledWith(5, 4, "out");
     ugHandle.destroy();
 
     handle.destroy();
+  });
+
+  it("contains zero inline style.cssText, zero legacy colors, zero <select> elements, and zero Phaser imports", async () => {
+    const source = await readInspectorSource();
+    expect(source).not.toMatch(/style\.cssText/);
+    expect(source).not.toMatch(/#1a1a2e|#16213e|#0f3460|#e94560|#4a4a6a/i);
+    expect(source).not.toMatch(/createElement\(["']select["']\)/);
+    expect(source).not.toMatch(/from\s+["']phaser["']/);
+    expect(source).not.toMatch(/BUILDING_NAMES/);
   });
 });

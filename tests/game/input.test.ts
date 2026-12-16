@@ -4,10 +4,10 @@ import { isHubTile } from "../../src/sim/world";
 import { placeBuilding } from "../../src/sim/actions";
 import type { WorldState } from "../../src/sim/types";
 import {
-  createInputState, rotateDirection, rotateBuildingAt, handleTileClick,
+  createInputState, rotateDirection, rotateCounterClockwise, rotateBuildingAt, handleTileClick,
   startBeltDrag, endBeltDrag, cancelBeltDrag, applyRecipe, repairBuilding,
-  canPlaceBuildingAt, computeBeltPreviewPath,
-  flipCornerFirst, eyedropAt, demolishDragStart, demolishDragEnd, computeDemolishRect,
+  canPlaceBuildingAt, getPlacementStatus, computeBeltPreviewPath,
+  flipCornerFirst, eyedropAt, demolishDragStart, demolishDragEnd, cancelDemolishDrag, computeDemolishRect,
 } from "../../src/game/input";
 
 describe("Input Controller", () => {
@@ -17,16 +17,36 @@ describe("Input Controller", () => {
   describe("createInputState", () => {
     it("should create default input state", () => {
       const s = createInputState();
-      expect(s).toMatchObject({ mode: "place", selectedBuilding: "belt", direction: "E", selectedRecipe: "iron_plate", isDraggingBelt: false });
+      expect(s).toMatchObject({ mode: "place", selectedBuilding: "belt", direction: "E", selectedRecipe: "iron_plate", isDraggingBelt: false, touchDragEnabled: false });
+    });
+
+    it("resets touchDragEnabled on cancelBeltDrag and cancelDemolishDrag", () => {
+      const s = createInputState();
+      s.touchDragEnabled = true;
+      cancelBeltDrag(s);
+      expect(s.touchDragEnabled).toBe(false);
+
+      s.touchDragEnabled = true;
+      demolishDragStart(s, 2, 2);
+      cancelDemolishDrag(s);
+      expect(s.touchDragEnabled).toBe(false);
+      expect(s.isDraggingDemolish).toBe(false);
     });
   });
 
-  describe("rotateDirection", () => {
+  describe("rotateDirection & rotateCounterClockwise", () => {
     it("should rotate N->E->S->W->N", () => {
       expect(rotateDirection("N")).toBe("E");
       expect(rotateDirection("E")).toBe("S");
       expect(rotateDirection("S")).toBe("W");
       expect(rotateDirection("W")).toBe("N");
+    });
+
+    it("should rotate counter-clockwise N->W->S->E->N", () => {
+      expect(rotateCounterClockwise("N")).toBe("W");
+      expect(rotateCounterClockwise("W")).toBe("S");
+      expect(rotateCounterClockwise("S")).toBe("E");
+      expect(rotateCounterClockwise("E")).toBe("N");
     });
   });
 
@@ -465,20 +485,91 @@ describe("canPlaceBuildingAt", () => {
     });
   });
 
-  describe("occupied tile validation", () => {
-    it("should reject placement on tile with existing building", () => {
+  describe("occupied tile & smart replacement validation", () => {
+    it("should reject placement on tile with incompatible existing machine", () => {
       world = createWorld(42);
-      const ps = createInputState(); ps.mode = "place"; ps.selectedBuilding = "belt";
+      const ps = createInputState(); ps.mode = "place"; ps.selectedBuilding = "assembler";
       handleTileClick(world, ps, 10, 10);
-      
+
       const s = createInputState(); s.mode = "place"; s.selectedBuilding = "smelter";
       const r = canPlaceBuildingAt(world, s, 10, 10);
       expect(r.success).toBe(false);
       if (!r.success) expect(r.error.code).toBe("OCCUPIED");
+      expect(getPlacementStatus(world, s, 10, 10).status).toBe("invalid");
+    });
+
+    it("should allow smart replacement from belt to machine and report status 'replace'", () => {
+      world = createWorld(42);
+      const ps = createInputState(); ps.mode = "place"; ps.selectedBuilding = "belt";
+      handleTileClick(world, ps, 10, 10);
+
+      const s = createInputState(); s.mode = "place"; s.selectedBuilding = "smelter";
+      const status = getPlacementStatus(world, s, 10, 10);
+      expect(status.status).toBe("replace");
+      const r = canPlaceBuildingAt(world, s, 10, 10);
+      expect(r.success).toBe(true);
+    });
+
+    it("should validate net stockpile cost for smart replacement and 0 cost for same-type overwrite", () => {
+      world = createWorld(42);
+      const ps = createInputState(); ps.mode = "place"; ps.selectedBuilding = "belt";
+      handleTileClick(world, ps, 10, 10);
+
+      // Belt refunds 1 iron_plate; smelter costs 8 iron_plate -> net 7 iron_plate
+      world.stockpile = { iron_plate: 7 };
+      const sm = createInputState(); sm.mode = "place"; sm.selectedBuilding = "smelter";
+      expect(getPlacementStatus(world, sm, 10, 10).status).toBe("replace");
+
+      world.stockpile = { iron_plate: 6 };
+      const shortRes = getPlacementStatus(world, sm, 10, 10);
+      expect(shortRes.status).toBe("invalid");
+      expect(shortRes.error?.code).toBe("INSUFFICIENT_RESOURCES");
+
+      // Same-type belt on belt costs 0 even when stockpile is completely empty
+      world.stockpile = {};
+      const beltState = createInputState(); beltState.mode = "place"; beltState.selectedBuilding = "belt";
+      expect(getPlacementStatus(world, beltState, 10, 10).status).toBe("replace");
+
+      // Empty tile with 0 iron_plate is invalid
+      expect(getPlacementStatus(world, beltState, 11, 10).status).toBe("invalid");
+    });
+
+    it("should support splitter <-> filter_splitter and underground_belt <-> belt pairs with transit guard", () => {
+      world = createWorld(42);
+      world.unlockedTechs.push("filter_splitter", "underground_belt");
+      world.stockpile = { iron_plate: 100, iron_gear: 100, copper_wire: 100 };
+
+      const sp = createInputState(); sp.mode = "place"; sp.selectedBuilding = "splitter";
+      handleTileClick(world, sp, 10, 10);
+
+      const fsp = createInputState(); fsp.mode = "place"; fsp.selectedBuilding = "filter_splitter";
+      expect(getPlacementStatus(world, fsp, 10, 10).status).toBe("replace");
+
+      // underground_belt with items in transit cannot be replaced by belt or flipped to 'out'
+      const ug = createInputState(); ug.mode = "place"; ug.selectedBuilding = "underground_belt";
+      ug.selectedUndergroundMode = "in";
+      handleTileClick(world, ug, 12, 10);
+      const ugId = world.tiles[10]![12]!.buildingId!;
+      world.buildings[ugId]!.undergroundTransit = [{ material: "iron_ore", readyAtTick: 20 }];
+
+      const beltState = createInputState(); beltState.mode = "place"; beltState.selectedBuilding = "belt";
+      const ugToBelt = getPlacementStatus(world, beltState, 12, 10);
+      expect(ugToBelt.status).toBe("invalid");
+      expect(ugToBelt.error?.code).toBe("INVALID_STATE");
+
+      ug.selectedUndergroundMode = "out";
+      const ugFlip = getPlacementStatus(world, ug, 12, 10);
+      expect(ugFlip.status).toBe("invalid");
+      expect(ugFlip.error?.code).toBe("INVALID_STATE");
+
+      // Auto mode (null) on existing underground_belt remains valid ("replace")
+      ug.selectedUndergroundMode = null;
+      expect(getPlacementStatus(world, ug, 12, 10).status).toBe("replace");
     });
 
     it("should accept placement on empty tile", () => {
       const s = createInputState(); s.mode = "place"; s.selectedBuilding = "belt";
+      expect(getPlacementStatus(world, s, 10, 10).status).toBe("valid");
       const r = canPlaceBuildingAt(world, s, 10, 10);
       expect(r.success).toBe(true);
     });
@@ -717,16 +808,28 @@ describe("computeBeltPreviewPath", () => {
   });
 
   describe("occupied tile validation", () => {
-    it("should mark tiles with buildings as invalid", () => {
+    it("should mark tiles with non-belt buildings as invalid", () => {
       world = createWorld(42);
-      const ps = createInputState(); ps.mode = "place"; ps.selectedBuilding = "belt";
+      const ps = createInputState(); ps.mode = "place"; ps.selectedBuilding = "smelter";
       handleTileClick(world, ps, 10, 10);
-      
+
       const result = computeBeltPreviewPath(world, 8, 10, 12, 10);
       expect(result.valid).toBe(false);
       const occupiedTile = result.path.find(t => t.x === 10 && t.y === 10);
       expect(occupiedTile?.valid).toBe(false);
       expect(occupiedTile?.error?.code).toBe("OCCUPIED");
+    });
+
+    it("should mark tiles with existing belts as valid for in-place direction update", () => {
+      world = createWorld(42);
+      const ps = createInputState(); ps.mode = "place"; ps.selectedBuilding = "belt";
+      handleTileClick(world, ps, 10, 10);
+
+      const result = computeBeltPreviewPath(world, 8, 10, 12, 10);
+      expect(result.valid).toBe(true);
+      const existingBeltTile = result.path.find(t => t.x === 10 && t.y === 10);
+      expect(existingBeltTile?.valid).toBe(true);
+      expect(existingBeltTile?.error).toBeUndefined();
     });
   });
 
@@ -825,6 +928,13 @@ describe("computeBeltPreviewPath", () => {
       expect(world.buildings[world.tiles[10]![12]!.buildingId!]!.undergroundMode).toBe("in");
       expect(handleTileClick(world, s, 14, 10).success).toBe(true);
       expect(world.buildings[world.tiles[10]![14]!.buildingId!]!.undergroundMode).toBe("out");
+
+      // Null (自動) on existing underground_belt preserves existing.undergroundMode ("out") on direction overwrite
+      s.direction = "S";
+      expect(handleTileClick(world, s, 10, 10).success).toBe(true);
+      const overwrittenUg = world.buildings[world.tiles[10]![10]!.buildingId!]!;
+      expect(overwrittenUg.direction).toBe("S");
+      expect(overwrittenUg.undergroundMode).toBe("out");
 
       // eyedropPending: click copies existing smelter without placing
       const smRes = placeBuilding(world, { x: 16, y: 12, type: "smelter", direction: "W", recipeId: "copper_plate" });

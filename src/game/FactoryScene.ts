@@ -1,9 +1,11 @@
 // FactoryScene: Main Phaser scene for 2:1 isometric SC2K-style factory rendering and interaction
 import { Scene, GameObjects } from "phaser";
-import type { WorldState, BuildingType } from "../sim/types";
+import type { WorldState, BuildingType, BuildingState, MaterialId } from "../sim/types";
 import type { InputState } from "./input";
-import { RECIPE_CATALOG } from "../sim/catalog";
-import { inBounds } from "../sim/world";
+import { removeArea, rotateBuilding } from "../sim/actions";
+import { BELT_MOVE_INTERVAL, RECIPE_CATALOG } from "../sim/catalog";
+import { findUndergroundPairs } from "../sim/reliability";
+import { inBounds, getTile, isHubTile } from "../sim/world";
 import { registerAllTextures } from "./textures";
 import {
   getTerrainTextureKey,
@@ -15,14 +17,21 @@ import {
 import { getBuildingTextureKey, computeBeltCurve, type BuildingVariant } from "./sprites/buildings";
 import { getItemTextureKey } from "./sprites/items";
 import {
+  BELT_SURFACE_Z,
+  BeltVisualTracker,
   computeBuildingAnimFrame,
   computeBeltItemPosition,
+  computeUndergroundEntryItemPosition,
+  computeUndergroundDivePosition,
+  computeUndergroundEmergePosition,
+  computeUndergroundExitItemPosition,
   getBuildingDisplayAlpha,
   ParticlePool,
   syncFaultOverlay,
   syncDepletedOverlay,
   syncBuildingStatusOverlay,
   syncItemShadow,
+  type BeltItemScreenPos,
 } from "./statusRenderer";
 import {
   computeExposedEdgeMask,
@@ -34,8 +43,9 @@ import {
   startBeltDrag,
   endBeltDrag,
   rotateDirection,
+  rotateCounterClockwise,
   computeBeltPreviewPath,
-  canPlaceBuildingAt,
+  getPlacementStatus,
   cancelBeltDrag,
   flipCornerFirst,
   eyedropAt,
@@ -50,6 +60,7 @@ import {
   ISO_WORLD_WIDTH,
   ISO_WORLD_HEIGHT,
   DIORAMA_DEPTH,
+  GHOST_DEPTH,
   tileToScreen,
   screenToTile,
   getTerrainDepth,
@@ -66,6 +77,7 @@ import { SC2K_PALETTE } from "./palette";
 import { PlacementGhost, BeltDragPreview, ModeOverlay } from "./overlays";
 import { TouchControls } from "./touchControls";
 import { playSfx } from "./audio";
+import { PlacementEffectsController } from "./placementEffects";
 
 export const TILE_SIZE = 32;
 
@@ -76,7 +88,23 @@ export const ZOOM_SENSITIVITY = 0.1;
 
 // Touch input thresholds
 const TAP_THRESHOLD = 10;  // Max pixels moved to be considered a tap
-const DRAG_THRESHOLD = 12; // Min pixels moved to be considered a drag (for touch placement)
+
+export type TouchPhase =
+  | "IDLE"
+  | "TOUCH_PENDING"
+  | "SINGLE_PAN"
+  | "BELT_PAINT_DRAG"
+  | "DEMOLISH_DRAG"
+  | "MULTI_TOUCH_PINCH";
+
+export function isTouchPointer(pointer: unknown): boolean {
+  const p = pointer as {
+    wasTouch?: boolean;
+    pointerType?: string;
+    event?: { pointerType?: string };
+  } | null | undefined;
+  return Boolean(p?.wasTouch || p?.pointerType === "touch" || p?.event?.pointerType === "touch");
+}
 
 const CAMERA_SPEED = 5;
 
@@ -112,6 +140,19 @@ export class FactoryScene extends Scene {
   private lastMousePos: { x: number; y: number } | null = null;
   private lastHoveredTile: { x: number; y: number } | null = null;
   private dragStartTile: { x: number; y: number } | null = null;
+  private rightMouseTrack: {
+    startX: number;
+    startY: number;
+    tileX: number;
+    tileY: number;
+    isPanning: boolean;
+    shiftKey: boolean;
+  } | null = null;
+  private activeContextMenuHandler: ((e: Event) => void) | null = null;
+  private activeWindowBlurHandler: (() => void) | null = null;
+  private touchPhase: TouchPhase = "IDLE";
+  private activeTouchPointerId: number | null = null;
+  private touchPendingStart: { x: number; y: number; tileX: number; tileY: number } | null = null;
   private world: WorldState | null = null;
   private inputState: InputState | null = null;
   private xRayEnabled = false;
@@ -134,8 +175,13 @@ export class FactoryScene extends Scene {
   private itemShadows: Map<string, GameObjects.Graphics> = new Map();
   private statusOverlays: Map<string, GameObjects.Graphics> = new Map();
 
-  // Pooled particle emitter (smelter smoke, coal_generator steam, hub delivery sparkles)
+  // Pooled particle emitter (smelter smoke, coal_generator steam, hub delivery sparkles, placement effects)
   private particlePool: ParticlePool | null = null;
+  // Placement & AI batch construction effects controller
+  private placementEffects: PlacementEffectsController = new PlacementEffectsController({ playSfx });
+  private hologramGraphics: GameObjects.Graphics | null = null;
+  // 2-regime belt item visual tracker (queuing, full-belt discharge handoffs)
+  private beltVisualTracker: BeltVisualTracker = new BeltVisualTracker();
 
   // Audio edge-trigger caches (reset on setContext to prevent reset SFX misfires)
   private audioCacheInitialized = false;
@@ -170,7 +216,25 @@ export class FactoryScene extends Scene {
     this.world = world;
     this.inputState = inputState;
     this.particlePool?.reset();
+    this.beltVisualTracker.reset();
+    this.placementEffects.reset();
+    this.hologramGraphics?.clear?.();
+    this.hologramGraphics?.setVisible?.(false);
     this.syncAudioEdgeCache(world);
+  }
+
+  /**
+   * Tag the next syncWorld() diff as originating from manual input or WebMCP AI.
+   */
+  markNextSyncEffectSource(source: "manual" | "ai"): void {
+    this.placementEffects.markNextSyncEffectSource(source);
+  }
+
+  /**
+   * Return the PlacementEffectsController instance for testing/inspection.
+   */
+  getPlacementEffects(): PlacementEffectsController {
+    return this.placementEffects;
   }
 
   private syncAudioEdgeCache(world: WorldState): void {
@@ -381,8 +445,15 @@ export class FactoryScene extends Scene {
     this.beltDragPreview = new BeltDragPreview(this);
     // Initialize mode overlay
     this.modeOverlay = new ModeOverlay(this);
-    // Initialize particle pool
+    // Initialize particle pool & placement effects
     this.particlePool = new ParticlePool(this);
+    this.placementEffects.setParticlePool(this.particlePool);
+    this.placementEffects.reset();
+    if (typeof this.add?.graphics === "function") {
+      this.hologramGraphics = this.add.graphics();
+      this.hologramGraphics.setDepth?.(GHOST_DEPTH + 2);
+      this.hologramGraphics.setVisible?.(false);
+    }
     // Initialize touch controls
     this.touchControls = new TouchControls(this);
     this.touchControls.enable(this);
@@ -398,6 +469,11 @@ export class FactoryScene extends Scene {
       }
     });
     this.touchControls.setOnCancelInteractionCallback(() => {
+      this.touchPhase = "MULTI_TOUCH_PINCH";
+      this.activeTouchPointerId = null;
+      this.cameraPanStart = null;
+      this.lastMousePos = null;
+      this.touchPendingStart = null;
       if (this.inputState?.isDraggingBelt) {
         cancelBeltDrag(this.inputState);
       }
@@ -406,6 +482,7 @@ export class FactoryScene extends Scene {
       }
       this.dragStartTile = null;
       this.beltDragPreview?.hide();
+      this.placementGhost?.hide();
     });
 
     // Sync the initial world state now that Phaser is ready
@@ -639,10 +716,56 @@ export class FactoryScene extends Scene {
     }
   }
 
+  private syncItemRenderObject(
+    createGraphics: () => GameObjects.Graphics,
+    activeItemKeys: Set<string>,
+    activeShadowKeys: Set<string>,
+    spriteKey: string,
+    material: MaterialId,
+    itemPos: BeltItemScreenPos,
+    basePosY: number,
+    itemDepth: number,
+    itemShadowDepth: number
+  ): void {
+    activeItemKeys.add(spriteKey);
+    const itemKey = getItemTextureKey(material);
+    const sortedDepth =
+      itemDepth + (itemPos.y - (basePosY - BELT_SURFACE_Z)) * 0.01;
+
+    const existingItemSprite = this.itemSprites.get(spriteKey);
+    if (existingItemSprite) {
+      existingItemSprite.setPosition(itemPos.x, itemPos.y);
+      existingItemSprite.setTexture(itemKey);
+      existingItemSprite.setScale(itemPos.scale);
+      existingItemSprite.setDepth(sortedDepth);
+      existingItemSprite.setOrigin?.(0.5, 0.5);
+      existingItemSprite.setAlpha?.(itemPos.alpha);
+    } else {
+      const itemSprite = this.add.sprite(itemPos.x, itemPos.y, itemKey);
+      itemSprite.setOrigin?.(0.5, 0.5);
+      itemSprite.setScale(itemPos.scale);
+      itemSprite.setDepth(sortedDepth);
+      itemSprite.setAlpha?.(itemPos.alpha);
+      this.itemSprites.set(spriteKey, itemSprite);
+    }
+
+    syncItemShadow(
+      createGraphics,
+      this.itemShadows,
+      spriteKey,
+      itemPos.x,
+      itemPos.y,
+      itemPos.scale,
+      itemShadowDepth,
+      itemPos.alpha
+    );
+    activeShadowKeys.add(spriteKey);
+  }
+
   /**
    * Sync world state to isometric game objects using ID-based differential updates.
    */
-  syncWorld(world: WorldState): void {
+  syncWorld(world: WorldState, subTickAlpha: number = 0): void {
     // Guard: if Phaser has not yet booted create(), this.add will be undefined
     if (!this.add) {
       return;
@@ -691,6 +814,23 @@ export class FactoryScene extends Scene {
     const activeDepletedKeys = new Set<string>();
 
     const createGraphics = () => this.add.graphics();
+    if (!this.particlePool) {
+      this.particlePool = new ParticlePool(this);
+    }
+    this.placementEffects.setParticlePool(this.particlePool);
+    const nowMs = Date.now();
+    this.placementEffects.sync(world, nowMs);
+    this.placementEffects.update(nowMs);
+
+    const undergroundPairs = findUndergroundPairs(world);
+    const exitToInPair = new Map<string, { inBelt: BuildingState; step: number }>();
+    for (const [inId, pair] of undergroundPairs.entries()) {
+      const inBelt = world.buildings[inId];
+      if (inBelt) {
+        exitToInPair.set(pair.exit.id, { inBelt, step: pair.step });
+      }
+    }
+    this.beltVisualTracker.sync(world, subTickAlpha, undergroundPairs);
 
     for (const building of Object.values(world.buildings)) {
       activeBuildingIds.add(building.id);
@@ -728,19 +868,36 @@ export class FactoryScene extends Scene {
           : getBuildingDepth(building.x, building.y);
 
       const alpha = getBuildingDisplayAlpha(building.type, this.xRayEnabled);
+      const override = this.placementEffects.getBuildingOverride(building.id, nowMs);
+      const finalPosY = posY + (override?.offsetY ?? 0);
+      const finalAlpha = override ? alpha * override.alpha : alpha;
+      const scaleX = override?.scaleX ?? 1;
+      const scaleY = override?.scaleY ?? 1;
 
       const existingSprite = this.buildingSprites.get(building.id);
       if (existingSprite) {
         existingSprite.setTexture(key);
         existingSprite.setOrigin?.(0.5, 0.75);
-        existingSprite.setPosition(posX, posY);
+        existingSprite.setPosition(posX, finalPosY);
         existingSprite.setDepth(depth);
-        existingSprite.setAlpha?.(alpha);
+        existingSprite.setAlpha?.(finalAlpha);
+        existingSprite.setScale?.(scaleX, scaleY);
+        if (override?.tint !== undefined) {
+          existingSprite.setTint?.(override.tint);
+        } else {
+          existingSprite.clearTint?.();
+        }
       } else {
-        const sprite = this.add.sprite(posX, posY, key);
+        const sprite = this.add.sprite(posX, finalPosY, key);
         sprite.setOrigin?.(0.5, 0.75);
         sprite.setDepth(depth);
-        sprite.setAlpha?.(alpha);
+        sprite.setAlpha?.(finalAlpha);
+        sprite.setScale?.(scaleX, scaleY);
+        if (override?.tint !== undefined) {
+          sprite.setTint?.(override.tint);
+        } else {
+          sprite.clearTint?.();
+        }
         this.buildingSprites.set(building.id, sprite);
       }
 
@@ -766,46 +923,127 @@ export class FactoryScene extends Scene {
       const itemDepth = getItemDepth(building.x, building.y);
       const itemShadowDepth = getItemShadowDepth(building.x, building.y);
 
-      for (let i = 0; i < building.beltItems.length; i++) {
-        const item = building.beltItems[i]!;
-        const spriteKey = `${building.id}_item_${i}`;
-        activeItemKeys.add(spriteKey);
+      if (building.type === "underground_belt") {
+        const ugMode = building.undergroundMode ?? "in";
 
-        const itemPos = computeBeltItemPosition(
-          building,
-          item,
-          i,
-          building.beltItems.length,
-          world.tick,
-          beltCurve
-        );
-        const itemKey = getItemTextureKey(item.material);
-
-        const existingItemSprite = this.itemSprites.get(spriteKey);
-        if (existingItemSprite) {
-          existingItemSprite.setPosition(itemPos.x, itemPos.y);
-          existingItemSprite.setTexture(itemKey);
-          existingItemSprite.setScale(itemPos.scale);
-          existingItemSprite.setDepth(itemDepth);
-          existingItemSprite.setOrigin?.(0.5, 0.5);
-        } else {
-          const itemSprite = this.add.sprite(itemPos.x, itemPos.y, itemKey);
-          itemSprite.setOrigin?.(0.5, 0.5);
-          itemSprite.setScale(itemPos.scale);
-          itemSprite.setDepth(itemDepth);
-          this.itemSprites.set(spriteKey, itemSprite);
+        for (let i = 0; i < building.beltItems.length; i++) {
+          const item = building.beltItems[i]!;
+          const overrideU = this.beltVisualTracker.getSlotU(building.id, i);
+          const itemPos =
+            ugMode === "out"
+              ? computeUndergroundExitItemPosition(
+                  building,
+                  item,
+                  i,
+                  building.beltItems.length,
+                  world.tick,
+                  subTickAlpha,
+                  overrideU
+                )
+              : computeUndergroundEntryItemPosition(
+                  building,
+                  item,
+                  i,
+                  building.beltItems.length,
+                  world.tick,
+                  subTickAlpha,
+                  overrideU
+                );
+          this.syncItemRenderObject(
+            createGraphics,
+            activeItemKeys,
+            activeShadowKeys,
+            `${building.id}_item_${i}`,
+            item.material,
+            itemPos,
+            posY,
+            itemDepth,
+            itemShadowDepth
+          );
         }
 
-        syncItemShadow(
-          createGraphics,
-          this.itemShadows,
-          spriteKey,
-          itemPos.x,
-          itemPos.y,
-          itemPos.scale,
-          itemShadowDepth
-        );
-        activeShadowKeys.add(spriteKey);
+        if (ugMode === "in" && building.undergroundTransit) {
+          const pair = undergroundPairs.get(building.id);
+          const transitDuration = pair
+            ? Math.max(BELT_MOVE_INTERVAL, pair.step * 5)
+            : BELT_MOVE_INTERVAL;
+          for (let idx = 0; idx < building.undergroundTransit.length; idx++) {
+            const transit = building.undergroundTransit[idx]!;
+            const divePos = computeUndergroundDivePosition(
+              building,
+              transit.readyAtTick,
+              transitDuration,
+              world.tick,
+              subTickAlpha
+            );
+            if (divePos) {
+              this.syncItemRenderObject(
+                createGraphics,
+                activeItemKeys,
+                activeShadowKeys,
+                `${building.id}_ug_in_${idx}`,
+                transit.material,
+                divePos,
+                posY,
+                itemDepth,
+                itemShadowDepth
+              );
+            }
+          }
+        } else if (ugMode === "out") {
+          const inInfo = exitToInPair.get(building.id);
+          const transitList = inInfo?.inBelt.undergroundTransit;
+          if (transitList) {
+            for (let idx = 0; idx < transitList.length; idx++) {
+              const transit = transitList[idx]!;
+              const emergePos = computeUndergroundEmergePosition(
+                building,
+                transit.readyAtTick,
+                world.tick,
+                subTickAlpha
+              );
+              if (emergePos) {
+                this.syncItemRenderObject(
+                  createGraphics,
+                  activeItemKeys,
+                  activeShadowKeys,
+                  `${building.id}_ug_out_${idx}`,
+                  transit.material,
+                  emergePos,
+                  posY,
+                  itemDepth,
+                  itemShadowDepth
+                );
+              }
+            }
+          }
+        }
+      } else {
+        for (let i = 0; i < building.beltItems.length; i++) {
+          const item = building.beltItems[i]!;
+          const overrideU = this.beltVisualTracker.getSlotU(building.id, i);
+          const itemPos = computeBeltItemPosition(
+            building,
+            item,
+            i,
+            building.beltItems.length,
+            world.tick,
+            beltCurve,
+            subTickAlpha,
+            overrideU
+          );
+          this.syncItemRenderObject(
+            createGraphics,
+            activeItemKeys,
+            activeShadowKeys,
+            `${building.id}_item_${i}`,
+            item.material,
+            itemPos,
+            posY,
+            itemDepth,
+            itemShadowDepth
+          );
+        }
       }
     }
 
@@ -897,12 +1135,117 @@ export class FactoryScene extends Scene {
       }
     }
 
-    // Update pooled particles & WebMCP highlight expiration
-    if (!this.particlePool) {
-      this.particlePool = new ParticlePool(this);
+    // Update pooled particles, AI holograms & WebMCP highlight expiration
+    if (!this.hologramGraphics && typeof this.add.graphics === "function") {
+      this.hologramGraphics = this.add.graphics();
+      this.hologramGraphics.setDepth?.(GHOST_DEPTH + 2);
     }
+    this.placementEffects.renderHolograms(this.hologramGraphics, nowMs);
     this.particlePool.emitForWorld(world);
-    this.modeOverlay?.updateHighlight();
+    this.modeOverlay?.updateHighlight(nowMs);
+  }
+
+  private attachRightDragSuppression(): void {
+    if (
+      typeof globalThis.window === "undefined" ||
+      typeof globalThis.window.addEventListener !== "function"
+    ) {
+      return;
+    }
+    if (!this.activeContextMenuHandler) {
+      const handler = (e: Event) => {
+        e.preventDefault?.();
+      };
+      this.activeContextMenuHandler = handler;
+      globalThis.window.addEventListener("contextmenu", handler);
+    }
+    if (!this.activeWindowBlurHandler) {
+      const onBlur = () => {
+        this.cameraPanStart = null;
+        this.lastMousePos = null;
+        this.rightMouseTrack = null;
+        if (this.inputState?.isDraggingBelt) {
+          cancelBeltDrag(this.inputState);
+        }
+        if (this.inputState?.isDraggingDemolish) {
+          cancelDemolishDrag(this.inputState);
+        }
+        this.dragStartTile = null;
+        this.beltDragPreview?.hide();
+        this.detachRightDragSuppression();
+      };
+      this.activeWindowBlurHandler = onBlur;
+      globalThis.window.addEventListener("blur", onBlur);
+    }
+  }
+
+  private detachRightDragSuppression(): void {
+    if (
+      typeof globalThis.window === "undefined" ||
+      typeof globalThis.window.removeEventListener !== "function"
+    ) {
+      return;
+    }
+    if (this.activeContextMenuHandler) {
+      globalThis.window.removeEventListener("contextmenu", this.activeContextMenuHandler);
+      this.activeContextMenuHandler = null;
+    }
+    if (this.activeWindowBlurHandler) {
+      globalThis.window.removeEventListener("blur", this.activeWindowBlurHandler);
+      this.activeWindowBlurHandler = null;
+    }
+  }
+
+  private isTouchMultiLocked(): boolean {
+    const tc = this.touchControls as {
+      isMultiTouchLocked?: () => boolean;
+      isMultiTouch?: () => boolean;
+    } | null;
+    if (!tc) return false;
+    if (typeof tc.isMultiTouchLocked === "function") {
+      return tc.isMultiTouchLocked();
+    }
+    return Boolean(tc.isMultiTouch?.());
+  }
+
+  private isCanvasPointer(pointer: Phaser.Input.Pointer): boolean {
+    const canvas = this.game?.canvas;
+    const downEl = (pointer as { downElement?: unknown }).downElement;
+    return !(canvas && downEl && downEl !== canvas);
+  }
+
+  private matchesActiveTouchPointer(pointer: Phaser.Input.Pointer): boolean {
+    if (
+      this.activeTouchPointerId !== null &&
+      pointer.id !== undefined &&
+      pointer.id !== this.activeTouchPointerId
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Reset active drags/selection/build tool back to neutral inspect mode.
+   */
+  resetToNeutralInspect(): void {
+    if (!this.inputState) return;
+    cancelBeltDrag(this.inputState);
+    cancelDemolishDrag(this.inputState);
+    this.dragStartTile = null;
+    this.beltDragPreview?.hide();
+
+    this.inputState.mode = "inspect";
+    this.inputState.selectedBuilding = null;
+    this.inputState.eyedropPending = false;
+    this.inputState.touchDragEnabled = false;
+    this.inputState.inspectedCoord = null;
+
+    this.placementGhost?.hide();
+    this.modeOverlay?.setMode("inspect");
+    this.modeOverlay?.setHoveredTile(null, null);
+    this.modeOverlay?.setSelectedTile(null, null);
+    this.emitWorldMutated();
   }
 
   private refreshPlacementGhost(): void {
@@ -912,20 +1255,24 @@ export class FactoryScene extends Scene {
       this.inputState.selectedBuilding &&
       this.lastHoveredTile
     ) {
-      const canPlace = this.world
-        ? canPlaceBuildingAt(
+      const status = this.world
+        ? getPlacementStatus(
             this.world,
             this.inputState,
             this.lastHoveredTile.x,
             this.lastHoveredTile.y
-          ).success
-        : false;
+          ).status
+        : "invalid";
       this.placementGhost.update(
         this.lastHoveredTile.x,
         this.lastHoveredTile.y,
         this.inputState.selectedBuilding,
         this.inputState.direction,
-        canPlace
+        status,
+        {
+          world: this.world ?? undefined,
+          undergroundMode: this.inputState.selectedUndergroundMode,
+        }
       );
     } else {
       this.placementGhost.hide();
@@ -941,6 +1288,9 @@ export class FactoryScene extends Scene {
 
     this.inputState.mode = "place";
     this.inputState.selectedBuilding = building;
+    if (building !== "belt") {
+      this.inputState.touchDragEnabled = false;
+    }
 
     if (building === "smelter") {
       const cur = this.inputState.selectedRecipe;
@@ -972,45 +1322,176 @@ export class FactoryScene extends Scene {
     const hubPos = tileToScreen(hubOrigin.x + 0.5, hubOrigin.y + 0.5);
     camera.centerOn(hubPos.x, hubPos.y);
 
-    // Track touch drag state for threshold-based confirmation
-    let touchDragStartPosition: { x: number; y: number } | null = null;
-    let isTouchDragTracking = false;
+    // Track mouse pan-mode drag start for threshold-based tap vs pan
+    let mousePanStart: { x: number; y: number } | null = null;
+
+    const executeSingleTileClick = (
+      tileX: number,
+      tileY: number,
+      showGhostAfterEyedrop: boolean
+    ): void => {
+      if (!this.world || !this.inputState) {
+        console.warn("FactoryScene: world or inputState not bound yet");
+        return;
+      }
+      const prevMode = this.inputState.mode;
+      const wasEyedrop = Boolean(this.inputState.eyedropPending);
+      const result = handleTileClick(
+        this.world,
+        this.inputState,
+        tileX,
+        tileY
+      );
+      if (result.success) {
+        const isUnchanged = Boolean(
+          (result.changes as { unchanged?: boolean } | undefined)?.unchanged
+        );
+        if (isUnchanged) {
+          return;
+        }
+        if (!wasEyedrop && prevMode === "place") {
+          playSfx("place");
+        } else if (!wasEyedrop && prevMode === "demolish") {
+          const removedCount = Number(
+            (result.changes as { removedCount?: number } | undefined)
+              ?.removedCount ?? 0
+          );
+          if (removedCount > 0) {
+            playSfx("demolish");
+          }
+        }
+        if (
+          this.inputState.mode === "inspect" &&
+          this.modeOverlay &&
+          this.inputState.inspectedCoord
+        ) {
+          this.modeOverlay.setMode("inspect");
+          this.modeOverlay.setSelectedTile(
+            this.inputState.inspectedCoord.x,
+            this.inputState.inspectedCoord.y
+          );
+        } else if (wasEyedrop && this.inputState.mode === "place") {
+          this.modeOverlay?.setMode("place");
+          this.modeOverlay?.setHoveredTile(null, null);
+          this.modeOverlay?.setSelectedTile(null, null);
+          if (showGhostAfterEyedrop) {
+            this.refreshPlacementGhost();
+          } else {
+            this.placementGhost?.hide();
+          }
+        }
+        this.emitWorldMutated();
+      } else {
+        this.events.emit("actionFailed", result.error);
+      }
+    };
 
     this.input.on("pointerdown", (pointer: Phaser.Input.Pointer) => {
-      if (pointer.button === 1 || pointer.button === 2) {
-        // Middle or right mouse button - start camera pan
+      if (pointer.button === 1) {
+        // Middle mouse button - immediate 1:1 camera pan
         this.cameraPanStart = { x: pointer.x, y: pointer.y };
         this.lastMousePos = { x: pointer.x, y: pointer.y };
+      } else if (pointer.button === 2) {
+        // Right mouse button - Shift+drag rect demolish, >6px drag pan, <=6px short click delete/cancel
+        this.attachRightDragSuppression();
+        const { x: tileX, y: tileY } = screenToTile(
+          pointer.worldX,
+          pointer.worldY
+        );
+        const shiftKey = Boolean(
+          (pointer as { event?: { shiftKey?: boolean } }).event?.shiftKey
+        );
+        if (shiftKey && this.inputState) {
+          cancelBeltDrag(this.inputState);
+          this.dragStartTile = null;
+          demolishDragStart(this.inputState, tileX, tileY);
+          this.beltDragPreview?.showDemolishRect(
+            computeDemolishRect(tileX, tileY, tileX, tileY)
+          );
+          this.rightMouseTrack = {
+            startX: pointer.x,
+            startY: pointer.y,
+            tileX,
+            tileY,
+            isPanning: false,
+            shiftKey: true,
+          };
+        } else {
+          this.rightMouseTrack = {
+            startX: pointer.x,
+            startY: pointer.y,
+            tileX,
+            tileY,
+            isPanning: false,
+            shiftKey: false,
+          };
+        }
       } else if (pointer.button === 0) {
         const { x: tileX, y: tileY } = screenToTile(
           pointer.worldX,
           pointer.worldY
         );
 
-        const isTouchInput =
-          (pointer as { pointerType?: string }).pointerType === "touch";
-        if (isTouchInput || this.inputState?.mode === "pan") {
-          touchDragStartPosition = { x: pointer.x, y: pointer.y };
-          isTouchDragTracking = true;
+        if (isTouchPointer(pointer)) {
+          if (!this.isCanvasPointer(pointer)) {
+            return;
+          }
+          // Suppress hover ghost during touch interactions
+          this.placementGhost?.hide();
 
-          if (this.inputState?.mode === "pan") {
+          if (this.isTouchMultiLocked()) {
+            this.touchPhase = "MULTI_TOUCH_PINCH";
+            this.activeTouchPointerId = null;
+            this.cameraPanStart = null;
+            this.lastMousePos = null;
+            this.touchPendingStart = null;
+            this.dragStartTile = null;
+            if (this.inputState?.isDraggingBelt) {
+              cancelBeltDrag(this.inputState);
+            }
+            if (this.inputState?.isDraggingDemolish) {
+              cancelDemolishDrag(this.inputState);
+            }
+            this.beltDragPreview?.hide();
             return;
           }
+
           if (
+            !this.inputState?.eyedropPending &&
+            Boolean(this.inputState?.touchDragEnabled) &&
             this.inputState?.mode === "place" &&
-            this.inputState.selectedBuilding !== "belt"
+            this.inputState.selectedBuilding === "belt"
           ) {
+            this.touchPhase = "BELT_PAINT_DRAG";
+            this.activeTouchPointerId = pointer.id ?? null;
+            startBeltDrag(this.inputState, tileX, tileY);
+            this.dragStartTile = { x: tileX, y: tileY };
             return;
           }
-          if (this.inputState?.mode === "demolish") {
-            return;
-          }
+
           if (
-            isTouchInput &&
-            (this.inputState?.mode === "inspect" || this.inputState?.eyedropPending)
+            !this.inputState?.eyedropPending &&
+            Boolean(this.inputState?.touchDragEnabled) &&
+            this.inputState?.mode === "demolish"
           ) {
+            this.touchPhase = "DEMOLISH_DRAG";
+            this.activeTouchPointerId = pointer.id ?? null;
+            demolishDragStart(this.inputState, tileX, tileY);
+            this.beltDragPreview?.showDemolishRect(
+              computeDemolishRect(tileX, tileY, tileX, tileY)
+            );
             return;
           }
+
+          this.touchPhase = "TOUCH_PENDING";
+          this.activeTouchPointerId = pointer.id ?? null;
+          this.touchPendingStart = { x: pointer.x, y: pointer.y, tileX, tileY };
+          return;
+        }
+
+        if (this.inputState?.mode === "pan") {
+          mousePanStart = { x: pointer.x, y: pointer.y };
+          return;
         }
 
         if (
@@ -1029,48 +1510,117 @@ export class FactoryScene extends Scene {
             computeDemolishRect(tileX, tileY, tileX, tileY)
           );
         } else {
-          if (!this.world || !this.inputState) {
-            console.warn("FactoryScene: world or inputState not bound yet");
-            return;
-          }
-          const prevMode = this.inputState.mode;
-          const wasEyedrop = this.inputState.eyedropPending;
-          const result = handleTileClick(
-            this.world,
-            this.inputState,
-            tileX,
-            tileY
-          );
-          if (result.success) {
-            if (!wasEyedrop && prevMode === "place") {
-              playSfx("place");
-            }
-            if (
-              this.inputState.mode === "inspect" &&
-              this.modeOverlay &&
-              this.inputState.inspectedCoord
-            ) {
-              this.modeOverlay.setMode("inspect");
-              this.modeOverlay.setSelectedTile(
-                this.inputState.inspectedCoord.x,
-                this.inputState.inspectedCoord.y
-              );
-            } else if (wasEyedrop && this.inputState.mode === "place") {
-              this.modeOverlay?.setMode("place");
-              this.modeOverlay?.setHoveredTile(null, null);
-              this.modeOverlay?.setSelectedTile(null, null);
-              this.refreshPlacementGhost();
-            }
-            this.emitWorldMutated();
-          } else {
-            this.events.emit("actionFailed", result.error);
-          }
+          executeSingleTileClick(tileX, tileY, true);
         }
       }
     });
 
     this.input.on("pointermove", (pointer: Phaser.Input.Pointer) => {
-      if (this.cameraPanStart && this.lastMousePos) {
+      const touchInput = isTouchPointer(pointer);
+      const multiLocked = this.isTouchMultiLocked();
+
+      // Strict check: only auto-release mouse drags when buttons === 0 (never !pointer.buttons, since unit tests omit buttons)
+      if (!touchInput && (pointer as { buttons?: number }).buttons === 0) {
+        if (
+          this.cameraPanStart ||
+          this.lastMousePos ||
+          this.rightMouseTrack ||
+          mousePanStart ||
+          this.inputState?.isDraggingBelt ||
+          this.inputState?.isDraggingDemolish
+        ) {
+          this.cameraPanStart = null;
+          this.lastMousePos = null;
+          this.rightMouseTrack = null;
+          mousePanStart = null;
+          if (this.inputState?.isDraggingBelt) {
+            cancelBeltDrag(this.inputState);
+          }
+          if (this.inputState?.isDraggingDemolish) {
+            cancelDemolishDrag(this.inputState);
+          }
+          this.dragStartTile = null;
+          this.beltDragPreview?.hide();
+          this.detachRightDragSuppression();
+        }
+      }
+
+      if (touchInput) {
+        if (!this.isCanvasPointer(pointer)) {
+          return;
+        }
+        this.placementGhost?.hide();
+
+        if (multiLocked) {
+          if (this.touchPhase !== "MULTI_TOUCH_PINCH") {
+            this.touchPhase = "MULTI_TOUCH_PINCH";
+            this.activeTouchPointerId = null;
+            this.cameraPanStart = null;
+            this.lastMousePos = null;
+            this.touchPendingStart = null;
+            this.dragStartTile = null;
+            if (this.inputState?.isDraggingBelt) {
+              cancelBeltDrag(this.inputState);
+            }
+            if (this.inputState?.isDraggingDemolish) {
+              cancelDemolishDrag(this.inputState);
+            }
+            this.beltDragPreview?.hide();
+          }
+        } else {
+          if (!this.matchesActiveTouchPointer(pointer)) {
+            return;
+          }
+          if (this.touchPhase === "TOUCH_PENDING" && this.touchPendingStart) {
+            const dx = pointer.x - this.touchPendingStart.x;
+            const dy = pointer.y - this.touchPendingStart.y;
+            if (Math.hypot(dx, dy) > TAP_THRESHOLD) {
+              this.touchPhase = "SINGLE_PAN";
+              this.cameraPanStart = { x: pointer.x, y: pointer.y };
+              this.lastMousePos = { x: pointer.x, y: pointer.y };
+              this.touchPendingStart = null;
+            }
+          }
+        }
+      } else {
+        if (
+          this.rightMouseTrack &&
+          !this.rightMouseTrack.shiftKey &&
+          !this.rightMouseTrack.isPanning
+        ) {
+          const rightDist = Math.hypot(
+            pointer.x - this.rightMouseTrack.startX,
+            pointer.y - this.rightMouseTrack.startY
+          );
+          if (rightDist > 6) {
+            this.rightMouseTrack.isPanning = true;
+            this.cameraPanStart = { x: pointer.x, y: pointer.y };
+            this.lastMousePos = { x: pointer.x, y: pointer.y };
+            if (this.inputState?.isDraggingBelt) {
+              cancelBeltDrag(this.inputState);
+              this.dragStartTile = null;
+              this.beltDragPreview?.hide();
+            }
+          }
+        }
+
+        if (mousePanStart && this.inputState?.mode === "pan") {
+          const dx = pointer.x - mousePanStart.x;
+          const dy = pointer.y - mousePanStart.y;
+          if (Math.hypot(dx, dy) > TAP_THRESHOLD) {
+            this.cameraPanStart = { x: pointer.x, y: pointer.y };
+            this.lastMousePos = { x: pointer.x, y: pointer.y };
+            mousePanStart = null;
+          }
+        }
+      }
+
+      if (
+        this.cameraPanStart &&
+        this.lastMousePos &&
+        !multiLocked &&
+        this.touchPhase !== "MULTI_TOUCH_PINCH"
+      ) {
         const dx = pointer.x - this.lastMousePos.x;
         const dy = pointer.y - this.lastMousePos.y;
         // 1:1 natural follow: move camera in opposite direction by dx / zoom
@@ -1079,35 +1629,18 @@ export class FactoryScene extends Scene {
         this.lastMousePos = { x: pointer.x, y: pointer.y };
       }
 
-      if (isTouchDragTracking && touchDragStartPosition) {
-        const dx = pointer.x - touchDragStartPosition.x;
-        const dy = pointer.y - touchDragStartPosition.y;
-        const distance = Math.sqrt(dx * dx + dy * dy);
-
-        if (this.inputState?.mode === "pan" && distance > TAP_THRESHOLD) {
-          this.cameraPanStart = { x: pointer.x, y: pointer.y };
-          this.lastMousePos = { x: pointer.x, y: pointer.y };
-          isTouchDragTracking = false;
-        }
-
-        const isTouchInput =
-          (pointer as { pointerType?: string }).pointerType === "touch";
-        if (isTouchInput && distance > DRAG_THRESHOLD) {
-          this.cameraPanStart = { x: pointer.x, y: pointer.y };
-          this.lastMousePos = { x: pointer.x, y: pointer.y };
-          isTouchDragTracking = false;
-          touchDragStartPosition = null;
-        }
-      }
-
       const { x: tileX, y: tileY } = screenToTile(
         pointer.worldX,
         pointer.worldY
       );
       this.lastHoveredTile = { x: tileX, y: tileY };
 
-      // Update placement ghost preview when in place mode
-      this.refreshPlacementGhost();
+      // Update placement ghost preview when in place mode (mouse only)
+      if (touchInput) {
+        this.placementGhost?.hide();
+      } else {
+        this.refreshPlacementGhost();
+      }
 
       // Sync mode overlay mode and hover/selection highlights
       if (this.modeOverlay) {
@@ -1128,6 +1661,11 @@ export class FactoryScene extends Scene {
           this.modeOverlay.setHoveredTile(null, null);
           this.modeOverlay.setSelectedTile(null, null);
         }
+      }
+
+      if (multiLocked || this.touchPhase === "MULTI_TOUCH_PINCH") {
+        this.beltDragPreview?.hide();
+        return;
       }
 
       // Show belt L-path drag preview or rectangular demolish drag preview
@@ -1170,143 +1708,286 @@ export class FactoryScene extends Scene {
       }
     });
 
-    this.input.on("pointerup", (pointer: Phaser.Input.Pointer) => {
-      if (pointer.button === 1 || pointer.button === 2) {
+    const handlePointerUp = (pointer: Phaser.Input.Pointer, isOutside: boolean) => {
+      if (pointer.button === 1) {
         this.cameraPanStart = null;
         this.lastMousePos = null;
+      } else if (pointer.button === 2) {
+        this.detachRightDragSuppression();
+        const track = this.rightMouseTrack;
+        this.rightMouseTrack = null;
+        this.cameraPanStart = null;
+        this.lastMousePos = null;
+
+        if (track?.shiftKey) {
+          if (this.inputState?.isDraggingDemolish) {
+            if (!isOutside && this.world) {
+              const { x: endTileX, y: endTileY } = screenToTile(
+                pointer.worldX,
+                pointer.worldY
+              );
+              const result = demolishDragEnd(
+                this.world,
+                this.inputState,
+                endTileX,
+                endTileY
+              );
+              if (result.success) {
+                const removedCount = Number(
+                  (result.changes as { removedCount?: number } | undefined)
+                    ?.removedCount ?? 0
+                );
+                if (removedCount > 0) {
+                  playSfx("demolish");
+                }
+                this.emitWorldMutated();
+              } else {
+                this.events.emit("actionFailed", result.error);
+              }
+            } else {
+              cancelDemolishDrag(this.inputState);
+            }
+            this.beltDragPreview?.hide();
+          }
+          return;
+        }
+
+        if (track && !track.isPanning && !isOutside) {
+          // Short right-click (<= 6px): 1) cancel active drag/eyedrop, 2) demolish non-hub 1x1, 3) resetToNeutralInspect
+          if (
+            this.inputState &&
+            (this.inputState.isDraggingBelt ||
+              this.inputState.isDraggingDemolish ||
+              this.inputState.eyedropPending)
+          ) {
+            cancelBeltDrag(this.inputState);
+            cancelDemolishDrag(this.inputState);
+            this.inputState.eyedropPending = false;
+            this.dragStartTile = null;
+            this.beltDragPreview?.hide();
+            this.emitWorldMutated();
+            return;
+          }
+
+          const targetX = track.tileX;
+          const targetY = track.tileY;
+          if (this.world && inBounds(this.world, targetX, targetY)) {
+            const tile = getTile(this.world, targetX, targetY);
+            const existing = tile?.buildingId
+              ? this.world.buildings[tile.buildingId]
+              : undefined;
+            if (
+              tile?.buildingId &&
+              !isHubTile(this.world, targetX, targetY) &&
+              existing &&
+              existing.type !== "hub"
+            ) {
+              const res = removeArea(this.world, {
+                x: targetX,
+                y: targetY,
+                width: 1,
+                height: 1,
+              });
+              if (res.success) {
+                const removedCount = Number(
+                  (res.changes as { removedCount?: number } | undefined)
+                    ?.removedCount ?? 0
+                );
+                if (removedCount > 0) {
+                  playSfx("demolish");
+                }
+                if (
+                  this.inputState?.inspectedCoord &&
+                  this.inputState.inspectedCoord.x === targetX &&
+                  this.inputState.inspectedCoord.y === targetY
+                ) {
+                  this.inputState.inspectedCoord = null;
+                  this.modeOverlay?.setSelectedTile(null, null);
+                }
+                this.refreshPlacementGhost();
+                this.emitWorldMutated();
+              }
+              return;
+            }
+          }
+
+          this.resetToNeutralInspect();
+        }
       } else if (pointer.button === 0) {
+        if (isTouchPointer(pointer)) {
+          if (!this.isCanvasPointer(pointer)) {
+            return;
+          }
+          this.placementGhost?.hide();
+
+          if (this.touchPhase === "MULTI_TOUCH_PINCH") {
+            if ((this.touchControls?.getCurrentPointers().length ?? 0) === 0) {
+              this.touchPhase = "IDLE";
+              this.activeTouchPointerId = null;
+              this.cameraPanStart = null;
+              this.lastMousePos = null;
+              this.touchPendingStart = null;
+            }
+            return;
+          }
+
+          if (!this.matchesActiveTouchPointer(pointer)) {
+            return;
+          }
+
+          if (this.touchPhase === "TOUCH_PENDING") {
+            const pending = this.touchPendingStart;
+            this.touchPendingStart = null;
+            this.touchPhase = "IDLE";
+            this.activeTouchPointerId = null;
+
+            if (!isOutside && pending && this.world && this.inputState) {
+              const dx = pointer.x - pending.x;
+              const dy = pointer.y - pending.y;
+              if (Math.hypot(dx, dy) <= TAP_THRESHOLD) {
+                const { x: tileX, y: tileY } = screenToTile(
+                  pointer.worldX,
+                  pointer.worldY
+                );
+                executeSingleTileClick(tileX, tileY, false);
+              }
+            }
+            return;
+          }
+
+          if (this.touchPhase === "SINGLE_PAN") {
+            this.cameraPanStart = null;
+            this.lastMousePos = null;
+            this.touchPhase = "IDLE";
+            this.activeTouchPointerId = null;
+            return;
+          }
+
+          if (this.touchPhase === "BELT_PAINT_DRAG") {
+            this.touchPhase = "IDLE";
+            this.activeTouchPointerId = null;
+            if (this.inputState?.isDraggingBelt && this.dragStartTile) {
+              if (!isOutside && this.world) {
+                const { x: endTileX, y: endTileY } = screenToTile(
+                  pointer.worldX,
+                  pointer.worldY
+                );
+                const result = endBeltDrag(
+                  this.world,
+                  this.inputState,
+                  endTileX,
+                  endTileY
+                );
+                if (result.success) {
+                  playSfx("place");
+                  this.emitWorldMutated();
+                } else {
+                  this.events.emit("actionFailed", result.error);
+                }
+              } else if (this.inputState) {
+                cancelBeltDrag(this.inputState);
+              }
+            }
+            this.beltDragPreview?.hide();
+            this.dragStartTile = null;
+            return;
+          }
+
+          if (this.touchPhase === "DEMOLISH_DRAG") {
+            this.touchPhase = "IDLE";
+            this.activeTouchPointerId = null;
+            if (this.inputState?.isDraggingDemolish) {
+              if (!isOutside && this.world) {
+                const { x: endTileX, y: endTileY } = screenToTile(
+                  pointer.worldX,
+                  pointer.worldY
+                );
+                const result = demolishDragEnd(
+                  this.world,
+                  this.inputState,
+                  endTileX,
+                  endTileY
+                );
+                if (result.success) {
+                  const removedCount = Number(
+                    (result.changes as { removedCount?: number } | undefined)
+                      ?.removedCount ?? 0
+                  );
+                  if (removedCount > 0) {
+                    playSfx("demolish");
+                  }
+                  this.emitWorldMutated();
+                } else {
+                  this.events.emit("actionFailed", result.error);
+                }
+              } else if (this.inputState) {
+                cancelDemolishDrag(this.inputState);
+              }
+            }
+            this.beltDragPreview?.hide();
+            return;
+          }
+
+          this.activeTouchPointerId = null;
+          this.cameraPanStart = null;
+          this.lastMousePos = null;
+          this.touchPendingStart = null;
+          return;
+        }
+
+        // Mouse pointerup (button 0)
         if (this.cameraPanStart && this.lastMousePos) {
           this.cameraPanStart = null;
           this.lastMousePos = null;
         }
 
-        // Handle tap detection for pan mode and touch placement/demolition
-        if (
-          isTouchDragTracking &&
-          touchDragStartPosition &&
-          !this.inputState?.isDraggingBelt &&
-          !this.inputState?.isDraggingDemolish
-        ) {
-          const dx = pointer.x - touchDragStartPosition.x;
-          const dy = pointer.y - touchDragStartPosition.y;
-          const distance = Math.sqrt(dx * dx + dy * dy);
-
-          if (distance <= TAP_THRESHOLD) {
-            const { x: tileX, y: tileY } = screenToTile(
-              pointer.worldX,
-              pointer.worldY
-            );
-
-            if (this.world && this.inputState) {
-              if (this.inputState.mode === "pan") {
-                const result = handleTileClick(
-                  this.world,
-                  this.inputState,
-                  tileX,
-                  tileY
-                );
-                if (result.success) {
-                  if (
-                    (this.inputState.mode as string) === "inspect" &&
-                    this.modeOverlay &&
-                    this.inputState.inspectedCoord
-                  ) {
-                    this.modeOverlay.setMode("inspect");
-                    this.modeOverlay.setSelectedTile(
-                      this.inputState.inspectedCoord.x,
-                      this.inputState.inspectedCoord.y
-                    );
-                  }
-                  this.emitWorldMutated();
+        if (mousePanStart) {
+          const start = mousePanStart;
+          mousePanStart = null;
+          if (
+            !isOutside &&
+            this.world &&
+            this.inputState &&
+            this.inputState.mode === "pan"
+          ) {
+            const dx = pointer.x - start.x;
+            const dy = pointer.y - start.y;
+            if (Math.hypot(dx, dy) <= TAP_THRESHOLD) {
+              const { x: tileX, y: tileY } = screenToTile(
+                pointer.worldX,
+                pointer.worldY
+              );
+              const result = handleTileClick(
+                this.world,
+                this.inputState,
+                tileX,
+                tileY
+              );
+              if (result.success) {
+                if (
+                  (this.inputState.mode as string) === "inspect" &&
+                  this.modeOverlay &&
+                  this.inputState.inspectedCoord
+                ) {
+                  this.modeOverlay.setMode("inspect");
+                  this.modeOverlay.setSelectedTile(
+                    this.inputState.inspectedCoord.x,
+                    this.inputState.inspectedCoord.y
+                  );
                 }
-              } else {
-                const isTouchInput =
-                  (pointer as { pointerType?: string }).pointerType === "touch";
-                if (isTouchInput) {
-                  if (
-                    this.inputState.mode === "inspect" ||
-                    this.inputState.eyedropPending
-                  ) {
-                    const result = handleTileClick(
-                      this.world,
-                      this.inputState,
-                      tileX,
-                      tileY
-                    );
-                    if (result.success) {
-                      if (
-                        (this.inputState.mode as string) === "inspect" &&
-                        this.modeOverlay &&
-                        this.inputState.inspectedCoord
-                      ) {
-                        this.modeOverlay.setMode("inspect");
-                        this.modeOverlay.setSelectedTile(
-                          this.inputState.inspectedCoord.x,
-                          this.inputState.inspectedCoord.y
-                        );
-                      } else if ((this.inputState.mode as string) === "place") {
-                        this.modeOverlay?.setMode("place");
-                        this.modeOverlay?.setHoveredTile(null, null);
-                        this.modeOverlay?.setSelectedTile(null, null);
-                        this.refreshPlacementGhost();
-                      }
-                      this.emitWorldMutated();
-                    } else {
-                      this.events.emit("actionFailed", result.error);
-                    }
-                  } else if (
-                    this.inputState.mode === "place" &&
-                    this.inputState.selectedBuilding !== "belt"
-                  ) {
-                    const result = handleTileClick(
-                      this.world,
-                      this.inputState,
-                      tileX,
-                      tileY
-                    );
-                    if (result.success) {
-                      playSfx("place");
-                      this.emitWorldMutated();
-                    } else {
-                      this.events.emit("actionFailed", result.error);
-                    }
-                  } else if (this.inputState.mode === "demolish") {
-                    const result = handleTileClick(
-                      this.world,
-                      this.inputState,
-                      tileX,
-                      tileY
-                    );
-                    if (result.success) {
-                      const removedCount = Number(
-                        (result.changes as { removedCount?: number } | undefined)
-                          ?.removedCount ?? 0
-                      );
-                      if (removedCount > 0) {
-                        playSfx("demolish");
-                      }
-                      this.emitWorldMutated();
-                    } else {
-                      this.events.emit("actionFailed", result.error);
-                    }
-                  }
-                }
+                this.emitWorldMutated();
               }
             }
           }
-
-          isTouchDragTracking = false;
-          touchDragStartPosition = null;
         }
 
         // Handle belt drag end
         if (this.inputState?.isDraggingBelt && this.dragStartTile) {
-          const { x: endTileX, y: endTileY } = screenToTile(
-            pointer.worldX,
-            pointer.worldY
-          );
-
-          if (this.world && this.inputState) {
+          if (!isOutside && this.world) {
+            const { x: endTileX, y: endTileY } = screenToTile(
+              pointer.worldX,
+              pointer.worldY
+            );
             const result = endBeltDrag(
               this.world,
               this.inputState,
@@ -1319,6 +2000,8 @@ export class FactoryScene extends Scene {
             } else {
               this.events.emit("actionFailed", result.error);
             }
+          } else if (this.inputState) {
+            cancelBeltDrag(this.inputState);
           }
           this.beltDragPreview?.hide();
           this.dragStartTile = null;
@@ -1326,12 +2009,11 @@ export class FactoryScene extends Scene {
 
         // Handle rectangular demolish drag end
         if (this.inputState?.isDraggingDemolish) {
-          const { x: endTileX, y: endTileY } = screenToTile(
-            pointer.worldX,
-            pointer.worldY
-          );
-
-          if (this.world && this.inputState) {
+          if (!isOutside && this.world) {
+            const { x: endTileX, y: endTileY } = screenToTile(
+              pointer.worldX,
+              pointer.worldY
+            );
             const result = demolishDragEnd(
               this.world,
               this.inputState,
@@ -1356,13 +2038,24 @@ export class FactoryScene extends Scene {
           this.beltDragPreview?.hide();
         }
       }
+    };
+
+    this.input.on("pointerup", (pointer: Phaser.Input.Pointer) => {
+      handlePointerUp(pointer, false);
+    });
+
+    this.input.on("pointerupoutside", (pointer: Phaser.Input.Pointer) => {
+      handlePointerUp(pointer, true);
     });
 
     this.input.on("pointercancel", () => {
       this.cameraPanStart = null;
       this.lastMousePos = null;
-      isTouchDragTracking = false;
-      touchDragStartPosition = null;
+      this.rightMouseTrack = null;
+      this.touchPhase = "IDLE";
+      this.activeTouchPointerId = null;
+      this.touchPendingStart = null;
+      mousePanStart = null;
       this.dragStartTile = null;
       if (this.inputState?.isDraggingBelt) {
         cancelBeltDrag(this.inputState);
@@ -1371,21 +2064,42 @@ export class FactoryScene extends Scene {
         cancelDemolishDrag(this.inputState);
       }
       this.beltDragPreview?.hide();
+      this.detachRightDragSuppression();
     });
 
-    // Mouse wheel zoom
+    const cleanupSceneListeners = () => {
+      this.cameraPanStart = null;
+      this.lastMousePos = null;
+      this.rightMouseTrack = null;
+      this.touchPhase = "IDLE";
+      this.activeTouchPointerId = null;
+      this.touchPendingStart = null;
+      this.detachRightDragSuppression();
+    };
+    this.events?.once?.("shutdown", cleanupSceneListeners);
+    this.events?.once?.("destroy", cleanupSceneListeners);
+
+    // Cursor-anchored multiplicative mouse wheel zoom
     this.input.on(
       "wheel",
       (
-        _pointer: Phaser.Input.Pointer,
+        pointer: Phaser.Input.Pointer,
         _gameObjects: unknown,
         _deltaX: number,
         deltaY: number
       ) => {
         if (deltaY === 0) return;
-        const currentZoom = camera.zoom;
-        const newZoom = currentZoom - Math.sign(deltaY) * ZOOM_SENSITIVITY;
-        camera.zoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, newZoom));
+        const oldZoom = camera.zoom || 1;
+        const factor = deltaY < 0 ? 1.12 : 1 / 1.12;
+        const newZoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, oldZoom * factor));
+        if (newZoom === oldZoom) return;
+        const cx = (camera.width || 0) * 0.5;
+        const cy = (camera.height || 0) * 0.5;
+        const px = pointer?.x ?? cx;
+        const py = pointer?.y ?? cy;
+        camera.zoom = newZoom;
+        camera.scrollX += (px - cx) * (1 / oldZoom - 1 / newZoom);
+        camera.scrollY += (py - cy) * (1 / oldZoom - 1 / newZoom);
       }
     );
   }
@@ -1401,13 +2115,39 @@ export class FactoryScene extends Scene {
     const dKey = this.input.keyboard?.addKey("D");
 
     if (this.input.keyboard) {
-      this.input.keyboard.on("keydown-R", () => {
+      this.input.keyboard.on("keydown-R", (event?: { shiftKey?: boolean }) => {
         if (this.isInputFocused()) return;
         if (!this.inputState) return;
-        this.inputState.direction = rotateDirection(this.inputState.direction);
-        playSfx("rotate");
-        this.refreshPlacementGhost();
-        this.emitWorldMutated();
+        const isCounterClockwise = Boolean(event?.shiftKey);
+        if (this.inputState.mode === "place" && this.inputState.selectedBuilding) {
+          this.inputState.direction = isCounterClockwise
+            ? rotateCounterClockwise(this.inputState.direction)
+            : rotateDirection(this.inputState.direction);
+          playSfx("rotate");
+          this.refreshPlacementGhost();
+          this.emitWorldMutated();
+        } else if (this.world) {
+          const target = this.inputState.inspectedCoord ?? this.lastHoveredTile;
+          if (!target || !inBounds(this.world, target.x, target.y)) return;
+          if (isHubTile(this.world, target.x, target.y)) return;
+          const tile = getTile(this.world, target.x, target.y);
+          const building = tile?.buildingId
+            ? this.world.buildings[tile.buildingId]
+            : undefined;
+          if (!building || building.type === "hub") return;
+          const targetDir = isCounterClockwise
+            ? rotateCounterClockwise(building.direction)
+            : rotateDirection(building.direction);
+          const res = rotateBuilding(this.world, {
+            x: target.x,
+            y: target.y,
+            direction: targetDir,
+          });
+          if (res.success) {
+            playSfx("rotate");
+            this.emitWorldMutated();
+          }
+        }
       });
 
       this.input.keyboard.on("keydown-X", () => {
@@ -1419,6 +2159,7 @@ export class FactoryScene extends Scene {
         this.beltDragPreview?.hide();
 
         this.inputState.mode = "demolish";
+        this.inputState.touchDragEnabled = false;
         this.placementGhost?.hide();
         this.modeOverlay?.setMode("demolish");
         this.emitWorldMutated();
@@ -1436,8 +2177,12 @@ export class FactoryScene extends Scene {
 
       this.input.keyboard.on("keydown-Q", () => {
         if (this.isInputFocused()) return;
-        if (!this.world || !this.inputState || !this.lastHoveredTile) return;
-        if (!inBounds(this.world, this.lastHoveredTile.x, this.lastHoveredTile.y)) {
+        if (!this.world || !this.inputState) return;
+        if (
+          !this.lastHoveredTile ||
+          !inBounds(this.world, this.lastHoveredTile.x, this.lastHoveredTile.y)
+        ) {
+          this.resetToNeutralInspect();
           return;
         }
         const ok = eyedropAt(
@@ -1454,6 +2199,8 @@ export class FactoryScene extends Scene {
           this.modeOverlay?.setSelectedTile(null, null);
           this.refreshPlacementGhost();
           this.emitWorldMutated();
+        } else {
+          this.resetToNeutralInspect();
         }
       });
 
@@ -1500,6 +2247,9 @@ export class FactoryScene extends Scene {
 
         this.inputState.mode =
           this.inputState.mode === "inspect" ? "place" : "inspect";
+        if (this.inputState.mode !== "place" || this.inputState.selectedBuilding !== "belt") {
+          this.inputState.touchDragEnabled = false;
+        }
         this.placementGhost?.hide();
         this.modeOverlay?.setMode(this.inputState.mode);
         this.emitWorldMutated();
@@ -1512,9 +2262,54 @@ export class FactoryScene extends Scene {
         cancelDemolishDrag(this.inputState);
         this.dragStartTile = null;
         this.beltDragPreview?.hide();
-        this.placementGhost?.hide();
-        this.emitWorldMutated();
+        if (
+          this.inputState.mode === "place" ||
+          this.inputState.mode === "demolish" ||
+          this.inputState.mode === "pan" ||
+          this.inputState.eyedropPending
+        ) {
+          this.resetToNeutralInspect();
+        } else {
+          this.placementGhost?.hide();
+          this.emitWorldMutated();
+        }
       });
+
+      const handleDeleteSelected = () => {
+        if (this.isInputFocused()) return;
+        if (!this.world || !this.inputState?.inspectedCoord) return;
+        const { x, y } = this.inputState.inspectedCoord;
+        if (!inBounds(this.world, x, y) || isHubTile(this.world, x, y)) return;
+        const tile = getTile(this.world, x, y);
+        const building = tile?.buildingId
+          ? this.world.buildings[tile.buildingId]
+          : undefined;
+        if (!building || building.type === "hub") return;
+        const res = removeArea(this.world, { x, y, width: 1, height: 1 });
+        if (res.success) {
+          const removedCount = Number(
+            (res.changes as { removedCount?: number } | undefined)?.removedCount ?? 0
+          );
+          if (removedCount > 0) {
+            playSfx("demolish");
+          }
+          this.inputState.inspectedCoord = null;
+          this.modeOverlay?.setSelectedTile(null, null);
+          this.refreshPlacementGhost();
+          this.emitWorldMutated();
+        }
+      };
+      this.input.keyboard.on("keydown-DELETE", handleDeleteSelected);
+      this.input.keyboard.on("keydown-BACKSPACE", handleDeleteSelected);
+
+      this.input.keyboard.on(
+        "keydown-SPACE",
+        (event?: { preventDefault?: () => void }) => {
+          if (this.isInputFocused()) return;
+          event?.preventDefault?.();
+          this.events?.emit?.("togglePause");
+        }
+      );
 
       const numberKeys = [
         "ONE",
@@ -1538,27 +2333,32 @@ export class FactoryScene extends Scene {
       });
     }
 
-    // Camera movement with WASD / arrows
+    // Camera movement with WASD / arrows (zoom-scaled)
     this.events.on("update", () => {
       if (this.isInputFocused()) return;
       const camera = this.cameras.main;
+      const step = CAMERA_SPEED / (camera.zoom || 1);
       if (cursors?.left.isDown || aKey?.isDown) {
-        camera.scrollX -= CAMERA_SPEED;
+        camera.scrollX -= step;
       }
       if (cursors?.right.isDown || dKey?.isDown) {
-        camera.scrollX += CAMERA_SPEED;
+        camera.scrollX += step;
       }
       if (cursors?.up.isDown || wKey?.isDown) {
-        camera.scrollY -= CAMERA_SPEED;
+        camera.scrollY -= step;
       }
       if (cursors?.down.isDown || sKey?.isDown) {
-        camera.scrollY += CAMERA_SPEED;
+        camera.scrollY += step;
       }
     });
   }
 
-  update(): void {
-    this.modeOverlay?.updateHighlight();
+  update(_time: number = 0, delta: number = 16.6667): void {
+    const nowMs = Date.now();
+    this.particlePool?.updateWallClock(delta);
+    this.placementEffects.update(nowMs);
+    this.placementEffects.renderHolograms(this.hologramGraphics, nowMs);
+    this.modeOverlay?.updateHighlight(nowMs);
     this.events.emit("update");
   }
 }

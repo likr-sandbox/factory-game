@@ -63,6 +63,8 @@ vi.mock("phaser", () => {
 });
 
 import type { Direction, BuildingType } from "../../src/sim/types";
+import { createWorld } from "../../src/sim/world";
+import { placeBuilding } from "../../src/sim/actions";
 import { PlacementGhost, BeltDragPreview, ModeOverlay, type BeltPathTile } from "../../src/game/overlays";
 import { getTileDiamondPoints, GHOST_DEPTH, OVERLAY_DEPTH, WEBMCP_HIGHLIGHT_DEPTH } from "../../src/game/iso";
 
@@ -160,6 +162,56 @@ describe("PlacementGhost", () => {
     
     expect(mockSprite.destroy).toHaveBeenCalled();
     expect(mockGraphics.destroy).toHaveBeenCalled();
+  });
+
+  it("should show amber highlight frame when status is 'replace'", () => {
+    ghost.show(5, 5, "smelter" as BuildingType, "E" as Direction, "replace");
+
+    expect(mockGraphics.fillStyle).toHaveBeenCalledWith(0xe8a838, 0.14);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xe8a838, 0.85);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(3, 0xe8a838, 0.85);
+  });
+
+  it("should draw 3x3 Chebyshev perimeter outline when building is 'sensor'", () => {
+    ghost.show(10, 10, "sensor" as BuildingType, "E" as Direction, "valid");
+
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(1.5, 0x34b89a, 0.65);
+  });
+
+  it("should draw dashed partner connection line for underground_belt within UNDERGROUND_RANGE", () => {
+    const world = createWorld(42);
+    world.unlockedTechs.push("underground_belt");
+    world.stockpile = { iron_plate: 100, iron_gear: 100 };
+    for (let x = 10; x <= 16; x++) {
+      world.tiles[10]![x]!.terrain = "grass";
+      world.tiles[10]![x]!.deposit = null;
+    }
+    const res = placeBuilding(world, {
+      x: 10,
+      y: 10,
+      type: "underground_belt",
+      direction: "E",
+      undergroundMode: "in",
+    });
+    expect(res.success).toBe(true);
+
+    vi.clearAllMocks();
+    ghost.show(13, 10, "underground_belt" as BuildingType, "E" as Direction, "valid", {
+      world,
+      undergroundMode: null,
+    });
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x34b89a, 0.85);
+
+    // Out of range (>4 tiles) should not draw partner link
+    vi.clearAllMocks();
+    ghost.show(16, 10, "underground_belt" as BuildingType, "E" as Direction, "valid", {
+      world,
+      undergroundMode: "out",
+    });
+    const linkCalls = mockGraphics.lineStyle.mock.calls.filter(
+      (c: any[]) => c[0] === 2 && c[1] === 0x34b89a
+    );
+    expect(linkCalls.length).toBe(0);
   });
 });
 
@@ -396,5 +448,25 @@ describe("ModeOverlay", () => {
     expect(mockGraphics.setDepth).toHaveBeenCalledWith(WEBMCP_HIGHLIGHT_DEPTH);
     expect(mockGraphics.strokePath).toHaveBeenCalled();
     expect(OVERLAY_DEPTH).toBe(2000);
+  });
+
+  it("queues up to 8 concurrent pulsing WebMCP highlights with 400ms fade-out and pruning", () => {
+    for (let i = 0; i < 10; i++) {
+      overlay.highlightTile(i, i, 1000, 1000);
+    }
+    expect(overlay.getActiveHighlightCount()).toBe(8);
+
+    // Within final 400ms fade window, still active with reduced alpha
+    vi.clearAllMocks();
+    overlay.updateHighlight(1800);
+    expect(overlay.getActiveHighlightCount()).toBe(8);
+    expect(mockGraphics.fillStyle).toHaveBeenCalledWith(0x38bdf8, expect.any(Number));
+    const fillCalls = mockGraphics.fillStyle.mock.calls.filter((c: any[]) => c[0] === 0x38bdf8);
+    expect(fillCalls[0]?.[1]).toBeCloseTo(0.18 * 0.5, 4);
+
+    // Once expired, clears highlights and hides graphics
+    overlay.updateHighlight(2000);
+    expect(overlay.getActiveHighlightCount()).toBe(0);
+    expect(mockGraphics.setVisible).toHaveBeenCalledWith(false);
   });
 });

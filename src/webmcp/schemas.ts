@@ -187,6 +187,11 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
           enum: [...UNDERGROUND_MODES],
           description: "Underground belt mode ('in' or 'out') when placing underground_belt",
         },
+        replace: {
+          type: "boolean",
+          description:
+            "Allow replacing compatible existing buildings or updating same-type settings in-place (default: true)",
+        },
       },
       required: ["x", "y", "type", "direction"],
       additionalProperties: false,
@@ -195,7 +200,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
   place_belt_line: {
     name: "place_belt_line",
     description:
-      "Place a line of conveyor belts between two points, automatically creating corners as needed.",
+      "Place a line of conveyor belts between two points, automatically creating corners as needed. Passing over existing belts updates their direction in-place at zero cost.",
     inputSchema: {
       type: "object",
       properties: {

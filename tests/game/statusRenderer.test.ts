@@ -1,7 +1,38 @@
 import { describe, it, expect, vi } from "vitest";
 import type { BuildingState, WorldState, MaterialId, BeltItem, Tile, ResourceDeposit } from "../../src/sim/types";
-import { computeBuildingAnimFrame, computeBeltItemPosition, shouldShowStatusOverlay, syncFaultOverlay, syncDepletedOverlay, syncBuildingStatusOverlay, syncItemShadow, isTallBuilding, getBuildingDisplayAlpha, ParticlePool, TILE_SIZE, BLOCKED_TICKS_THRESHOLD, HIGH_LOAD_WARNING_RATIO, BELT_ITEM_SCALE, XRAY_TALL_ALPHA, type FaultOverlayMap, type DepletedOverlayMap, type StatusOverlayMap, type ItemShadowMap } from "../../src/game/statusRenderer";
+import {
+  computeBuildingAnimFrame,
+  computeBeltItemPosition,
+  computeUndergroundEntryItemPosition,
+  computeUndergroundDivePosition,
+  computeUndergroundEmergePosition,
+  computeUndergroundExitItemPosition,
+  BeltVisualTracker,
+  shouldShowStatusOverlay,
+  syncFaultOverlay,
+  syncDepletedOverlay,
+  syncBuildingStatusOverlay,
+  syncItemShadow,
+  isTallBuilding,
+  getBuildingDisplayAlpha,
+  ParticlePool,
+  DEFAULT_MAX_PARTICLES,
+  TILE_SIZE,
+  BLOCKED_TICKS_THRESHOLD,
+  HIGH_LOAD_WARNING_RATIO,
+  BELT_ITEM_SCALE,
+  BELT_SURFACE_Z,
+  STOP_FRONT_U,
+  TERMINAL_STOP_FRONT_U,
+  SLOT_SPACING_U,
+  XRAY_TALL_ALPHA,
+  type FaultOverlayMap,
+  type DepletedOverlayMap,
+  type StatusOverlayMap,
+  type ItemShadowMap,
+} from "../../src/game/statusRenderer";
 import { tileToScreen, directionToIsoDelta, STATUS_DEPTH, getHubDepth } from "../../src/game/iso";
+import { findUndergroundPairs } from "../../src/sim/reliability";
 import { OVERLOAD_THRESHOLD } from "../../src/sim/reliability";
 import { SHADING_PALETTE } from "../../src/game/palette";
 import type { GameObjects } from "phaser";
@@ -34,13 +65,13 @@ describe("computeBuildingAnimFrame", () => {
     expect(computeBuildingAnimFrame(createBuilding({ type: "belt", faulted: true }), createTestWorld(100, null, null, null))).toBe(0);
   });
 
-  it("should animate belt-type with 4 frames: Math.floor(tick / 3) % 4", () => {
+  it("should animate belt-type with 4 frames synced to BELT_MOVE_INTERVAL (10 ticks)", () => {
     const b = createBuilding({ type: "belt" });
     expect(computeBuildingAnimFrame(b, createTestWorld(0, null, null, null))).toBe(0);
     expect(computeBuildingAnimFrame(b, createTestWorld(3, null, null, null))).toBe(1);
-    expect(computeBuildingAnimFrame(b, createTestWorld(6, null, null, null))).toBe(2);
-    expect(computeBuildingAnimFrame(b, createTestWorld(9, null, null, null))).toBe(3);
-    expect(computeBuildingAnimFrame(b, createTestWorld(12, null, null, null))).toBe(0);
+    expect(computeBuildingAnimFrame(b, createTestWorld(5, null, null, null))).toBe(2);
+    expect(computeBuildingAnimFrame(b, createTestWorld(8, null, null, null))).toBe(3);
+    expect(computeBuildingAnimFrame(b, createTestWorld(10, null, null, null))).toBe(0);
   });
 
   it("should return 0 for miner on no/depleted deposit", () => {
@@ -68,16 +99,58 @@ describe("computeBuildingAnimFrame", () => {
   });
 });
 
-describe("computeBeltItemPosition (2:1 isometric)", () => {
+describe("computeBeltItemPosition (2:1 isometric, full-span & surface Z)", () => {
   const base = createBuilding({ type: "belt", x: 10, y: 10, direction: "E" });
 
-  it("should return BELT_ITEM_SCALE (0.75) and center item at tileToScreen when movedAtTick equals worldTick", () => {
-    const pos = computeBeltItemPosition(base, { material: "iron_plate", movedAtTick: 110 }, 0, 1, 110);
+  it("should elevate items by BELT_SURFACE_Z (3) and map u in [0, 1] from entry edge (-0.5) to exit edge (+0.5)", () => {
+    expect(BELT_SURFACE_Z).toBe(3);
     const center = tileToScreen(10, 10);
-    expect(pos.scale).toBe(BELT_ITEM_SCALE);
-    expect(pos.scale).toBe(0.75);
-    expect(pos.x).toBe(center.x);
-    expect(pos.y).toBe(center.y);
+    const fwd = directionToIsoDelta("E");
+
+    // u = 0 at movedAtTick === worldTick (entry edge f = -0.5)
+    const entry = computeBeltItemPosition(base, { material: "iron_plate", movedAtTick: 110 }, 0, 1, 110);
+    expect(entry.scale).toBe(BELT_ITEM_SCALE);
+    expect(entry.scale).toBe(0.75);
+    expect(entry.alpha).toBe(1);
+    expect(entry.x).toBe(center.x - fwd.dx * 0.5);
+    expect(entry.y).toBe(center.y - fwd.dy * 0.5 - BELT_SURFACE_Z);
+
+    // u = 0.5 at +5 ticks (tile center, elevated by BELT_SURFACE_Z)
+    const mid = computeBeltItemPosition(base, { material: "iron_plate", movedAtTick: 110 }, 0, 1, 115);
+    expect(mid.x).toBe(center.x);
+    expect(mid.y).toBe(center.y - BELT_SURFACE_Z);
+
+    // Sub-tick interpolation at +5.5 ticks
+    const midSub = computeBeltItemPosition(base, { material: "iron_plate", movedAtTick: 110 }, 0, 1, 115, "straight", 0.5);
+    expect(midSub.x).toBeCloseTo(center.x + fwd.dx * 0.05, 5);
+    expect(midSub.y).toBeCloseTo(center.y + fwd.dy * 0.05 - BELT_SURFACE_Z, 5);
+
+    // u = 1 at +10 ticks (exit edge f = +0.5)
+    const exit = computeBeltItemPosition(base, { material: "iron_plate", movedAtTick: 110 }, 0, 1, 120);
+    expect(exit.x).toBe(center.x + fwd.dx * 0.5);
+    expect(exit.y).toBe(center.y + fwd.dy * 0.5 - BELT_SURFACE_Z);
+  });
+
+  it("should achieve 0px boundary seam between upstream u=1 and downstream u=0 (straight & curved)", () => {
+    // Straight E -> E: (10, 10) u=1 === (11, 10) u=0
+    const upstreamE = createBuilding({ id: "uE", type: "belt", x: 10, y: 10, direction: "E" });
+    const downstreamE = createBuilding({ id: "dE", type: "belt", x: 11, y: 10, direction: "E" });
+    const endPos = computeBeltItemPosition(upstreamE, { material: "iron_plate", movedAtTick: 0 }, 0, 1, 10, "straight");
+    const startPos = computeBeltItemPosition(downstreamE, { material: "iron_plate", movedAtTick: 10 }, 0, 1, 10, "straight");
+    expect(endPos.x).toBeCloseTo(startPos.x, 6);
+    expect(endPos.y).toBeCloseTo(startPos.y, 6);
+
+    // Curved S -> E ("curve_left" on (10, 10) fed from (10, 9) moving S) -> E at (11, 10)
+    const upstreamS = createBuilding({ id: "uS", type: "belt", x: 10, y: 9, direction: "S" });
+    const curveLeft = createBuilding({ id: "cL", type: "belt", x: 10, y: 10, direction: "E" });
+    const sExit = computeBeltItemPosition(upstreamS, { material: "iron_plate", movedAtTick: 0 }, 0, 1, 10, "straight");
+    const cEntry = computeBeltItemPosition(curveLeft, { material: "iron_plate", movedAtTick: 10 }, 0, 1, 10, "curve_left");
+    const cExit = computeBeltItemPosition(curveLeft, { material: "iron_plate", movedAtTick: 10 }, 0, 1, 20, "curve_left");
+    const eEntry = computeBeltItemPosition(downstreamE, { material: "iron_plate", movedAtTick: 20 }, 0, 1, 20, "straight");
+    expect(sExit.x).toBeCloseTo(cEntry.x, 6);
+    expect(sExit.y).toBeCloseTo(cEntry.y, 6);
+    expect(cExit.x).toBeCloseTo(eEntry.x, 6);
+    expect(cExit.y).toBeCloseTo(eEntry.y, 6);
   });
 
   it("should distribute items along directionToIsoDelta and interpolate smoothly including curved belts", () => {
@@ -106,8 +179,218 @@ describe("computeBeltItemPosition (2:1 isometric)", () => {
       const delta = directionToIsoDelta(dir);
       const pos = computeBeltItemPosition(createBuilding({ type: "belt", x: 10, y: 10, direction: dir }), itemOld, 0, 1, 110);
       expect(Math.sign(pos.x - center.x)).toBe(Math.sign(delta.dx));
-      expect(Math.sign(pos.y - center.y)).toBe(Math.sign(delta.dy));
+      expect(Math.sign(pos.y - (center.y - BELT_SURFACE_Z))).toBe(Math.sign(delta.dy));
     }
+  });
+});
+
+describe("BeltVisualTracker (2-regime queuing, discharge glide, and reset)", () => {
+  function createBeltWorld(tick: number, belts: BuildingState[]): WorldState {
+    const w = createTestWorld(tick, null, null, null);
+    for (const b of belts) {
+      w.buildings[b.id] = b;
+      w.tiles[b.y]![b.x]!.buildingId = b.id;
+    }
+    return w;
+  }
+
+  it("handles Regime A free-flow single item in [0, 1] with subTickAlpha", () => {
+    const tracker = new BeltVisualTracker();
+    const b1 = createBuilding({
+      id: "b1",
+      type: "belt",
+      x: 5,
+      y: 5,
+      direction: "E",
+      beltItems: [{ material: "iron_ore", movedAtTick: 10 }],
+    });
+    const b2 = createBuilding({ id: "b2", type: "belt", x: 6, y: 5, direction: "E" });
+    const w = createBeltWorld(15, [b1, b2]);
+
+    tracker.sync(w, 0.5);
+    expect(tracker.getSlotU("b1", 0)).toBeCloseTo(0.55, 5);
+  });
+
+  it("handles Regime B stopped front item at 5/6 (blocked) vs 0.92 (terminal) and 1/3 slot spacing", () => {
+    const tracker = new BeltVisualTracker();
+    // Terminal belt (no receiver ahead)
+    const terminal = createBuilding({
+      id: "term",
+      type: "belt",
+      x: 2,
+      y: 2,
+      direction: "E",
+      beltItems: [{ material: "iron_ore", movedAtTick: 0 }],
+    });
+    // Backed-up belt (downstream belt is full with 3 items)
+    const downstreamFull = createBuilding({
+      id: "down",
+      type: "belt",
+      x: 6,
+      y: 5,
+      direction: "E",
+      beltItems: [
+        { material: "iron_ore", movedAtTick: 0 },
+        { material: "iron_ore", movedAtTick: 0 },
+        { material: "iron_ore", movedAtTick: 0 },
+      ],
+    });
+    const upstreamBlocked = createBuilding({
+      id: "up",
+      type: "belt",
+      x: 5,
+      y: 5,
+      direction: "E",
+      beltItems: [
+        { material: "iron_ore", movedAtTick: 0 },
+        { material: "iron_ore", movedAtTick: 0 },
+        { material: "iron_ore", movedAtTick: 0 },
+      ],
+    });
+    const w = createBeltWorld(20, [terminal, upstreamBlocked, downstreamFull]);
+
+    tracker.sync(w, 0);
+    expect(tracker.getSlotU("term", 0)).toBeCloseTo(TERMINAL_STOP_FRONT_U, 5);
+    expect(tracker.getSlotUs("up")).toEqual([
+      expect.closeTo(STOP_FRONT_U, 5),
+      expect.closeTo(STOP_FRONT_U - SLOT_SPACING_U, 5),
+      expect.closeTo(STOP_FRONT_U - 2 * SLOT_SPACING_U, 5),
+    ]);
+  });
+
+  it("prevents batch-insertion overlap when multiple items share movedAtTick", () => {
+    const tracker = new BeltVisualTracker();
+    const downFull = createBuilding({
+      id: "df",
+      type: "belt",
+      x: 6,
+      y: 5,
+      direction: "E",
+      beltItems: [
+        { material: "iron_ore", movedAtTick: 0 },
+        { material: "iron_ore", movedAtTick: 0 },
+        { material: "iron_ore", movedAtTick: 0 },
+      ],
+    });
+    const batchBelt = createBuilding({
+      id: "bb",
+      type: "belt",
+      x: 5,
+      y: 5,
+      direction: "E",
+      beltItems: [
+        { material: "iron_plate", movedAtTick: 50 },
+        { material: "iron_plate", movedAtTick: 50 },
+        { material: "iron_plate", movedAtTick: 50 },
+      ],
+    });
+    const w = createBeltWorld(50, [batchBelt, downFull]);
+    tracker.sync(w, 0);
+    const slots = tracker.getSlotUs("bb")!;
+    expect(slots).toHaveLength(3);
+    expect(slots[0]! - slots[1]!).toBeCloseTo(SLOT_SPACING_U, 5);
+    expect(slots[1]! - slots[2]!).toBeCloseTo(SLOT_SPACING_U, 5);
+  });
+
+  it("glides remaining items smoothly on full-belt discharge and resets on tick regression or reset()", () => {
+    const tracker = new BeltVisualTracker();
+    const b1 = createBuilding({
+      id: "b1",
+      type: "belt",
+      x: 5,
+      y: 5,
+      direction: "E",
+      beltItems: [
+        { material: "iron_ore", movedAtTick: 10 },
+        { material: "copper_ore", movedAtTick: 20 },
+        { material: "coal", movedAtTick: 30 },
+      ],
+    });
+    const b2 = createBuilding({
+      id: "b2",
+      type: "belt",
+      x: 6,
+      y: 5,
+      direction: "E",
+      beltItems: [
+        { material: "iron_plate", movedAtTick: 10 },
+        { material: "iron_plate", movedAtTick: 20 },
+        { material: "iron_plate", movedAtTick: 30 },
+      ],
+    });
+    const w = createBeltWorld(50, [b1, b2]);
+    tracker.sync(w, 0);
+    expect(tracker.getSlotU("b1", 1)).toBeCloseTo(0.5, 5); // 3/6
+
+    // Discharge front item from b2 and b1 -> b1[0] becomes copper_ore (was at 0.5)
+    b2.beltItems.shift();
+    b2.lastSentTick = 51;
+    b1.beltItems.shift();
+    b1.lastSentTick = 51;
+    b2.beltItems.push({ material: "iron_ore", movedAtTick: 51 });
+    w.tick = 51;
+
+    tracker.sync(w, 0);
+    // Remaining item on b1 advances smoothly by +0.1 from 0.5 to 0.6 instead of snapping to 5/6 or 1
+    expect(tracker.getSlotU("b1", 0)).toBeCloseTo(0.6, 5);
+    expect(tracker.getSlotU("b1", 1)).toBeCloseTo(1 / 6 + 0.1, 5);
+
+    // Tick regression (save load / reset) automatically resets tracker
+    w.tick = 5;
+    b1.beltItems = [{ material: "iron_ore", movedAtTick: 5 }];
+    tracker.sync(w, 0);
+    expect(tracker.getSlotU("b1", 0)).toBeCloseTo(0, 5);
+
+    tracker.reset();
+    expect(tracker.getSlotU("b1", 0)).toBeUndefined();
+  });
+});
+
+describe("Underground belt dive/emerge and shadow alpha", () => {
+  it("keeps entry->dive continuous at f=-0.15, z=3, scale=0.75, alpha=1 and emerge->exit continuous at f=+0.5", () => {
+    const inBelt = createBuilding({ id: "in1", type: "underground_belt", x: 4, y: 5, direction: "E", undergroundMode: "in" });
+    const outBelt = createBuilding({ id: "out1", type: "underground_belt", x: 7, y: 5, direction: "E", undergroundMode: "out" });
+    const w = createTestWorld(10, null, null, null);
+    w.buildings["in1"] = inBelt;
+    w.buildings["out1"] = outBelt;
+    w.tiles[5]![4]!.buildingId = "in1";
+    w.tiles[5]![7]!.buildingId = "out1";
+    const pairs = findUndergroundPairs(w);
+    const pair = pairs.get("in1")!;
+    const transitDuration = Math.max(10, pair.step * 5); // step = 3 -> 15 ticks
+
+    // End of entry ramp (u=1) matches start of dive (elapsed=0)
+    const entryEnd = computeUndergroundEntryItemPosition(inBelt, { material: "iron_ore", movedAtTick: 0 }, 0, 1, 10, 0, 1);
+    const diveStart = computeUndergroundDivePosition(inBelt, 10 + transitDuration, transitDuration, 10, 0)!;
+    expect(diveStart).not.toBeNull();
+    expect(diveStart.x).toBeCloseTo(entryEnd.x, 6);
+    expect(diveStart.y).toBeCloseTo(entryEnd.y, 6);
+    expect(diveStart.scale).toBeCloseTo(0.75, 6);
+    expect(diveStart.alpha).toBeCloseTo(1, 6);
+
+    // Dive end at elapsed=5 fades to alpha=0, scale=0.35; mid-tunnel returns null
+    const diveEnd = computeUndergroundDivePosition(inBelt, 10 + transitDuration, transitDuration, 15, 0)!;
+    expect(diveEnd.alpha).toBeCloseTo(0, 6);
+    expect(diveEnd.scale).toBeCloseTo(0.35, 6);
+    expect(computeUndergroundDivePosition(inBelt, 10 + transitDuration, transitDuration, 16, 0)).toBeNull();
+
+    // Emerge starts at remaining=5 (alpha=0, scale=0.35) and ends at remaining=0 (f=+0.5, z=3, scale=0.75, alpha=1)
+    const emergeStart = computeUndergroundEmergePosition(outBelt, 25, 20, 0)!;
+    expect(emergeStart.alpha).toBeCloseTo(0, 6);
+    expect(emergeStart.scale).toBeCloseTo(0.35, 6);
+
+    const emergeEnd = computeUndergroundEmergePosition(outBelt, 25, 25, 0)!;
+    const downstreamBelt = createBuilding({ id: "b_next", type: "belt", x: 8, y: 5, direction: "E" });
+    const nextEntry = computeBeltItemPosition(downstreamBelt, { material: "iron_ore", movedAtTick: 25 }, 0, 1, 25);
+    expect(emergeEnd.x).toBeCloseTo(nextEntry.x, 6);
+    expect(emergeEnd.y).toBeCloseTo(nextEntry.y, 6);
+    expect(emergeEnd.scale).toBeCloseTo(0.75, 6);
+    expect(emergeEnd.alpha).toBeCloseTo(1, 6);
+
+    // Buffered exit item renders along exit ramp f in [0.04, 0.5], z in [0, 3]
+    const bufferedExit = computeUndergroundExitItemPosition(outBelt, { material: "iron_ore", movedAtTick: 20 }, 0, 1, 25);
+    expect(bufferedExit.alpha).toBe(1);
+    expect(bufferedExit.scale).toBe(BELT_ITEM_SCALE);
   });
 });
 
@@ -305,12 +588,14 @@ describe("syncItemShadow", () => {
     expect(s?.fillEllipse).toHaveBeenCalled(); expect(s?.setDepth).toHaveBeenCalledWith(5);
   });
 
-  it("should follow key convention ${building.id}_item_${index} and reuse", () => {
+  it("should follow key convention ${building.id}_item_${index} and reuse, scaling alpha by 0.38 * alpha", () => {
     resetGraphicsCounter();
     const createG = () => createMockGraphics();
     const map: ItemShadowMap = new Map();
-    syncItemShadow(createG, map, "tb_123_item_5", 150, 200, 0.58, 0);
+    syncItemShadow(createG, map, "tb_123_item_5", 150, 200, 0.58, 0, 0.5);
     expect(map.has("tb_123_item_5")).toBe(true);
+    const s = map.get("tb_123_item_5")!;
+    expect(s.fillStyle).toHaveBeenCalledWith(expect.any(Number), expect.closeTo(0.19, 5));
     const count1 = getGraphicsCallCount();
     syncItemShadow(createG, map, "tb_123_item_5", 180, 220, 0.58, 0);
     expect(map.size).toBe(1);
@@ -351,6 +636,59 @@ describe("ParticlePool cap, cleanup & hub sparkle depth", () => {
     pool.destroy();
     expect(pool.getPoolSize()).toBe(0);
     expect(created[0]?.destroy).toHaveBeenCalled();
+  });
+
+  it("uses DEFAULT_MAX_PARTICLES = 160, isolates wall-clock vs sim particles with gravity, and safely renders dust/spark/ring/beam", () => {
+    expect(DEFAULT_MAX_PARTICLES).toBe(160);
+    const created: Graphics[] = [];
+    const pool = new ParticlePool(() => {
+      const g = createMockGraphics();
+      created.push(g);
+      return g;
+    });
+
+    expect(pool.spawn("smoke", 10, 10, 600, { timeMode: "sim", maxAge: 10 })).toBe(true);
+    expect(
+      pool.spawn("dust", 50, 50, 600, {
+        vx: 1,
+        vy: -2,
+        gravity: 0.5,
+        maxAge: 10,
+        timeMode: "wall",
+      })
+    ).toBe(true);
+    expect(pool.spawn("spark", 60, 60, 600, { timeMode: "wall", maxAge: 10 })).toBe(true);
+    expect(pool.spawn("ring", 70, 70, 600, { timeMode: "wall", size: 4, endSize: 18, maxAge: 10 })).toBe(true);
+    expect(pool.spawn("beam", 80, 80, 600, { timeMode: "wall", maxAge: 10 })).toBe(true);
+    expect(pool.getActiveCount()).toBe(5);
+
+    // Sim update(5) advances ONLY sim particle (not wall particles)
+    pool.update(5);
+    expect(created[1]?.x).toBe(50);
+    expect(created[1]?.y).toBe(50);
+
+    // Wall-clock update advances wall particles (including gravity) even when sim is paused
+    pool.updateWallClock(1000 / 60); // 1 frame
+    expect(created[0]?.x).toBeCloseTo(10 + 0.25 * 5, 5); // sim untouched by wall clock
+    expect(created[1]?.x).toBeCloseTo(51, 4);
+    expect(created[1]?.y).toBeCloseTo(48.5, 4); // vy = -2 + 0.5 = -1.5 -> y = 50 - 1.5
+    expect(created[3]?.strokeCircle).toHaveBeenCalled();
+    expect(created[4]?.fillRect).toHaveBeenCalled();
+
+    // Shared render(graphics) works even when graphics lacks lineStyle / strokeCircle
+    const minimalGraphics = {
+      clear: vi.fn(),
+      fillStyle: vi.fn(),
+      fillRect: vi.fn(),
+      fillCircle: vi.fn(),
+    } as unknown as Graphics;
+    expect(() => pool.render(minimalGraphics)).not.toThrow();
+
+    // Advance past maxAge for wall particles -> expire cleanly while sim particle remains until update(6)
+    pool.updateWallClock(200);
+    expect(pool.getActiveCount()).toBe(1);
+    pool.update(6);
+    expect(pool.getActiveCount()).toBe(0);
   });
 });
 

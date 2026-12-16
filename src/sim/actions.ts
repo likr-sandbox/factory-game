@@ -85,10 +85,19 @@ export function placeBuilding(
   input: PlaceBuildingInput
 ): ActionResult {
   const { x, y, type, direction, recipeId, filterMaterial, undergroundMode } = input;
+  if (input.replace !== undefined && typeof input.replace !== "boolean") {
+    return { success: false, error: { code: "INVALID_INPUT", message: `replace must be a boolean`, details: { replace: input.replace } } };
+  }
+  const replace = input.replace ?? true;
 
   // Validate coordinates are integers
   if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
     return { success: false, error: { code: "INVALID_INPUT", message: `x and y must be integers`, details: { x, y } } };
+  }
+
+  // Validate direction
+  if (!isValidDirection(direction)) {
+    return { success: false, error: { code: "INVALID_INPUT", message: `Invalid direction: ${String(direction)}`, details: { direction } } };
   }
 
   // Check bounds
@@ -113,9 +122,28 @@ export function placeBuilding(
     return { success: false, error: { code: "INVALID_INPUT", message: `Unknown building type: ${type}`, details: { x, y, type } } };
   }
 
-  // Check if already has a building
+  // Check if already has a building BEFORE isHubTile check so hub (31,31) returns OCCUPIED
+  let existing: BuildingState | undefined;
   if (tile.buildingId !== null) {
-    return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+    existing = world.buildings[tile.buildingId];
+    if (!existing || existing.type === "hub" || isHubTile(world, x, y)) {
+      return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+    }
+    if (!replace) {
+      return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+    }
+
+    const isSameType = existing.type === type;
+    const isBeltToOther = existing.type === "belt" && type !== "belt";
+    const isBidirectionalPair =
+      (existing.type === "splitter" && type === "filter_splitter") ||
+      (existing.type === "filter_splitter" && type === "splitter") ||
+      (existing.type === "underground_belt" && type === "belt") ||
+      (existing.type === "belt" && type === "underground_belt");
+
+    if (!isSameType && !isBeltToOther && !isBidirectionalPair) {
+      return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+    }
   }
 
   // Check hub type (cannot place on hub tiles)
@@ -168,22 +196,116 @@ export function placeBuilding(
     if (undergroundMode !== undefined && undergroundMode !== "in" && undergroundMode !== "out") {
       return { success: false, error: { code: "INVALID_INPUT", message: `Invalid undergroundMode: ${undergroundMode}`, details: { x, y, undergroundMode } } };
     }
-    resolvedUndergroundMode = undergroundMode ?? inferUndergroundMode(world, x, y, direction);
-  }
-
-  // Validate stockpile costs before mutating any world state
-  const cost = BUILDING_CATALOG[type].cost;
-  const required: Partial<Record<MaterialId, number>> = {};
-  const missing: Partial<Record<MaterialId, number>> = {};
-  for (const [mat, amount] of Object.entries(cost)) {
-    if (amount === undefined || amount <= 0) continue;
-    const matId = mat as MaterialId;
-    required[matId] = amount;
-    const available = world.stockpile?.[matId] ?? 0;
-    if (available < amount) {
-      missing[matId] = amount - available;
+    if (existing && existing.type === "underground_belt") {
+      resolvedUndergroundMode = undergroundMode ?? existing.undergroundMode ?? "in";
+    } else {
+      resolvedUndergroundMode = undergroundMode ?? inferUndergroundMode(world, x, y, direction);
     }
   }
+
+  // Transit safety checks for underground_belt replacement or mode flip
+  if (existing && existing.type === "underground_belt") {
+    const transitCount = existing.undergroundTransit?.length ?? 0;
+    if (type !== "underground_belt" && transitCount > 0) {
+      return {
+        success: false,
+        error: {
+          code: "INVALID_STATE",
+          message: "Cannot replace underground_belt while items are in transit",
+          details: { x, y, transitCount },
+        },
+      };
+    }
+    if (
+      type === "underground_belt" &&
+      (existing.undergroundMode ?? "in") === "in" &&
+      resolvedUndergroundMode === "out" &&
+      transitCount > 0
+    ) {
+      return {
+        success: false,
+        error: {
+          code: "INVALID_STATE",
+          message: "Cannot switch underground_belt to 'out' while items are in transit",
+          details: { x, y, transitCount },
+        },
+      };
+    }
+  }
+
+  // Rule 3: Same-type 0-cost in-place update or no-op
+  if (existing && existing.type === type) {
+    const sameDir = existing.direction === direction;
+    const sameRecipe = type !== "smelter" && type !== "assembler" ? true : existing.recipeId === recipeId;
+    const sameFilter = type !== "filter_splitter" ? true : existing.filterMaterial === filterMaterial;
+    const sameUg = type !== "underground_belt" ? true : (existing.undergroundMode ?? "in") === resolvedUndergroundMode;
+
+    if (sameDir && sameRecipe && sameFilter && sameUg) {
+      return {
+        success: true,
+        worldTick: world.tick,
+        buildingId: existing.id,
+        changes: { unchanged: true },
+      };
+    }
+
+    existing.direction = direction;
+
+    if ((type === "smelter" || type === "assembler") && recipeId !== undefined && existing.recipeId !== recipeId) {
+      existing.craftProgress = 0;
+      const newInputs = RECIPE_CATALOG[recipeId].inputs;
+      for (const matKey of Object.keys(existing.inputBuffer)) {
+        if (!hasOwn(newInputs, matKey)) {
+          delete existing.inputBuffer[matKey as MaterialId];
+        }
+      }
+      existing.recipeId = recipeId;
+    }
+
+    if (type === "filter_splitter") {
+      existing.filterMaterial = filterMaterial;
+    }
+
+    if (type === "underground_belt") {
+      existing.undergroundMode = resolvedUndergroundMode;
+      if (resolvedUndergroundMode === "in" && !existing.undergroundTransit) {
+        existing.undergroundTransit = [];
+      }
+    }
+
+    return {
+      success: true,
+      worldTick: world.tick,
+      buildingId: existing.id,
+      changes: { updatedInPlace: true, buildingId: existing.id },
+    };
+  }
+
+  // Validate stockpile net costs before mutating any world state (Rules 1 & 2, or empty tile)
+  const refund = existing ? BUILDING_CATALOG[existing.type].cost : {};
+  const newCost = BUILDING_CATALOG[type].cost;
+  const allMats = new Set<MaterialId>([
+    ...(Object.keys(refund) as MaterialId[]),
+    ...(Object.keys(newCost) as MaterialId[]),
+  ]);
+  const required: Partial<Record<MaterialId, number>> = {};
+  const missing: Partial<Record<MaterialId, number>> = {};
+  const netDeltas: Partial<Record<MaterialId, number>> = {};
+
+  for (const matId of allMats) {
+    const newAmt = newCost[matId] ?? 0;
+    const refundAmt = refund[matId] ?? 0;
+    const netDelta = newAmt - refundAmt;
+    netDeltas[matId] = netDelta;
+    if (netDelta > 0) {
+      required[matId] = netDelta;
+      const available = world.stockpile?.[matId] ?? 0;
+      if (available < netDelta) {
+        missing[matId] = netDelta - available;
+      }
+    }
+  }
+
   if (Object.keys(missing).length > 0) {
     return {
       success: false,
@@ -195,12 +317,17 @@ export function placeBuilding(
     };
   }
 
-  // Deduct construction cost from stockpile
+  // Atomically settle net construction cost on stockpile
   world.stockpile ??= {};
-  for (const [mat, amount] of Object.entries(required)) {
-    if (amount === undefined || amount <= 0) continue;
+  for (const [mat, netDelta] of Object.entries(netDeltas)) {
+    if (netDelta === undefined || netDelta === 0) continue;
     const matId = mat as MaterialId;
-    world.stockpile[matId] = (world.stockpile[matId] ?? 0) - amount;
+    world.stockpile[matId] = (world.stockpile[matId] ?? 0) - netDelta;
+  }
+
+  // Dispose replaced building entity cleanly
+  if (existing) {
+    delete world.buildings[existing.id];
   }
 
   // Create building state
@@ -235,6 +362,15 @@ export function placeBuilding(
 
   world.buildings[buildingId] = building;
   tile.buildingId = buildingId;
+
+  if (existing) {
+    return {
+      success: true,
+      worldTick: world.tick,
+      buildingId,
+      changes: { replacedBuildingId: existing.id, replacedType: existing.type },
+    };
+  }
 
   return { success: true, worldTick: world.tick, buildingId };
 }
@@ -290,24 +426,14 @@ export function placeBeltLine(
   // Add final tile
   path.push({ x: endX, y: endY });
 
-  // Validate all tiles in path first (before any placement)
-  const newBuildings: BuildingState[] = [];
-  const placedIds: string[] = [];
+  // Validate all tiles in path first (before any world mutations)
+  let requiredIronPlate = 0;
 
   for (let i = 0; i < path.length; i++) {
     const { x, y } = path[i]!;
 
     // Check bounds
     if (!inBounds(world, x, y)) {
-      // Rollback: remove all placed buildings
-      for (const id of placedIds) {
-        delete world.buildings[id];
-      }
-      // Reset any modified tiles
-      for (const b of newBuildings) {
-        const t = getTile(world, b.x, b.y);
-        if (t) t.buildingId = null;
-      }
       return { success: false, error: { code: "OUT_OF_BOUNDS", message: `Path tile (${x},${y}) is out of bounds`, details: { x, y } } };
     }
 
@@ -315,27 +441,24 @@ export function placeBeltLine(
 
     // Check terrain
     if (tile.terrain === "water" || tile.terrain === "rock") {
-      for (const id of placedIds) {
-        delete world.buildings[id];
-      }
-      for (const b of newBuildings) {
-        const t = getTile(world, b.x, b.y);
-        if (t) t.buildingId = null;
-      }
       return { success: false, error: { code: "INVALID_TERRAIN", message: `Path tile (${x},${y}) has invalid terrain ${tile.terrain}`, details: { x, y, terrain: tile.terrain } } };
     }
 
-    // Check if occupied by existing building (not one we just placed)
-    if (tile.buildingId !== null && !placedIds.includes(tile.buildingId)) {
-      for (const id of placedIds) {
-        delete world.buildings[id];
-      }
-      for (const b of newBuildings) {
-        const t = getTile(world, b.x, b.y);
-        if (t) t.buildingId = null;
+    // Check if occupied by existing building
+    if (tile.buildingId !== null) {
+      const existing = world.buildings[tile.buildingId];
+      if (existing?.type === "belt" && !isHubTile(world, x, y)) {
+        // Existing belt direction will be updated in-place at 0 iron_plate cost
+        continue;
       }
       return { success: false, error: { code: "COLLISION", message: `Path tile (${x},${y}) is occupied by building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
     }
+
+    if (isHubTile(world, x, y)) {
+      return { success: false, error: { code: "COLLISION", message: `Path tile (${x},${y}) is a hub tile`, details: { x, y } } };
+    }
+
+    requiredIronPlate++;
   }
 
   // Check if belt is unlocked
@@ -343,15 +466,14 @@ export function placeBeltLine(
     return { success: false, error: { code: "TECH_LOCKED", message: `Building type belt is not unlocked`, details: { type: "belt" } } };
   }
 
-  // Validate stockpile has enough iron_plate for all path tiles before placing any tile
-  const requiredIronPlate = path.length;
+  // Validate stockpile has enough iron_plate for empty tiles before placing any tile
   const availableIronPlate = world.stockpile?.iron_plate ?? 0;
-  if (availableIronPlate < requiredIronPlate) {
+  if (requiredIronPlate > 0 && availableIronPlate < requiredIronPlate) {
     return {
       success: false,
       error: {
         code: "INSUFFICIENT_RESOURCES",
-        message: `Insufficient resources to place ${path.length} belt tiles`,
+        message: `Insufficient resources to place ${requiredIronPlate} belt tiles`,
         details: {
           type: "belt",
           required: { iron_plate: requiredIronPlate },
@@ -363,9 +485,14 @@ export function placeBeltLine(
 
   // Deduct belt line cost from stockpile
   world.stockpile ??= {};
-  world.stockpile.iron_plate = (world.stockpile.iron_plate ?? 0) - requiredIronPlate;
+  if (requiredIronPlate > 0) {
+    world.stockpile.iron_plate = (world.stockpile.iron_plate ?? 0) - requiredIronPlate;
+  }
 
-  // All validations passed, now place belts with directions
+  // All validations passed, now place or update belts with directions
+  const placedIds: string[] = [];
+  const updatedIds: string[] = [];
+
   for (let i = 0; i < path.length; i++) {
     const { x, y } = path[i]!;
     const tile = getTile(world, x, y)!;
@@ -395,31 +522,44 @@ export function placeBeltLine(
       }
     }
 
-    const buildingId = `b${world.nextBuildingId++}`;
-    const building: BuildingState = {
-      id: buildingId,
-      type: "belt",
-      x,
-      y,
-      direction,
-      inputBuffer: {},
-      outputBuffer: {},
-      beltItems: [],
-      craftProgress: 0,
-      roundRobinIndex: 0,
-      faulted: false,
-      load: 0,
-      idleTicks: 0,
-      blockedTicks: 0,
-    };
+    if (tile.buildingId !== null) {
+      const existing = world.buildings[tile.buildingId]!;
+      existing.direction = direction;
+      updatedIds.push(existing.id);
+    } else {
+      const buildingId = `b${world.nextBuildingId++}`;
+      const building: BuildingState = {
+        id: buildingId,
+        type: "belt",
+        x,
+        y,
+        direction,
+        inputBuffer: {},
+        outputBuffer: {},
+        beltItems: [],
+        craftProgress: 0,
+        roundRobinIndex: 0,
+        faulted: false,
+        load: 0,
+        idleTicks: 0,
+        blockedTicks: 0,
+      };
 
-    world.buildings[buildingId] = building;
-    tile.buildingId = buildingId;
-    newBuildings.push(building);
-    placedIds.push(buildingId);
+      world.buildings[buildingId] = building;
+      tile.buildingId = buildingId;
+      placedIds.push(buildingId);
+    }
   }
 
-  return { success: true, worldTick: world.tick, buildingId: placedIds[0] };
+  return {
+    success: true,
+    worldTick: world.tick,
+    buildingId: placedIds[0] ?? updatedIds[0],
+    changes: {
+      placedCount: placedIds.length,
+      updatedCount: updatedIds.length,
+    },
+  };
 }
 
 // ============================================================================

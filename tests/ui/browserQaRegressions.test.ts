@@ -165,12 +165,28 @@ describe("Phase 5 Browser QA regressions", () => {
       /\.minimap-container\b/,
       /#inspector-container\b/,
       /#webmcp-container\b/,
+      /\.touch-quick-pill\b/,
+      /\.palette-preselect-bar\b/,
+      /\.ai-action-banner\b/,
     ];
     for (const selRe of overlaySelectors) {
       const overlayZs = extractMaxZIndexForSelector(cssSource, selRe);
       for (const z of overlayZs) {
         expect(hudZ).toBeGreaterThan(z);
       }
+    }
+  });
+
+  it("eliminates inline style.cssText and legacy palette hex colors from hud.ts, paletteBar.ts, and main.ts", async () => {
+    const files = [
+      "../../src/ui/hud.ts",
+      "../../src/ui/paletteBar.ts",
+      "../../src/main.ts",
+    ];
+    const forbiddenRe = /cssText|#1a1a2e|#16213e|#0f3460|#e94560|#4a4a6a/i;
+    for (const relPath of files) {
+      const src = await readRepoFile(relPath);
+      expect(src).not.toMatch(forbiddenRe);
     }
   });
 

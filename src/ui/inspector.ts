@@ -1,21 +1,46 @@
-// Japanese building inspector panel with repair button and recipe selector
-import type { WorldState, BuildingState, RecipeId, MaterialId, UndergroundMode, ResourceDeposit } from "../sim/types";
-import { RECIPE_CATALOG, MATERIAL_CATALOG } from "../sim/catalog";
+// Japanese building inspector panel with icon previews, meters, chip controls, and action buttons
+// Pure TypeScript - DOM elements via container.ownerDocument only, ZERO Phaser dependencies
+
+import type {
+  WorldState,
+  BuildingState,
+  RecipeId,
+  MaterialId,
+  UndergroundMode,
+  ResourceDeposit,
+  Direction,
+} from "../sim/types";
+import {
+  RECIPE_CATALOG,
+  MATERIAL_CATALOG,
+  MINING_INTERVAL,
+  COAL_FUEL_TICKS,
+} from "../sim/catalog";
 import { TICKS_PER_SECOND } from "../sim/constants";
 import { isRecipeUnlocked } from "../sim/progression";
 import {
   OVERLOAD_THRESHOLD,
   SENSOR_MIN_POWER_RATIO,
   SENSOR_HIGH_LOAD_ALERT_RATIO,
+  SENSOR_NORMAL_CLAMP_RATIO,
   SENSOR_LOW_DEPOSIT_RATIO,
   JAM_ALERT_THRESHOLD,
+  RECYCLER_CRAFT_TICKS,
 } from "../sim/reliability";
+import {
+  createBuildingIconCanvas,
+  createMaterialIconCanvas,
+  getBuildingDisplayName,
+} from "./iconHelpers";
 
 export interface InspectorCallbacks {
   onRepair: (x: number, y: number) => void;
   onSetRecipe: (x: number, y: number, recipeId: RecipeId) => void;
   onSetFilter?: (x: number, y: number, material: MaterialId | null) => void;
   onSetUndergroundMode?: (x: number, y: number, mode: UndergroundMode) => void;
+  onRotate?: (x: number, y: number) => void;
+  onEyedrop?: (x: number, y: number) => void;
+  onDemolish?: (x: number, y: number) => void;
   onClose?: () => void;
 }
 
@@ -25,174 +50,569 @@ export interface InspectorHandle {
 }
 
 const LABELS = {
-  repair: "修理",
+  repair: "🔧 修理",
   recipe: "レシピ選択",
+  filter: "フィルター素材:",
+  underground: "交差ブリッジモード:",
+  sensor: "センサー情報:",
   none: "建物なし",
   faulted: "(故障)",
-  blank: "- なし -",
+  noneChip: "なし",
 };
 
-const BUILDING_NAMES: Record<string, string> = {
-  smelter: "溶鉱炉", assembler: "組立機", miner: "採掘ドリル",
-  belt: "コンベアベルト", splitter: "分配機", hub: "中枢納品ハブ",
-  filter_splitter: "フィルター分配機", underground_belt: "交差ブリッジ",
-  recycler: "不純物処理炉", sensor: "センサー", coal_generator: "石炭火力発電所",
-};
+const ACTIVE_MACHINE_TYPES = new Set(["miner", "smelter", "assembler", "recycler"]);
 
-export function createInspector(container: HTMLElement, callbacks: InspectorCallbacks): InspectorHandle {
+function setDisplay(el: HTMLElement, value: string): void {
+  if (el.style) {
+    el.style.display = value;
+  }
+}
+
+function setButtonActive(btn: HTMLButtonElement, baseClass: string, active: boolean): void {
+  if (btn.classList && typeof btn.classList.toggle === "function") {
+    btn.classList.toggle("active", active);
+  } else {
+    btn.className = active ? `${baseClass} active` : baseClass;
+  }
+  btn.setAttribute?.("aria-pressed", active ? "true" : "false");
+}
+
+function setLedStatus(led: HTMLElement, status: "ok" | "warn" | "fault"): void {
+  led.className = `inspector-led ${status}`;
+  led.setAttribute?.("data-status", status);
+  const label =
+    status === "fault" ? "状態: 故障" : status === "warn" ? "状態: 警告" : "状態: 正常";
+  led.setAttribute?.("aria-label", label);
+}
+
+function clearElementChildren(el: HTMLElement): void {
+  if (Array.isArray((el as unknown as { children?: unknown[] }).children)) {
+    while ((el as unknown as { children: HTMLElement[] }).children.length > 0) {
+      const child = (el as unknown as { children: HTMLElement[] }).children[0];
+      if (child && typeof el.removeChild === "function") {
+        el.removeChild(child);
+      } else {
+        break;
+      }
+    }
+  }
+  if ("innerHTML" in el) {
+    try {
+      el.innerHTML = "";
+    } catch {
+      // Ignore read-only stub innerHTML
+    }
+  }
+}
+
+export function createInspector(
+  container: HTMLElement,
+  callbacks: InspectorCallbacks
+): InspectorHandle {
   const doc = container.ownerDocument;
   const panel = doc.createElement("div");
   panel.className = "inspector-panel";
-  panel.style.cssText = "background:rgba(22,33,62,0.95);border:2px solid #4a4a6a;border-radius:8px;padding:12px;min-width:220px;color:#eaeaea;font-family:'Segoe UI',sans-serif";
-  
-  // Header with close button
+
+  // Header (.inspector-header)
   const header = doc.createElement("div");
-  header.style.cssText = "display:flex;justify-content:space-between;align-items:center;margin-bottom:8px";
+  header.className = "inspector-header";
   panel.appendChild(header);
-  
-  const headerTitle = doc.createElement("span");
-  headerTitle.textContent = "インスペクタ";
-  headerTitle.style.cssText = "font-size:14px;font-weight:bold;color:#eaeaea";
-  header.appendChild(headerTitle);
-  
-  const closeBtn = doc.createElement("button");
+
+  const titleGroup = doc.createElement("div");
+  titleGroup.className = "inspector-title-group";
+  header.appendChild(titleGroup);
+
+  const iconSlot = doc.createElement("span");
+  iconSlot.className = "inspector-icon-slot";
+  titleGroup.appendChild(iconSlot);
+  let currentIconCanvas: HTMLCanvasElement | null = null;
+  let lastIconKey: string | null = null;
+
+  const titleEl = doc.createElement("span");
+  titleEl.className = "inspector-title";
+  titleEl.textContent = "インスペクタ";
+  titleGroup.appendChild(titleEl);
+
+  const coordEl = doc.createElement("span");
+  coordEl.className = "inspector-coord";
+  setDisplay(coordEl, "none");
+  titleGroup.appendChild(coordEl);
+
+  const dirBadgeEl = doc.createElement("span");
+  dirBadgeEl.className = "inspector-dir-badge";
+  setDisplay(dirBadgeEl, "none");
+  titleGroup.appendChild(dirBadgeEl);
+
+  const ledEl = doc.createElement("span");
+  ledEl.className = "inspector-led ok";
+  ledEl.setAttribute?.("data-testid", "inspector-led");
+  ledEl.setAttribute?.("data-status", "ok");
+  ledEl.setAttribute?.("aria-label", "状態: 正常");
+  setDisplay(ledEl, "none");
+  header.appendChild(ledEl);
+
+  const closeBtn = doc.createElement("button") as HTMLButtonElement;
+  closeBtn.type = "button";
   closeBtn.className = "inspector-close-btn";
   closeBtn.setAttribute?.("data-testid", "inspector-close-btn");
+  closeBtn.setAttribute?.("aria-label", "インスペクタを閉じる");
   closeBtn.textContent = "×";
-  closeBtn.style.cssText = "background:none;border:none;color:#eaeaea;cursor:pointer;font-size:18px;padding:0 4px";
   closeBtn.addEventListener?.("click", () => callbacks.onClose?.());
   header.appendChild(closeBtn);
-  
+
   container.appendChild(panel);
 
+  // Summary info readout (.inspector-info)
   const infoDiv = doc.createElement("div");
   infoDiv.className = "inspector-info";
-  infoDiv.style.cssText = "margin-bottom:8px;padding:8px;background:rgba(15,52,96,0.9);border-radius:4px;min-height:24px";
   panel.appendChild(infoDiv);
 
+  // Deposit text readout (.inspector-deposit-info, preserving data-testid contract)
   const depositInfo = doc.createElement("div");
   depositInfo.className = "inspector-deposit-info";
   depositInfo.setAttribute?.("data-testid", "inspector-deposit-info");
-  depositInfo.style.cssText = "display:none;margin-bottom:8px;padding:6px 8px;background:rgba(15,52,96,0.75);border-radius:4px;font-size:12px;color:#d6e4ff";
+  setDisplay(depositInfo, "none");
   panel.appendChild(depositInfo);
 
-  const repairBtn = doc.createElement("button");
+  // Deposit remaining bar (.inspector-meter > .inspector-deposit-bar)
+  const depositMeter = doc.createElement("div");
+  depositMeter.className = "inspector-meter";
+  setDisplay(depositMeter, "none");
+  const depositMeterLabelRow = doc.createElement("div");
+  depositMeterLabelRow.className = "inspector-meter-label";
+  const depositMeterTitle = doc.createElement("span");
+  depositMeterTitle.textContent = "鉱脈残量";
+  const depositMeterValue = doc.createElement("span");
+  depositMeterLabelRow.appendChild(depositMeterTitle);
+  depositMeterLabelRow.appendChild(depositMeterValue);
+  const depositBar = doc.createElement("div");
+  depositBar.className = "inspector-deposit-bar";
+  depositBar.setAttribute?.("data-testid", "inspector-deposit-bar");
+  depositBar.setAttribute?.("role", "progressbar");
+  depositBar.setAttribute?.("aria-label", "鉱脈残量");
+  const depositFill = doc.createElement("div");
+  depositFill.className = "inspector-deposit-fill";
+  depositBar.appendChild(depositFill);
+  depositMeter.appendChild(depositMeterLabelRow);
+  depositMeter.appendChild(depositBar);
+  panel.appendChild(depositMeter);
+
+  // Input / Output buffers (.inspector-buffers)
+  const buffersDiv = doc.createElement("div");
+  buffersDiv.className = "inspector-buffers";
+  buffersDiv.setAttribute?.("data-testid", "inspector-buffers");
+  setDisplay(buffersDiv, "none");
+  panel.appendChild(buffersDiv);
+
+  // Craft progress meter (.inspector-progress-bar)
+  const craftMeter = doc.createElement("div");
+  craftMeter.className = "inspector-meter";
+  setDisplay(craftMeter, "none");
+  const craftLabelRow = doc.createElement("div");
+  craftLabelRow.className = "inspector-meter-label";
+  const craftTitle = doc.createElement("span");
+  craftTitle.textContent = "加工進捗";
+  const craftValue = doc.createElement("span");
+  craftLabelRow.appendChild(craftTitle);
+  craftLabelRow.appendChild(craftValue);
+  const craftBar = doc.createElement("div");
+  craftBar.className = "inspector-progress-bar";
+  craftBar.setAttribute?.("data-testid", "inspector-progress-bar");
+  craftBar.setAttribute?.("role", "progressbar");
+  craftBar.setAttribute?.("aria-label", "加工進捗");
+  const craftFill = doc.createElement("div");
+  craftFill.className = "inspector-progress-fill";
+  craftBar.appendChild(craftFill);
+  craftMeter.appendChild(craftLabelRow);
+  craftMeter.appendChild(craftBar);
+  panel.appendChild(craftMeter);
+
+  // Thermal Load meter (.inspector-load-bar) with 55% sensor threshold marker (.inspector-threshold-55)
+  const threshold55Value = Math.round(OVERLOAD_THRESHOLD * SENSOR_NORMAL_CLAMP_RATIO);
+  const loadMeter = doc.createElement("div");
+  loadMeter.className = "inspector-meter";
+  setDisplay(loadMeter, "none");
+  const loadLabelRow = doc.createElement("div");
+  loadLabelRow.className = "inspector-meter-label";
+  const loadTitle = doc.createElement("span");
+  loadTitle.textContent = `熱負荷 (保護上限 55%: ${threshold55Value})`;
+  const loadValue = doc.createElement("span");
+  loadLabelRow.appendChild(loadTitle);
+  loadLabelRow.appendChild(loadValue);
+  const loadBar = doc.createElement("div");
+  loadBar.className = "inspector-load-bar";
+  loadBar.setAttribute?.("data-testid", "inspector-load-bar");
+  loadBar.setAttribute?.("role", "progressbar");
+  loadBar.setAttribute?.("aria-label", "熱負荷");
+  const loadFill = doc.createElement("div");
+  loadFill.className = "inspector-load-fill";
+  const loadThresholdMarker = doc.createElement("div");
+  loadThresholdMarker.className = "inspector-threshold-55";
+  loadThresholdMarker.setAttribute?.("data-testid", "inspector-threshold-55");
+  loadThresholdMarker.setAttribute?.("data-threshold", String(threshold55Value));
+  loadThresholdMarker.setAttribute?.("data-max", String(OVERLOAD_THRESHOLD));
+  loadThresholdMarker.setAttribute?.("aria-hidden", "true");
+  loadThresholdMarker.title = `センサー保護上限 55% (${threshold55Value} / ${OVERLOAD_THRESHOLD})`;
+  loadBar.appendChild(loadFill);
+  loadBar.appendChild(loadThresholdMarker);
+  loadMeter.appendChild(loadLabelRow);
+  loadMeter.appendChild(loadBar);
+  panel.appendChild(loadMeter);
+
+  // Fuel remaining meter (.inspector-fuel-bar)
+  const fuelMeter = doc.createElement("div");
+  fuelMeter.className = "inspector-meter";
+  setDisplay(fuelMeter, "none");
+  const fuelLabelRow = doc.createElement("div");
+  fuelLabelRow.className = "inspector-meter-label";
+  const fuelTitle = doc.createElement("span");
+  fuelTitle.textContent = "残り燃料";
+  const fuelValue = doc.createElement("span");
+  fuelLabelRow.appendChild(fuelTitle);
+  fuelLabelRow.appendChild(fuelValue);
+  const fuelBar = doc.createElement("div");
+  fuelBar.className = "inspector-fuel-bar";
+  fuelBar.setAttribute?.("data-testid", "inspector-fuel-bar");
+  fuelBar.setAttribute?.("role", "progressbar");
+  fuelBar.setAttribute?.("aria-label", "残り燃料");
+  const fuelFill = doc.createElement("div");
+  fuelFill.className = "inspector-fuel-fill";
+  fuelBar.appendChild(fuelFill);
+  fuelMeter.appendChild(fuelLabelRow);
+  fuelMeter.appendChild(fuelBar);
+  panel.appendChild(fuelMeter);
+
+  // Interactive chip selectors container (.inspector-chips)
+  const chipsContainer = doc.createElement("div");
+  chipsContainer.className = "inspector-chips";
+  setDisplay(chipsContainer, "none");
+  panel.appendChild(chipsContainer);
+
+  // Recipe chip section
+  const recipeSection = doc.createElement("div");
+  recipeSection.className = "inspector-chip-section";
+  setDisplay(recipeSection, "none");
+  const recipeLabel = doc.createElement("div");
+  recipeLabel.className = "inspector-section-label";
+  recipeLabel.textContent = LABELS.recipe;
+  recipeSection.appendChild(recipeLabel);
+  const recipeChipGroup = doc.createElement("div");
+  recipeChipGroup.className = "inspector-chip-group";
+  recipeChipGroup.setAttribute?.("data-testid", "inspector-recipe-chips");
+  recipeSection.appendChild(recipeChipGroup);
+  chipsContainer.appendChild(recipeSection);
+
+  // Filter chip section (5x3 grid)
+  const filterSection = doc.createElement("div");
+  filterSection.className = "inspector-chip-section";
+  setDisplay(filterSection, "none");
+  const filterLabel = doc.createElement("div");
+  filterLabel.className = "inspector-section-label";
+  filterLabel.textContent = LABELS.filter;
+  filterSection.appendChild(filterLabel);
+  const filterChipGrid = doc.createElement("div");
+  filterChipGrid.className = "inspector-chip-group filter-chip-grid";
+  filterChipGrid.setAttribute?.("data-testid", "inspector-filter-chips");
+  filterSection.appendChild(filterChipGrid);
+  chipsContainer.appendChild(filterSection);
+
+  // Underground mode chip section
+  const undergroundSection = doc.createElement("div");
+  undergroundSection.className = "inspector-chip-section";
+  setDisplay(undergroundSection, "none");
+  const undergroundLabel = doc.createElement("div");
+  undergroundLabel.className = "inspector-section-label";
+  undergroundLabel.textContent = LABELS.underground;
+  undergroundSection.appendChild(undergroundLabel);
+  const undergroundChipGroup = doc.createElement("div");
+  undergroundChipGroup.className = "inspector-chip-group";
+  undergroundChipGroup.setAttribute?.("data-testid", "inspector-underground-chips");
+  undergroundSection.appendChild(undergroundChipGroup);
+  chipsContainer.appendChild(undergroundSection);
+
+  // Sensor alert display area
+  const sensorAlertSection = doc.createElement("div");
+  sensorAlertSection.className = "inspector-sensor-section";
+  setDisplay(sensorAlertSection, "none");
+  const sensorAlertLabel = doc.createElement("div");
+  sensorAlertLabel.className = "inspector-section-label";
+  sensorAlertLabel.textContent = LABELS.sensor;
+  sensorAlertSection.appendChild(sensorAlertLabel);
+  const sensorAlertInfo = doc.createElement("div");
+  sensorAlertInfo.className = "inspector-sensor-alert";
+  sensorAlertInfo.setAttribute?.("data-testid", "inspector-sensor-alert");
+  sensorAlertSection.appendChild(sensorAlertInfo);
+  panel.appendChild(sensorAlertSection);
+
+  // Action footer buttons (.inspector-actions)
+  const actionsBar = doc.createElement("div");
+  actionsBar.className = "inspector-actions";
+  actionsBar.setAttribute?.("data-testid", "inspector-actions");
+  setDisplay(actionsBar, "none");
+
+  const rotateBtn = doc.createElement("button") as HTMLButtonElement;
+  rotateBtn.type = "button";
+  rotateBtn.className = "inspector-action-btn inspector-rotate-btn";
+  rotateBtn.setAttribute?.("data-testid", "inspector-rotate-btn");
+  rotateBtn.textContent = "↻ 回転";
+  rotateBtn.addEventListener?.("click", () => {
+    if (currentCoord && !rotateBtn.disabled) {
+      callbacks.onRotate?.(currentCoord.x, currentCoord.y);
+    }
+  });
+  actionsBar.appendChild(rotateBtn);
+
+  const eyedropBtn = doc.createElement("button") as HTMLButtonElement;
+  eyedropBtn.type = "button";
+  eyedropBtn.className = "inspector-action-btn inspector-eyedrop-btn";
+  eyedropBtn.setAttribute?.("data-testid", "inspector-eyedrop-btn");
+  eyedropBtn.textContent = "スポイト";
+  eyedropBtn.addEventListener?.("click", () => {
+    if (currentCoord && !eyedropBtn.disabled) {
+      callbacks.onEyedrop?.(currentCoord.x, currentCoord.y);
+    }
+  });
+  actionsBar.appendChild(eyedropBtn);
+
+  const demolishBtn = doc.createElement("button") as HTMLButtonElement;
+  demolishBtn.type = "button";
+  demolishBtn.className = "inspector-action-btn inspector-demolish-btn";
+  demolishBtn.setAttribute?.("data-testid", "inspector-demolish-btn");
+  demolishBtn.textContent = "✕ 撤去";
+  demolishBtn.addEventListener?.("click", () => {
+    if (currentCoord && !demolishBtn.disabled) {
+      callbacks.onDemolish?.(currentCoord.x, currentCoord.y);
+    }
+  });
+  actionsBar.appendChild(demolishBtn);
+  panel.appendChild(actionsBar);
+
+  // Repair button (.inspector-repair-btn, shown when faulted)
+  const repairBtn = doc.createElement("button") as HTMLButtonElement;
+  repairBtn.type = "button";
   repairBtn.className = "inspector-repair-btn";
   repairBtn.setAttribute?.("data-testid", "inspector-repair-btn");
   repairBtn.textContent = LABELS.repair;
-  repairBtn.style.cssText = "display:none;width:100%;padding:8px;margin-bottom:8px;background:#e94560;color:white;border:none;border-radius:4px;cursor:pointer;font-size:14px";
-  repairBtn.addEventListener?.("click", () => currentCoord && callbacks.onRepair(currentCoord.x, currentCoord.y));
+  setDisplay(repairBtn, "none");
+  repairBtn.addEventListener?.("click", () => {
+    if (currentCoord) {
+      callbacks.onRepair(currentCoord.x, currentCoord.y);
+    }
+  });
   panel.appendChild(repairBtn);
 
-  const recipeLabel = doc.createElement("div");
-  recipeLabel.textContent = LABELS.recipe;
-  recipeLabel.style.cssText = "display:none;font-size:12px;margin-bottom:4px;color:#b8b8b8";
-  panel.appendChild(recipeLabel);
-
-  const recipeSelect = doc.createElement("select");
-  recipeSelect.className = "inspector-recipe-select";
-  recipeSelect.setAttribute?.("data-testid", "inspector-recipe-select");
-  recipeSelect.style.cssText = "display:none;width:100%;padding:6px;background:rgba(15,52,96,0.9);color:#eaeaea;border:1px solid #4a4a6a;border-radius:4px;font-size:13px";
-  recipeSelect.addEventListener?.("change", (e) => {
-    const target = e.target as HTMLSelectElement;
-    currentCoord && target.value && callbacks.onSetRecipe(currentCoord.x, currentCoord.y, target.value as RecipeId);
-  });
-  panel.appendChild(recipeSelect);
-
-  // Filter material selector for filter_splitter
-  const filterLabel = doc.createElement("div");
-  filterLabel.textContent = "フィルター素材:";
-  filterLabel.style.cssText = "display:none;font-size:12px;margin-bottom:4px;color:#b8b8b8";
-  panel.appendChild(filterLabel);
-
-  const filterSelect = doc.createElement("select");
-  filterSelect.className = "inspector-filter-select";
-  filterSelect.setAttribute?.("data-testid", "inspector-filter-select");
-  filterSelect.style.cssText = "display:none;width:100%;padding:6px;background:rgba(15,52,96,0.9);color:#eaeaea;border:1px solid #4a4a6a;border-radius:4px;font-size:13px";
-  filterSelect.addEventListener?.("change", (e) => {
-    const target = e.target as HTMLSelectElement;
-    currentCoord && callbacks.onSetFilter?.(currentCoord.x, currentCoord.y, target.value === "" ? null : target.value as MaterialId);
-  });
-  panel.appendChild(filterSelect);
-
-  // Underground mode switcher for underground_belt
-  const undergroundLabel = doc.createElement("div");
-  undergroundLabel.textContent = "交差ブリッジモード:";
-  undergroundLabel.style.cssText = "display:none;font-size:12px;margin-bottom:4px;color:#b8b8b8";
-  panel.appendChild(undergroundLabel);
-
-  const undergroundSelect = doc.createElement("select");
-  undergroundSelect.className = "inspector-underground-select";
-  undergroundSelect.setAttribute?.("data-testid", "inspector-underground-select");
-  undergroundSelect.style.cssText = "display:none;width:100%;padding:6px;background:rgba(15,52,96,0.9);color:#eaeaea;border:1px solid #4a4a6a;border-radius:4px;font-size:13px";
-  {
-    const inOpt = doc.createElement("option");
-    inOpt.value = "in";
-    inOpt.textContent = "入口 (in)";
-    undergroundSelect.appendChild(inOpt);
-
-    const outOpt = doc.createElement("option");
-    outOpt.value = "out";
-    outOpt.textContent = "出口 (out)";
-    undergroundSelect.appendChild(outOpt);
-  }
-  undergroundSelect.addEventListener?.("change", (e) => {
-    const target = e.target as HTMLSelectElement;
-    if (currentCoord && (target.value === "in" || target.value === "out")) {
-      callbacks.onSetUndergroundMode?.(currentCoord.x, currentCoord.y, target.value);
-    }
-  });
-  panel.appendChild(undergroundSelect);
-
-  // Sensor alert display area
-  const sensorAlertLabel = doc.createElement("div");
-  sensorAlertLabel.textContent = "センサー情報:";
-  sensorAlertLabel.style.cssText = "display:none;font-size:12px;margin-bottom:4px;color:#b8b8b8";
-  panel.appendChild(sensorAlertLabel);
-
-  const sensorAlertInfo = doc.createElement("div");
-  sensorAlertInfo.className = "inspector-sensor-alert";
-  sensorAlertInfo.style.cssText = "display:none;font-size:11px;color:#ffeb3b;padding:4px;background:rgba(255,235,59,0.1);border-radius:4px;min-height:20px";
-  panel.appendChild(sensorAlertInfo);
-
+  // Internal state
   let currentCoord: { x: number; y: number } | null = null;
-  let lastPopulatedType: "smelter" | "assembler" | null = null;
-  let filterMaterialsPopulated = false;
+  let worldStateForRecipeCheck: WorldState | null = null;
+  let lastPopulatedRecipeType: "smelter" | "assembler" | null = null;
+  let recipeChipEntries: Array<{ id: RecipeId; btn: HTMLButtonElement }> = [];
+  let filterChipsPopulated = false;
+  let filterChipEntries: Array<{ material: MaterialId | null; btn: HTMLButtonElement }> = [];
+  let undergroundChipEntries: Array<{ mode: UndergroundMode; btn: HTMLButtonElement }> = [];
+  let lastBuffersSignature = "";
 
-  function populateRecipes(buildingType: "smelter" | "assembler"): void {
-    recipeSelect.innerHTML = "";
-    const empty = doc.createElement("option");
-    empty.value = ""; empty.textContent = LABELS.blank;
-    recipeSelect.appendChild(empty);
-    for (const [id, recipe] of Object.entries(RECIPE_CATALOG)) {
-      if (recipe.building === buildingType) {
-        const opt = doc.createElement("option");
-        opt.value = id; opt.textContent = recipe.nameJa;
-        // Disable options for recipes that are not unlocked
-        if (worldStateForRecipeCheck) {
-          opt.disabled = !isRecipeUnlocked(worldStateForRecipeCheck, id as RecipeId);
-        } else {
-          opt.disabled = false; // Default to enabled when no world state available
-        }
-        recipeSelect.appendChild(opt);
+  // Populate underground mode chips once
+  for (const [mode, label] of [
+    ["in", "入口 (in)"],
+    ["out", "出口 (out)"],
+  ] as const) {
+    const btn = doc.createElement("button") as HTMLButtonElement;
+    btn.type = "button";
+    btn.className = "inspector-chip";
+    btn.setAttribute?.("data-underground-mode", mode);
+    btn.setAttribute?.("aria-pressed", "false");
+    btn.textContent = label;
+    btn.addEventListener?.("click", () => {
+      if (currentCoord) {
+        callbacks.onSetUndergroundMode?.(currentCoord.x, currentCoord.y, mode);
       }
-    }
-    lastPopulatedType = buildingType;
+    });
+    undergroundChipGroup.appendChild(btn);
+    undergroundChipEntries.push({ mode, btn });
   }
 
-  // Store world state for recipe unlock checking
-  let worldStateForRecipeCheck: WorldState | null = null;
+  function populateRecipeChips(buildingType: "smelter" | "assembler"): void {
+    clearElementChildren(recipeChipGroup);
+    recipeChipEntries = [];
+    for (const [id, recipe] of Object.entries(RECIPE_CATALOG)) {
+      if (recipe.building !== buildingType) continue;
+      const btn = doc.createElement("button") as HTMLButtonElement;
+      btn.type = "button";
+      btn.className = "inspector-chip";
+      btn.setAttribute?.("data-recipe-id", id);
+      btn.setAttribute?.("aria-pressed", "false");
 
-  function populateFilterMaterials(): void {
-    filterSelect.innerHTML = "";
-    const empty = doc.createElement("option");
-    empty.value = ""; empty.textContent = "- なし -";
-    filterSelect.appendChild(empty);
-    for (const [id, material] of Object.entries(MATERIAL_CATALOG)) {
-      const opt = doc.createElement("option");
-      opt.value = id; opt.textContent = material.nameJa;
-      filterSelect.appendChild(opt);
+      const firstOutputMat = Object.keys(recipe.outputs)[0] as MaterialId | undefined;
+      if (firstOutputMat) {
+        const icon = createMaterialIconCanvas(doc, firstOutputMat, 16);
+        icon.setAttribute?.("aria-hidden", "true");
+        btn.appendChild(icon);
+      }
+
+      const nameSpan = doc.createElement("span");
+      nameSpan.textContent = recipe.nameJa;
+      btn.appendChild(nameSpan);
+
+      const recipeId = id as RecipeId;
+      btn.disabled = worldStateForRecipeCheck
+        ? !isRecipeUnlocked(worldStateForRecipeCheck, recipeId)
+        : false;
+      btn.addEventListener?.("click", () => {
+        if (!btn.disabled && currentCoord) {
+          callbacks.onSetRecipe(currentCoord.x, currentCoord.y, recipeId);
+        }
+      });
+
+      recipeChipGroup.appendChild(btn);
+      recipeChipEntries.push({ id: recipeId, btn });
     }
+    lastPopulatedRecipeType = buildingType;
+  }
+
+  function populateFilterChips(): void {
+    clearElementChildren(filterChipGrid);
+    filterChipEntries = [];
+
+    const noneBtn = doc.createElement("button") as HTMLButtonElement;
+    noneBtn.type = "button";
+    noneBtn.className = "inspector-chip";
+    noneBtn.setAttribute?.("data-filter-material", "");
+    noneBtn.setAttribute?.("aria-pressed", "false");
+    noneBtn.textContent = LABELS.noneChip;
+    noneBtn.addEventListener?.("click", () => {
+      if (currentCoord) {
+        callbacks.onSetFilter?.(currentCoord.x, currentCoord.y, null);
+      }
+    });
+    filterChipGrid.appendChild(noneBtn);
+    filterChipEntries.push({ material: null, btn: noneBtn });
+
+    for (const [id, material] of Object.entries(MATERIAL_CATALOG)) {
+      const matId = id as MaterialId;
+      const btn = doc.createElement("button") as HTMLButtonElement;
+      btn.type = "button";
+      btn.className = "inspector-chip";
+      btn.setAttribute?.("data-filter-material", matId);
+      btn.setAttribute?.("aria-pressed", "false");
+
+      const icon = createMaterialIconCanvas(doc, matId, 16);
+      icon.setAttribute?.("aria-hidden", "true");
+      btn.appendChild(icon);
+
+      const labelSpan = doc.createElement("span");
+      labelSpan.textContent = material.nameJa;
+      btn.appendChild(labelSpan);
+
+      btn.addEventListener?.("click", () => {
+        if (currentCoord) {
+          callbacks.onSetFilter?.(currentCoord.x, currentCoord.y, matId);
+        }
+      });
+
+      filterChipGrid.appendChild(btn);
+      filterChipEntries.push({ material: matId, btn });
+    }
+    filterChipsPopulated = true;
+  }
+
+  function updateHeaderIcon(type: BuildingState["type"] | null, direction: Direction): void {
+    if (!type) {
+      if (currentIconCanvas && currentIconCanvas.parentNode === iconSlot) {
+        iconSlot.removeChild(currentIconCanvas);
+      }
+      currentIconCanvas = null;
+      lastIconKey = null;
+      return;
+    }
+    const nextKey = `${type}:${direction}`;
+    if (nextKey === lastIconKey) return;
+    if (currentIconCanvas && currentIconCanvas.parentNode === iconSlot) {
+      iconSlot.removeChild(currentIconCanvas);
+    }
+    const canvas = createBuildingIconCanvas(doc, type, direction, 32);
+    canvas.className = "inspector-icon";
+    canvas.setAttribute?.("aria-hidden", "true");
+    iconSlot.appendChild(canvas);
+    currentIconCanvas = canvas;
+    lastIconKey = nextKey;
+  }
+
+  function updateBuffersDisplay(building: BuildingState | null): void {
+    if (!building) {
+      if (lastBuffersSignature !== "") {
+        clearElementChildren(buffersDiv);
+        lastBuffersSignature = "";
+      }
+      setDisplay(buffersDiv, "none");
+      return;
+    }
+
+    const inputEntries = Object.entries(building.inputBuffer ?? {}).filter(
+      ([, qty]) => typeof qty === "number" && qty > 0
+    ) as Array<[MaterialId, number]>;
+    const outputEntries = Object.entries(building.outputBuffer ?? {}).filter(
+      ([, qty]) => typeof qty === "number" && qty > 0
+    ) as Array<[MaterialId, number]>;
+
+    const beltCounts = new Map<MaterialId, number>();
+    for (const item of building.beltItems ?? []) {
+      beltCounts.set(item.material, (beltCounts.get(item.material) ?? 0) + 1);
+    }
+    const beltEntries = Array.from(beltCounts.entries());
+
+    if (inputEntries.length === 0 && outputEntries.length === 0 && beltEntries.length === 0) {
+      if (lastBuffersSignature !== "") {
+        clearElementChildren(buffersDiv);
+        lastBuffersSignature = "";
+      }
+      setDisplay(buffersDiv, "none");
+      return;
+    }
+
+    const signature = [
+      "in:" + inputEntries.map(([m, q]) => `${m}=${q}`).join(","),
+      "out:" + outputEntries.map(([m, q]) => `${m}=${q}`).join(","),
+      "belt:" + beltEntries.map(([m, q]) => `${m}=${q}`).join(","),
+    ].join("|");
+
+    setDisplay(buffersDiv, "flex");
+    if (signature === lastBuffersSignature) {
+      return;
+    }
+    lastBuffersSignature = signature;
+    clearElementChildren(buffersDiv);
+
+    const renderGroup = (
+      kind: "input" | "output" | "belt",
+      labelText: string,
+      entries: Array<[MaterialId, number]>
+    ): void => {
+      if (entries.length === 0) return;
+      const group = doc.createElement("div");
+      group.className = "inspector-buffer-group";
+      group.setAttribute?.("data-buffer-kind", kind);
+      const groupLabel = doc.createElement("span");
+      groupLabel.textContent = labelText;
+      group.appendChild(groupLabel);
+      for (const [matId, qty] of entries) {
+        const chip = doc.createElement("span");
+        chip.className = "inspector-buffer-chip";
+        chip.setAttribute?.("data-material-id", matId);
+        const icon = createMaterialIconCanvas(doc, matId, 16);
+        icon.setAttribute?.("aria-hidden", "true");
+        chip.appendChild(icon);
+        const text = doc.createElement("span");
+        const matName = MATERIAL_CATALOG[matId]?.nameJa ?? matId;
+        text.textContent = `${matName} ×${qty}`;
+        chip.appendChild(text);
+        group.appendChild(chip);
+      }
+      buffersDiv.appendChild(group);
+    };
+
+    renderGroup("input", "入力:", inputEntries);
+    renderGroup("output", "出力:", outputEntries);
+    renderGroup("belt", "搬送:", beltEntries);
   }
 
   function updateSensorAlerts(world: WorldState, coord: { x: number; y: number }): void {
@@ -207,7 +627,6 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
       return;
     }
 
-    // Check 3x3 Chebyshev neighborhood (excluding center) for alerts
     const alerts: string[] = [];
     const seenBuildings = new Set<string>();
 
@@ -224,7 +643,7 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
         if (!building || seenBuildings.has(building.id)) continue;
         seenBuildings.add(building.id);
 
-        const buildingName = BUILDING_NAMES[building.type] ?? building.type;
+        const buildingName = getBuildingDisplayName(building.type);
         const label = `${buildingName}(${nx},${ny})`;
 
         if (building.faulted) {
@@ -253,11 +672,27 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
       }
     }
 
-    if (alerts.length > 0) {
-      sensorAlertInfo.textContent = alerts.join(", ");
-    } else {
-      sensorAlertInfo.textContent = "異常なし";
+    sensorAlertInfo.textContent = alerts.length > 0 ? alerts.join(", ") : "異常なし";
+  }
+
+  function computeLedStatus(
+    building: BuildingState,
+    deposit: ResourceDeposit | null
+  ): "ok" | "warn" | "fault" {
+    if (building.faulted) return "fault";
+    if (
+      building.load >= threshold55Value ||
+      building.blockedTicks >= JAM_ALERT_THRESHOLD ||
+      (building.type === "miner" &&
+        deposit &&
+        (deposit.remaining <= 0 ||
+          (deposit.initialAmount > 0 &&
+            deposit.remaining / deposit.initialAmount < SENSOR_LOW_DEPOSIT_RATIO))) ||
+      (building.type === "coal_generator" && (building.fuelTicksRemaining ?? 0) <= 0)
+    ) {
+      return "warn";
     }
+    return "ok";
   }
 
   function updateBuildingInfo(
@@ -265,99 +700,195 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
     coord: { x: number; y: number } | null,
     deposit: ResourceDeposit | null
   ): void {
+    // Deposit readout & meter
     if (deposit) {
       const materialName = MATERIAL_CATALOG[deposit.material]?.nameJa ?? deposit.material;
-      const pct = deposit.initialAmount > 0
-        ? Math.max(0, Math.min(100, Math.round((deposit.remaining / deposit.initialAmount) * 100)))
-        : 0;
+      const pct =
+        deposit.initialAmount > 0
+          ? Math.max(0, Math.min(100, Math.round((deposit.remaining / deposit.initialAmount) * 100)))
+          : 0;
       depositInfo.textContent = `鉱脈: ${materialName} / 残量 ${deposit.remaining} (${pct}%)`;
-      depositInfo.style.display = "block";
+      setDisplay(depositInfo, "block");
+
+      depositMeterTitle.textContent = `鉱脈残量 (${materialName})`;
+      depositMeterValue.textContent = `${deposit.remaining} / ${deposit.initialAmount} (${pct}%)`;
+      if (depositFill.style) depositFill.style.width = `${pct}%`;
+      depositBar.setAttribute?.("aria-valuemax", String(deposit.initialAmount));
+      depositBar.setAttribute?.("aria-valuenow", String(deposit.remaining));
+      setDisplay(depositMeter, "flex");
     } else {
       depositInfo.textContent = "";
-      depositInfo.style.display = "none";
+      setDisplay(depositInfo, "none");
+      setDisplay(depositMeter, "none");
+    }
+
+    const coordText = coord ? ` (${coord.x}, ${coord.y})` : "";
+    if (coord) {
+      coordEl.textContent = `(${coord.x}, ${coord.y})`;
+      setDisplay(coordEl, "");
+    } else {
+      coordEl.textContent = "";
+      setDisplay(coordEl, "none");
     }
 
     if (!building) {
-      const coordText = coord ? ` (${coord.x}, ${coord.y})` : "";
+      updateHeaderIcon(null, "E");
+      titleEl.textContent = deposit ? "鉱脈" : LABELS.none;
+      dirBadgeEl.textContent = "";
+      setDisplay(dirBadgeEl, "none");
+      setDisplay(ledEl, "none");
+
       infoDiv.textContent = deposit && coord ? `${LABELS.none}${coordText}` : LABELS.none;
-      repairBtn.style.display = recipeLabel.style.display = recipeSelect.style.display = "none";
-      filterLabel.style.display = filterSelect.style.display = "none";
-      undergroundLabel.style.display = undergroundSelect.style.display = "none";
-      sensorAlertLabel.style.display = sensorAlertInfo.style.display = "none";
-      lastPopulatedType = null;
+      updateBuffersDisplay(null);
+      setDisplay(craftMeter, "none");
+      setDisplay(loadMeter, "none");
+      setDisplay(fuelMeter, "none");
+      setDisplay(chipsContainer, "none");
+      setDisplay(recipeSection, "none");
+      setDisplay(filterSection, "none");
+      setDisplay(undergroundSection, "none");
+      setDisplay(sensorAlertSection, "none");
+      setDisplay(actionsBar, "none");
+      setDisplay(repairBtn, "none");
       return;
     }
-    const coordText = coord ? ` (${coord.x}, ${coord.y})` : "";
-    let infoText = (BUILDING_NAMES[building.type] ?? building.type) + coordText + (building.faulted ? ` ${LABELS.faulted}` : "");
+
+    const displayName = getBuildingDisplayName(building.type);
+    updateHeaderIcon(building.type, building.direction);
+    titleEl.textContent = displayName;
+    dirBadgeEl.textContent = building.direction;
+    setDisplay(dirBadgeEl, "");
+
+    setLedStatus(ledEl, computeLedStatus(building, deposit));
+    setDisplay(ledEl, "");
+
+    let infoText = displayName + coordText + (building.faulted ? ` ${LABELS.faulted}` : "");
     if (building.type === "coal_generator") {
       const fuelTicks = Math.max(0, Math.round(building.fuelTicksRemaining ?? 0));
       const fuelSeconds = (fuelTicks / TICKS_PER_SECOND).toFixed(1);
       infoText += ` | 残り燃料: ${fuelTicks}t (${fuelSeconds}秒)`;
     }
     infoDiv.textContent = infoText;
-    repairBtn.style.display = building.faulted ? "block" : "none";
 
+    // Input/output buffers
+    updateBuffersDisplay(building);
+
+    // Craft progress bar
+    let craftTicks: number | null = null;
     if (building.type === "smelter" || building.type === "assembler") {
-      recipeLabel.style.display = recipeSelect.style.display = "block";
-      filterLabel.style.display = filterSelect.style.display = "none";
-      undergroundLabel.style.display = undergroundSelect.style.display = "none";
-      sensorAlertLabel.style.display = sensorAlertInfo.style.display = "none";
-      if (building.type !== lastPopulatedType) {
-        populateRecipes(building.type);
-        lastPopulatedType = building.type;
+      craftTicks = building.recipeId ? (RECIPE_CATALOG[building.recipeId]?.craftTicks ?? 60) : 60;
+      craftTitle.textContent = "加工進捗";
+    } else if (building.type === "miner") {
+      craftTicks = MINING_INTERVAL;
+      craftTitle.textContent = "採掘進捗";
+    } else if (building.type === "recycler") {
+      craftTicks = RECYCLER_CRAFT_TICKS;
+      craftTitle.textContent = "処理進捗";
+    }
+    if (craftTicks !== null) {
+      const progress = Math.max(0, Math.round(building.craftProgress));
+      const pct = Math.max(0, Math.min(100, Math.round((progress / craftTicks) * 100)));
+      craftValue.textContent = `${progress}/${craftTicks}t (${pct}%)`;
+      if (craftFill.style) craftFill.style.width = `${pct}%`;
+      craftBar.setAttribute?.("aria-valuemax", String(craftTicks));
+      craftBar.setAttribute?.("aria-valuenow", String(progress));
+      setDisplay(craftMeter, "flex");
+    } else {
+      setDisplay(craftMeter, "none");
+    }
+
+    // Thermal load bar with 55% threshold marker
+    if (ACTIVE_MACHINE_TYPES.has(building.type) || building.load > 0) {
+      const loadVal = Math.max(0, Math.round(building.load));
+      const pct = Math.max(0, Math.min(100, Math.round((loadVal / OVERLOAD_THRESHOLD) * 100)));
+      loadValue.textContent = `${loadVal} / ${OVERLOAD_THRESHOLD} (${pct}%)`;
+      if (loadFill.style) loadFill.style.width = `${pct}%`;
+      loadBar.setAttribute?.("aria-valuemax", String(OVERLOAD_THRESHOLD));
+      loadBar.setAttribute?.("aria-valuenow", String(loadVal));
+      setDisplay(loadMeter, "flex");
+    } else {
+      setDisplay(loadMeter, "none");
+    }
+
+    // Fuel remaining bar (coal_generator)
+    if (building.type === "coal_generator") {
+      const fuelTicks = Math.max(0, Math.round(building.fuelTicksRemaining ?? 0));
+      const fuelSeconds = (fuelTicks / TICKS_PER_SECOND).toFixed(1);
+      const pct = Math.max(0, Math.min(100, Math.round((fuelTicks / COAL_FUEL_TICKS) * 100)));
+      fuelValue.textContent = `${fuelTicks}t (${fuelSeconds}秒)`;
+      if (fuelFill.style) fuelFill.style.width = `${pct}%`;
+      fuelBar.setAttribute?.("aria-valuemax", String(COAL_FUEL_TICKS));
+      fuelBar.setAttribute?.("aria-valuenow", String(fuelTicks));
+      setDisplay(fuelMeter, "flex");
+    } else {
+      setDisplay(fuelMeter, "none");
+    }
+
+    // Interactive chip controls
+    if (building.type === "smelter" || building.type === "assembler") {
+      setDisplay(chipsContainer, "flex");
+      setDisplay(recipeSection, "block");
+      setDisplay(filterSection, "none");
+      setDisplay(undergroundSection, "none");
+      setDisplay(sensorAlertSection, "none");
+
+      if (building.type !== lastPopulatedRecipeType) {
+        populateRecipeChips(building.type);
       }
-      if (worldStateForRecipeCheck) {
-        const optionList = (recipeSelect as unknown as {
-          options?: ArrayLike<HTMLOptionElement>;
-          children?: ArrayLike<HTMLOptionElement>;
-        }).options ?? (recipeSelect as unknown as { children?: ArrayLike<HTMLOptionElement> }).children ?? [];
-        for (const opt of Array.from(optionList)) {
-          if (!opt.value) continue;
-          opt.disabled = !isRecipeUnlocked(worldStateForRecipeCheck, opt.value as RecipeId);
-        }
-      }
-      const desiredValue = building.recipeId ?? "";
-      if (recipeSelect.value !== desiredValue) {
-        recipeSelect.value = desiredValue;
+      for (const entry of recipeChipEntries) {
+        entry.btn.disabled = worldStateForRecipeCheck
+          ? !isRecipeUnlocked(worldStateForRecipeCheck, entry.id)
+          : false;
+        setButtonActive(entry.btn, "inspector-chip", building.recipeId === entry.id);
       }
     } else if (building.type === "filter_splitter") {
-      recipeLabel.style.display = recipeSelect.style.display = "none";
-      filterLabel.style.display = filterSelect.style.display = "block";
-      undergroundLabel.style.display = undergroundSelect.style.display = "none";
-      sensorAlertLabel.style.display = sensorAlertInfo.style.display = "none";
-      if (!filterMaterialsPopulated) {
-        populateFilterMaterials();
-        filterMaterialsPopulated = true;
+      setDisplay(chipsContainer, "flex");
+      setDisplay(recipeSection, "none");
+      setDisplay(filterSection, "block");
+      setDisplay(undergroundSection, "none");
+      setDisplay(sensorAlertSection, "none");
+
+      if (!filterChipsPopulated) {
+        populateFilterChips();
       }
-      // Set current filter material value
-      const currentFilter = building.filterMaterial ?? "";
-      if (filterSelect.value !== currentFilter) {
-        filterSelect.value = currentFilter;
+      const activeFilter = building.filterMaterial ?? null;
+      for (const entry of filterChipEntries) {
+        setButtonActive(entry.btn, "inspector-chip", entry.material === activeFilter);
       }
-      lastPopulatedType = null;
     } else if (building.type === "underground_belt") {
-      recipeLabel.style.display = recipeSelect.style.display = "none";
-      filterLabel.style.display = filterSelect.style.display = "none";
-      undergroundLabel.style.display = undergroundSelect.style.display = "block";
-      sensorAlertLabel.style.display = sensorAlertInfo.style.display = "none";
-      const desiredMode: UndergroundMode = building.undergroundMode ?? "in";
-      if (undergroundSelect.value !== desiredMode) {
-        undergroundSelect.value = desiredMode;
+      setDisplay(chipsContainer, "flex");
+      setDisplay(recipeSection, "none");
+      setDisplay(filterSection, "none");
+      setDisplay(undergroundSection, "block");
+      setDisplay(sensorAlertSection, "none");
+
+      const activeMode: UndergroundMode = building.undergroundMode ?? "in";
+      for (const entry of undergroundChipEntries) {
+        setButtonActive(entry.btn, "inspector-chip", entry.mode === activeMode);
       }
-      lastPopulatedType = null;
     } else if (building.type === "sensor" && coord) {
-      recipeLabel.style.display = recipeSelect.style.display = "none";
-      filterLabel.style.display = filterSelect.style.display = "none";
-      undergroundLabel.style.display = undergroundSelect.style.display = "none";
-      sensorAlertLabel.style.display = sensorAlertInfo.style.display = "block";
-      lastPopulatedType = null;
+      setDisplay(chipsContainer, "none");
+      setDisplay(recipeSection, "none");
+      setDisplay(filterSection, "none");
+      setDisplay(undergroundSection, "none");
+      setDisplay(sensorAlertSection, "block");
     } else {
-      recipeLabel.style.display = recipeSelect.style.display = "none";
-      filterLabel.style.display = filterSelect.style.display = "none";
-      undergroundLabel.style.display = undergroundSelect.style.display = "none";
-      sensorAlertLabel.style.display = sensorAlertInfo.style.display = "none";
-      lastPopulatedType = null;
+      setDisplay(chipsContainer, "none");
+      setDisplay(recipeSection, "none");
+      setDisplay(filterSection, "none");
+      setDisplay(undergroundSection, "none");
+      setDisplay(sensorAlertSection, "none");
     }
+
+    // Action footer buttons
+    const isHub = building.type === "hub";
+    rotateBtn.disabled = isHub;
+    eyedropBtn.disabled = isHub;
+    demolishBtn.disabled = isHub;
+    setDisplay(actionsBar, "flex");
+
+    // Repair button (shown when faulted)
+    setDisplay(repairBtn, building.faulted ? "block" : "none");
   }
 
   function update(world: WorldState, coord: { x: number; y: number } | null): void {
@@ -365,26 +896,36 @@ export function createInspector(container: HTMLElement, callbacks: InspectorCall
     worldStateForRecipeCheck = world;
     let building: BuildingState | null = null;
     let deposit: ResourceDeposit | null = null;
-    if (coord && coord.x >= 0 && coord.x < world.width && coord.y >= 0 && coord.y < world.height) {
+    if (
+      coord &&
+      coord.x >= 0 &&
+      coord.x < world.width &&
+      coord.y >= 0 &&
+      coord.y < world.height
+    ) {
       const tile = world.tiles[coord.y]?.[coord.x];
       if (tile?.buildingId) building = world.buildings[tile.buildingId] ?? null;
       if (tile?.deposit) deposit = tile.deposit;
     }
+
     updateBuildingInfo(building, coord, deposit);
-    
-    // Auto-hide panel only when neither building nor deposit is present (or coord === null)
+
     if (!coord || (!building && !deposit)) {
-      panel.style.display = "none";
+      setDisplay(panel, "none");
     } else {
-      panel.style.display = "";
+      setDisplay(panel, "");
     }
-    
-    // Update sensor alerts if sensor is selected
+
     if (building?.type === "sensor" && coord) {
       updateSensorAlerts(world, coord);
     }
   }
 
-  function destroy(): void { if (panel.parentNode) panel.parentNode.removeChild(panel); }
+  function destroy(): void {
+    if (panel.parentNode) {
+      panel.parentNode.removeChild(panel);
+    }
+  }
+
   return { update, destroy };
 }

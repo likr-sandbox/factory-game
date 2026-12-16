@@ -17,12 +17,15 @@ interface MockPointer {
   x: number;
   y: number;
   isDown: boolean;
+  downElement?: unknown;
 }
 
 function createMockScene() {
   const listeners: Record<string, Array<(p: MockPointer) => void>> = {};
-  const pointer1: MockPointer = { id: 1, x: 0, y: 0, isDown: false };
-  const pointer2: MockPointer = { id: 2, x: 0, y: 0, isDown: false };
+  const canvas = { tagName: "CANVAS" };
+  const pointer1: MockPointer = { id: 1, x: 0, y: 0, isDown: false, downElement: canvas };
+  const pointer2: MockPointer = { id: 2, x: 0, y: 0, isDown: false, downElement: canvas };
+  const pointer3: MockPointer = { id: 3, x: 0, y: 0, isDown: false, downElement: canvas };
 
   const camera = {
     zoom: 1,
@@ -35,6 +38,7 @@ function createMockScene() {
   const input = {
     pointer1,
     pointer2,
+    pointer3,
     addPointer: vi.fn(),
     on: vi.fn((event: string, fn: (p: MockPointer) => void) => {
       if (!listeners[event]) listeners[event] = [];
@@ -54,11 +58,12 @@ function createMockScene() {
   };
 
   const scene = {
+    game: { canvas },
     cameras: { main: camera },
     input,
   };
 
-  return { scene, camera, input, pointer1, pointer2, listeners };
+  return { scene, canvas, camera, input, pointer1, pointer2, pointer3, listeners };
 }
 
 describe("TouchControls", () => {
@@ -70,13 +75,14 @@ describe("TouchControls", () => {
     tc = new TouchControls();
   });
 
-  it("registers and cleanly removes all 4 pointer listeners on enable/disable", () => {
+  it("registers and cleanly removes all 5 pointer listeners on enable/disable", () => {
     tc.enable(mock.scene as unknown as Scene);
     expect(tc.getState().enabled).toBe(true);
     expect(mock.input.addPointer).toHaveBeenCalledWith(2);
     expect(mock.listeners.pointerdown).toHaveLength(1);
     expect(mock.listeners.pointermove).toHaveLength(1);
     expect(mock.listeners.pointerup).toHaveLength(1);
+    expect(mock.listeners.pointerupoutside).toHaveLength(1);
     expect(mock.listeners.pointercancel).toHaveLength(1);
 
     // Re-enabling calls disable() first so listeners do not leak
@@ -84,6 +90,7 @@ describe("TouchControls", () => {
     expect(mock.listeners.pointerdown).toHaveLength(1);
     expect(mock.listeners.pointermove).toHaveLength(1);
     expect(mock.listeners.pointerup).toHaveLength(1);
+    expect(mock.listeners.pointerupoutside).toHaveLength(1);
     expect(mock.listeners.pointercancel).toHaveLength(1);
 
     tc.disable();
@@ -91,6 +98,7 @@ describe("TouchControls", () => {
     expect(mock.listeners.pointerdown).toHaveLength(0);
     expect(mock.listeners.pointermove).toHaveLength(0);
     expect(mock.listeners.pointerup).toHaveLength(0);
+    expect(mock.listeners.pointerupoutside).toHaveLength(0);
     expect(mock.listeners.pointercancel).toHaveLength(0);
   });
 
@@ -235,5 +243,115 @@ describe("TouchControls", () => {
     mock.pointer2.x = 101;
     mock.input.emit("pointermove", mock.pointer2);
     expect(mock.camera.zoom).toBe(ZOOM_MIN);
+  });
+
+  it("excludes UI-originating pointers (downElement !== canvas) from active pointers and multi-touch", () => {
+    const onCancel = vi.fn();
+    tc.setOnCancelInteractionCallback(onCancel);
+    tc.enable(mock.scene as unknown as Scene);
+
+    const uiButton = { tagName: "BUTTON" };
+    mock.pointer1.isDown = true;
+    mock.pointer1.x = 100;
+    mock.pointer1.y = 100;
+    mock.pointer1.downElement = mock.canvas;
+    mock.input.emit("pointerdown", mock.pointer1);
+
+    // Second pointer starts on a HUD/palette button -> ignored
+    mock.pointer2.isDown = true;
+    mock.pointer2.x = 20;
+    mock.pointer2.y = 20;
+    mock.pointer2.downElement = uiButton;
+    mock.input.emit("pointerdown", mock.pointer2);
+
+    expect(tc.getCurrentPointers()).toHaveLength(1);
+    expect(tc.isMultiTouch()).toBe(false);
+    expect(tc.isMultiTouchLocked()).toBe(false);
+    expect(onCancel).not.toHaveBeenCalled();
+
+    // Moving pointers still does not trigger pinch zoom
+    mock.pointer2.x = 400;
+    mock.input.emit("pointermove", mock.pointer2);
+    expect(mock.camera.zoom).toBe(1);
+  });
+
+  it("supports >= 2 fingers using first two active canvas pointers and immediately initializes midpoints", () => {
+    tc.enable(mock.scene as unknown as Scene);
+
+    mock.pointer1.isDown = true;
+    mock.pointer1.x = 100;
+    mock.pointer1.y = 200;
+    mock.pointer2.isDown = true;
+    mock.pointer2.x = 300;
+    mock.pointer2.y = 200;
+    mock.input.emit("pointerdown", mock.pointer2);
+
+    // Both midpoints initialized immediately on multi-touch pointerdown
+    expect(tc.getState().initialMidpoint).toEqual({ x: 200, y: 200 });
+    expect(tc.getState().previousMidpoint).toEqual({ x: 200, y: 200 });
+    expect(tc.isMultiTouchLocked()).toBe(true);
+
+    // Third finger touches down -> multi-touch continues smoothly with first two pointers
+    mock.pointer3.isDown = true;
+    mock.pointer3.x = 500;
+    mock.pointer3.y = 500;
+    mock.input.emit("pointerdown", mock.pointer3);
+    expect(tc.isMultiTouch()).toBe(true);
+    expect(tc.isMultiTouchLocked()).toBe(true);
+
+    // Pinch out with first two pointers while 3rd finger rests
+    mock.pointer1.x = 0;
+    mock.pointer2.x = 400;
+    mock.input.emit("pointermove", mock.pointer2);
+    expect(mock.camera.zoom).toBe(2);
+
+    // Lifting 3rd finger keeps 2-finger multi-touch active
+    mock.pointer3.isDown = false;
+    mock.input.emit("pointerup", mock.pointer3);
+    expect(tc.isMultiTouch()).toBe(true);
+    expect(tc.isMultiTouchLocked()).toBe(true);
+  });
+
+  it("maintains isMultiTouchLocked() hysteresis until all fingers lift, pointerupoutside, pointercancel, or disable", () => {
+    const onGesture = vi.fn();
+    tc.setGestureCallback(onGesture);
+    tc.enable(mock.scene as unknown as Scene);
+
+    // 2 fingers down -> locked
+    mock.pointer1.isDown = true;
+    mock.pointer1.x = 100;
+    mock.pointer1.y = 100;
+    mock.pointer2.isDown = true;
+    mock.pointer2.x = 200;
+    mock.pointer2.y = 100;
+    mock.input.emit("pointerdown", mock.pointer2);
+    expect(tc.isMultiTouch()).toBe(true);
+    expect(tc.isMultiTouchLocked()).toBe(true);
+
+    // Lift one finger -> isMultiTouch() is false, but isMultiTouchLocked() stays true
+    mock.pointer2.isDown = false;
+    mock.input.emit("pointerup", mock.pointer2);
+    expect(tc.isMultiTouch()).toBe(false);
+    expect(tc.isMultiTouchLocked()).toBe(true);
+
+    // Moving remaining finger while locked must not emit single-finger pan/tap
+    onGesture.mockClear();
+    mock.pointer1.x = 150;
+    mock.input.emit("pointermove", mock.pointer1);
+    expect(onGesture).not.toHaveBeenCalled();
+
+    // Lift final finger outside canvas (pointerupoutside) -> clears lock without firing tap
+    mock.pointer1.isDown = false;
+    mock.input.emit("pointerupoutside", mock.pointer1);
+    expect(tc.isMultiTouchLocked()).toBe(false);
+    expect(onGesture).not.toHaveBeenCalled();
+
+    // Verify disable() also clears multiTouchLock
+    mock.pointer1.isDown = true;
+    mock.pointer2.isDown = true;
+    mock.input.emit("pointerdown", mock.pointer2);
+    expect(tc.isMultiTouchLocked()).toBe(true);
+    tc.disable();
+    expect(tc.isMultiTouchLocked()).toBe(false);
   });
 });

@@ -1,8 +1,8 @@
 // Main game entry point - connects simulation, UI, and Phaser rendering
 import "./style.css";
 import * as Phaser from "phaser";
-import { createWorld } from "./sim/world";
-import { unlockTechAction, repairAllBuildings } from "./sim/actions";
+import { createWorld, isHubTile } from "./sim/world";
+import { unlockTechAction, repairAllBuildings, setRecipe, rotateBuilding, removeArea } from "./sim/actions";
 import { isBuildingUnlocked } from "./sim/progression";
 import type { WorldState, ActionResult, AnyTechId } from "./sim/types";
 import { stepTick } from "./sim/engine";
@@ -17,11 +17,10 @@ import {
   flipCornerFirst,
   eyedropAt,
 } from "./game/input";
-import { setRecipe } from "./sim/actions";
 import { RECIPE_CATALOG } from "./sim/catalog";
 import { isRecipeUnlocked } from "./sim/progression";
 import { getFactorySummary } from "./sim/query";
-import { isMuted, toggleMute } from "./game/audio";
+import { isMuted, toggleMute, playSfx } from "./game/audio";
 import { mountHud, type HudHandle } from "./ui/hud";
 import { mountPaletteBar, type PaletteBarHandle } from "./ui/paletteBar";
 import { createInspector, type InspectorHandle } from "./ui/inspector";
@@ -227,6 +226,17 @@ export function getTickAccumulatorMs(): number {
 }
 
 /**
+ * Compute sub-tick interpolation alpha in [0, 0.999] for smooth 60 FPS belt item rendering.
+ * Returns 0 when simulation is paused (simulationSpeed <= 0).
+ */
+export function getSubTickAlpha(): number {
+  if (simulationSpeed <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.min(0.999, tickAccumulatorMs / BASE_TICK_INTERVAL_MS));
+}
+
+/**
  * Reset simulation state to initial world
  * @param world - Optional world state to reset to (defaults to new world)
  */
@@ -298,14 +308,23 @@ export function initGame(doc: Document = globalThis.document as Document): void 
   // This prevents mountPaletteBar's innerHTML="" from detaching inspectorContainer
   const paletteBarContainer = doc.createElement("div");
   paletteBarContainer.className = "palette-bar-slot";
-  // Use responsive flex styling: flex:1 1 auto allows growth/shrink without forcing wrapping, align-items/center for proper layout
-  paletteBarContainer.style.cssText = "flex:1 1 auto;min-width:0;width:100%;display:flex;align-items:center;gap:6px;overflow-x:auto;";
   paletteContainer.insertBefore(paletteBarContainer, inspectorContainer);
 
   // Attempt startup restore from localStorage before binding scene
   const restoredWorld = loadWorldFromStorage(getSafeLocalStorage());
   if (restoredWorld) {
     resetSimulationState(restoredWorld);
+  }
+
+  // On coarse-pointer touch devices, start in neutral inspect mode so 1-finger pan works immediately
+  const isCoarsePointer =
+    typeof globalThis.window !== "undefined" &&
+    typeof globalThis.window.matchMedia === "function" &&
+    globalThis.window.matchMedia("(pointer: coarse)")?.matches === true;
+  if (isCoarsePointer) {
+    inputState.mode = "inspect";
+    inputState.selectedBuilding = null;
+    inputState.touchDragEnabled = false;
   }
 
   // Create scene instance (shared between main loop and Phaser)
@@ -315,6 +334,8 @@ export function initGame(doc: Document = globalThis.document as Document): void 
   scene.setContext(activeWorld, inputState);
 
   let autosaveAccumulatorMs = 0;
+  let lastNonZeroSpeed = 1;
+  let hideAiActionBanner: (() => void) | null = null;
 
   const resetTransientInputState = (): void => {
     inputState.inspectedCoord = null;
@@ -328,19 +349,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     inputState.selectedFilter = null;
     inputState.selectedUndergroundMode = null;
     inputState.eyedropPending = false;
-  };
-
-  const resetSpeedButtonsTo1x = (): void => {
-    const speedBtns = hudContainer.querySelectorAll?.(".speed-btn");
-    if (speedBtns) {
-      speedBtns.forEach((btn, idx) => {
-        const btnEl = btn as HTMLElement;
-        btnEl.classList?.remove?.("active");
-        if (idx === 1) {
-          btnEl.classList?.add?.("active");
-        }
-      });
-    }
+    inputState.touchDragEnabled = false;
   };
 
   const refreshHudBestSpm = (): void => {
@@ -369,8 +378,15 @@ export function initGame(doc: Document = globalThis.document as Document): void 
 
   // Mount UI components
   hud = mountHud(hudContainer, {
-    onSpeedChange: (speed) => setSimulationSpeed(speed),
-    onPausedToggle: (paused) => setSimulationSpeed(paused ? 0 : 1),
+    onSpeedChange: (speed) => {
+      setSimulationSpeed(speed);
+      if (speed > 0) {
+        lastNonZeroSpeed = speed;
+      }
+    },
+    onPausedToggle: (paused) => {
+      setSimulationSpeed(paused ? 0 : lastNonZeroSpeed);
+    },
     onUnlockTech: (techId) => {
       const result = unlockTechAction(activeWorld, techId as AnyTechId);
       if (result.success) {
@@ -383,10 +399,12 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     onResetWorld: (seed) => {
       const newWorld = createWorld(seed);
       resetSimulationState(newWorld);
+      lastNonZeroSpeed = 1;
       autosaveAccumulatorMs = 0;
       resetTransientInputState();
+      hideAiActionBanner?.();
       paletteBar?.setFeedback(null);
-      resetSpeedButtonsTo1x();
+      hud?.setSpeed?.(1);
       saveWorldToStorage(activeWorld, getSafeLocalStorage());
       scene?.setContext(activeWorld, inputState);
       scene?.renderTerrainTilemap();
@@ -413,9 +431,9 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     onSaveNow: () => {
       const saved = saveWorldToStorage(activeWorld, getSafeLocalStorage());
       if (saved) {
-        paletteBar?.setFeedback("セーブしました");
+        paletteBar?.setFeedback("セーブしました", "success");
       } else {
-        paletteBar?.setFeedback("セーブに失敗しました");
+        paletteBar?.setFeedback("セーブに失敗しました", "error");
       }
     },
     onExportSave: () => {
@@ -447,28 +465,30 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         if (blob && UrlObj && typeof UrlObj.revokeObjectURL === "function") {
           UrlObj.revokeObjectURL(url);
         }
-        paletteBar?.setFeedback("JSON を書き出しました");
+        paletteBar?.setFeedback("JSON を書き出しました", "success");
       } catch {
-        paletteBar?.setFeedback("JSON の書き出しに失敗しました");
+        paletteBar?.setFeedback("JSON の書き出しに失敗しました", "error");
       }
     },
     onImportSave: (json) => {
       const res = deserializeWorld(json);
       if (!res.success) {
-        paletteBar?.setFeedback(formatActionErrorJa("INVALID_SAVE"));
+        paletteBar?.setFeedback(formatActionErrorJa("INVALID_SAVE"), "error");
         return;
       }
       resetSimulationState(res.world);
+      lastNonZeroSpeed = 1;
       autosaveAccumulatorMs = 0;
       resetTransientInputState();
-      resetSpeedButtonsTo1x();
+      hideAiActionBanner?.();
+      hud?.setSpeed?.(1);
       saveWorldToStorage(activeWorld, getSafeLocalStorage());
       scene?.setContext(activeWorld, inputState);
       scene?.renderTerrainTilemap();
       syncUi({ syncScene: true, syncMinimap: true });
       refreshHudBestSpm();
       scene?.centerCameraOnHub();
-      paletteBar?.setFeedback("セーブデータを読み込みました");
+      paletteBar?.setFeedback("セーブデータを読み込みました", "success");
     },
   });
   refreshHudBestSpm();
@@ -476,9 +496,26 @@ export function initGame(doc: Document = globalThis.document as Document): void 
   // Mount palette bar into dedicated container (not paletteContainer directly)
   paletteBar = mountPaletteBar(paletteBarContainer, {
     onBuildingSelect: (building) => {
+      if (inputState.mode === "place" && inputState.selectedBuilding === building) {
+        scene?.resetToNeutralInspect?.();
+        inputState.mode = "inspect";
+        inputState.selectedBuilding = null;
+        inputState.eyedropPending = false;
+        inputState.touchDragEnabled = false;
+        inputState.inspectedCoord = null;
+        scene?.getModeOverlay?.()?.setMode("inspect");
+        scene?.getModeOverlay?.()?.setSelectedTile(null, null);
+        paletteBar?.sync(activeWorld, inputState);
+        inspector?.update(activeWorld, null);
+        paletteBar?.setFeedback(null);
+        return;
+      }
       inputState.selectedBuilding = building;
       inputState.mode = "place";
       inputState.eyedropPending = false;
+      if (building !== "belt") {
+        inputState.touchDragEnabled = false;
+      }
       // Preserve selectedRecipe if it belongs to the selected smelter/assembler and is unlocked
       if (building === "smelter" || building === "assembler") {
         const current = inputState.selectedRecipe;
@@ -504,12 +541,14 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     },
     onDemolish: () => {
       inputState.eyedropPending = false;
+      inputState.touchDragEnabled = false;
       inputState.mode = "demolish";
       paletteBar?.sync(activeWorld, inputState);
       paletteBar?.setFeedback(null);
     },
     onInspectToggle: () => {
       inputState.eyedropPending = false;
+      inputState.touchDragEnabled = false;
       inputState.mode = inputState.mode === "inspect" ? "place" : "inspect";
       paletteBar?.sync(activeWorld, inputState);
       paletteBar?.setFeedback(null);
@@ -520,6 +559,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     },
     onPanMode: () => {
       inputState.eyedropPending = false;
+      inputState.touchDragEnabled = false;
       inputState.mode = "pan";
       paletteBar?.sync(activeWorld, inputState);
     },
@@ -552,12 +592,12 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         } else {
           inputState.eyedropPending = true;
           inputState.mode = "inspect";
-          paletteBar?.setFeedback("コピーする建物をクリック/タップしてください");
+          paletteBar?.setFeedback("コピーする建物をクリック/タップしてください", "info");
         }
       } else {
         inputState.eyedropPending = true;
         inputState.mode = "inspect";
-        paletteBar?.setFeedback("コピーする建物をクリック/タップしてください");
+        paletteBar?.setFeedback("コピーする建物をクリック/タップしてください", "info");
       }
       paletteBar?.sync(activeWorld, inputState);
     },
@@ -567,6 +607,23 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         hud?.setXRayActive?.(enabled);
         paletteBar?.setXRayActive?.(enabled);
       }
+    },
+    onToggleTouchDrag: () => {
+      inputState.touchDragEnabled = !inputState.touchDragEnabled;
+      paletteBar?.sync(activeWorld, inputState);
+    },
+    onCancelMode: () => {
+      scene?.resetToNeutralInspect?.();
+      inputState.mode = "inspect";
+      inputState.selectedBuilding = null;
+      inputState.eyedropPending = false;
+      inputState.touchDragEnabled = false;
+      inputState.inspectedCoord = null;
+      scene?.getModeOverlay?.()?.setMode("inspect");
+      scene?.getModeOverlay?.()?.setSelectedTile(null, null);
+      paletteBar?.sync(activeWorld, inputState);
+      inspector?.update(activeWorld, null);
+      paletteBar?.setFeedback(null);
     },
   });
 
@@ -607,6 +664,49 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       }
       syncUi({ syncScene: true });
     },
+    onRotate: (x, y) => {
+      const result = rotateBuilding(activeWorld, { x, y });
+      if (!result.success) {
+        paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
+      } else {
+        playSfx("rotate");
+        paletteBar?.setFeedback(null);
+      }
+      syncUi({ syncScene: true });
+    },
+    onEyedrop: (x, y) => {
+      const ok = eyedropAt(activeWorld, inputState, x, y);
+      if (ok) {
+        scene?.getModeOverlay?.()?.setMode(inputState.mode);
+        scene?.getModeOverlay?.()?.setSelectedTile(null, null);
+        paletteBar?.setFeedback(null);
+      } else {
+        paletteBar?.setFeedback(formatActionErrorJa("NO_BUILDING"));
+      }
+      syncUi({ syncScene: true });
+    },
+    onDemolish: (x, y) => {
+      if (isHubTile(activeWorld, x, y)) {
+        paletteBar?.setFeedback(formatActionErrorJa("HUB_PROTECTED"));
+        syncUi({ syncScene: true });
+        return;
+      }
+      const result = removeArea(activeWorld, { x, y, width: 1, height: 1 });
+      if (!result.success) {
+        paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
+      } else {
+        const removedCount = Number(
+          (result.changes as { removedCount?: number } | undefined)?.removedCount ?? 0
+        );
+        if (removedCount > 0) {
+          playSfx("demolish");
+          inputState.inspectedCoord = null;
+          scene?.getModeOverlay?.()?.setSelectedTile(null, null);
+        }
+        paletteBar?.setFeedback(null);
+      }
+      syncUi({ syncScene: true, syncMinimap: true });
+    },
     onClose: () => {
       inputState.inspectedCoord = null;
       inspector?.update(activeWorld, null);
@@ -633,17 +733,80 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     });
   }
 
+  // AI action cyan jump banner (created lazily inside #game-container on WebMCP mutations)
+  let aiBannerEl: HTMLElement | null = null;
+  let aiBannerTextEl: HTMLElement | null = null;
+  let aiBannerTimer: ReturnType<typeof setTimeout> | null = null;
+  let aiBannerTarget: { x: number; y: number } = { x: 31, y: 31 };
+
+  hideAiActionBanner = (): void => {
+    if (aiBannerTimer !== null) {
+      clearTimeout(aiBannerTimer);
+      aiBannerTimer = null;
+    }
+    if (!aiBannerEl) return;
+    aiBannerEl.className = "ai-action-banner";
+    aiBannerEl.classList?.remove?.("visible");
+    aiBannerEl.setAttribute?.("data-visible", "false");
+  };
+
+  const showAiActionBanner = (label: string, cx: number, cy: number): void => {
+    if (!gameContainer || typeof doc.createElement !== "function") return;
+    if (!aiBannerEl) {
+      const banner = doc.createElement("div");
+      banner.className = "ai-action-banner";
+      banner.setAttribute?.("data-visible", "false");
+      const textSpan = doc.createElement("span");
+      textSpan.className = "ai-action-banner-text";
+      const jumpBtn = doc.createElement("button");
+      jumpBtn.className = "ai-action-jump-btn";
+      jumpBtn.textContent = "現場へ移動";
+      jumpBtn.addEventListener?.("click", () => {
+        scene?.centerCameraOnTile(aiBannerTarget.x, aiBannerTarget.y);
+      });
+      banner.appendChild?.(textSpan);
+      banner.appendChild?.(jumpBtn);
+      gameContainer.appendChild?.(banner);
+      aiBannerEl = banner;
+      aiBannerTextEl = textSpan;
+    }
+
+    aiBannerTarget = { x: cx, y: cy };
+    if (aiBannerTextEl) {
+      aiBannerTextEl.textContent = label;
+    }
+    aiBannerEl.className = "ai-action-banner visible";
+    aiBannerEl.classList?.add?.("visible");
+    aiBannerEl.setAttribute?.("data-visible", "true");
+
+    if (aiBannerTimer !== null) {
+      clearTimeout(aiBannerTimer);
+    }
+    aiBannerTimer = setTimeout(() => {
+      hideAiActionBanner?.();
+    }, 3500);
+  };
+
   // Register WebMCP tools and mount panel
   webmcpHandle = registerFactoryWebMcpTools({
     getWorld: () => activeWorld,
     onWorldMutated: () => {
+      scene?.markNextSyncEffectSource?.("ai");
       syncUi({ syncScene: true, syncMinimap: true });
     },
     onToolExecuted: (entry: ToolCallLogEntry) => {
       if (!entry.success) return;
+      if (hasDemolitionInToolEntry(entry)) {
+        playSfx("demolish");
+      }
       const bounds = computeWebMcpHighlightBounds(entry.toolName, entry.input);
       if (bounds) {
         scene?.highlightWebMcpTarget?.(bounds.x, bounds.y, bounds.width, bounds.height);
+        if (AI_BANNER_MUTATION_TOOLS.has(entry.toolName)) {
+          const cx = Math.floor(bounds.x + bounds.width / 2);
+          const cy = Math.floor(bounds.y + bounds.height / 2);
+          showAiActionBanner(formatAiActionBannerLabel(entry.toolName, cx, cy), cx, cy);
+        }
       }
     },
     env: { document: doc as unknown as { modelContext?: ModelContextLike }, navigator: (globalThis as unknown as { navigator?: { modelContext?: ModelContextLike } }).navigator },
@@ -656,37 +819,42 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     onCopySummary: () => JSON.stringify(getFactorySummary(activeWorld), null, 2),
   });
 
-  // Create camera controls container inside gameContainer
+  // Create camera controls container inside gameContainer (styled via #camera-controls in src/style.css)
   const cameraControlsContainer = doc.createElement("div");
   cameraControlsContainer.id = "camera-controls";
-  cameraControlsContainer.style.cssText = "position:absolute;top:10px;left:10px;z-index:50;display:flex;gap:4px;";
   gameContainer?.appendChild(cameraControlsContainer);
-  
+
   // Zoom in button
   const zoomInBtn = doc.createElement("button");
+  zoomInBtn.type = "button";
   zoomInBtn.textContent = "+";
   zoomInBtn.id = "camera-zoom-in";
-  zoomInBtn.style.cssText = "width:40px;height:40px;font-size:20px;background:rgba(22,33,62,0.9);color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;";
+  zoomInBtn.title = "ズームイン";
+  zoomInBtn.setAttribute?.("aria-label", "ズームイン");
   zoomInBtn.addEventListener("click", () => {
     scene?.zoomBy(0.25);
   });
   cameraControlsContainer.appendChild(zoomInBtn);
-  
+
   // Zoom out button
   const zoomOutBtn = doc.createElement("button");
+  zoomOutBtn.type = "button";
   zoomOutBtn.textContent = "-";
   zoomOutBtn.id = "camera-zoom-out";
-  zoomOutBtn.style.cssText = "width:40px;height:40px;font-size:20px;background:rgba(22,33,62,0.9);color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;";
+  zoomOutBtn.title = "ズームアウト";
+  zoomOutBtn.setAttribute?.("aria-label", "ズームアウト");
   zoomOutBtn.addEventListener("click", () => {
     scene?.zoomBy(-0.25);
   });
   cameraControlsContainer.appendChild(zoomOutBtn);
-  
+
   // Center hub button
   const centerHubBtn = doc.createElement("button");
+  centerHubBtn.type = "button";
   centerHubBtn.textContent = "⌂";
   centerHubBtn.id = "camera-center-hub";
-  centerHubBtn.style.cssText = "width:40px;height:40px;font-size:18px;background:rgba(22,33,62,0.9);color:#eaeaea;border:2px solid #4a4a6a;border-radius:4px;cursor:pointer;";
+  centerHubBtn.title = "ハブへ移動";
+  centerHubBtn.setAttribute?.("aria-label", "ハブへ移動");
   centerHubBtn.addEventListener("click", () => {
     scene?.centerCameraOnHub();
   });
@@ -778,6 +946,20 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       const errorCode = (err as { code?: string })?.code;
       paletteBar?.setFeedback(formatActionErrorJa(errorCode));
     });
+
+    // Subscribe to Space pause toggle shortcut
+    scene.events.on("togglePause", () => {
+      const current = getSimulationSpeed();
+      if (current > 0) {
+        lastNonZeroSpeed = current;
+        setSimulationSpeed(0);
+        hud?.setSpeed?.(0);
+      } else {
+        const next = lastNonZeroSpeed > 0 ? lastNonZeroSpeed : 1;
+        setSimulationSpeed(next);
+        hud?.setSpeed?.(next);
+      }
+    });
   };
 
   if (typeof scene?.events?.on === "function") {
@@ -834,7 +1016,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
 
     // Update rendering per-frame
     if (scene) {
-      scene.syncWorld(activeWorld);
+      scene.syncWorld(activeWorld, getSubTickAlpha());
     }
 
     // Throttle DOM UI updates to 10 Hz during passive playback
@@ -913,6 +1095,43 @@ export function formatActionErrorJa(code?: string): string {
       return "セーブデータの形式が不正です";
     default:
       return "操作に失敗しました";
+  }
+}
+
+const AI_BANNER_MUTATION_TOOLS: ReadonlySet<string> = new Set([
+  "place_building",
+  "place_belt_line",
+  "remove_area",
+  "set_recipe",
+  "rotate_building",
+  "batch_actions",
+]);
+
+function hasDemolitionInToolEntry(entry: ToolCallLogEntry): boolean {
+  if (typeof entry.resultSummary !== "string") return false;
+  const matches = entry.resultSummary.matchAll(/"removedCount"\s*:\s*(\d+)/g);
+  for (const m of matches) {
+    if (Number(m[1]) > 0) return true;
+  }
+  return false;
+}
+
+function formatAiActionBannerLabel(toolName: string, cx: number, cy: number): string {
+  switch (toolName) {
+    case "place_building":
+      return `AI: 建設 (${cx}, ${cy})`;
+    case "place_belt_line":
+      return `AI: ベルト敷設 (${cx}, ${cy})`;
+    case "remove_area":
+      return `AI: 撤去 (${cx}, ${cy})`;
+    case "set_recipe":
+      return `AI: 設定変更 (${cx}, ${cy})`;
+    case "rotate_building":
+      return `AI: 回転 (${cx}, ${cy})`;
+    case "batch_actions":
+      return `AI: 一括操作 (${cx}, ${cy})`;
+    default:
+      return `AI: ${toolName} (${cx}, ${cy})`;
   }
 }
 

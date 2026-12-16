@@ -176,7 +176,7 @@ function drawStraightBelt(
   drawIsoChevron(ctx, CX, CY, dir, BELT_CHEVRON, zTop, fPrimary, 0.13);
 }
 
-interface CurveSample {
+export interface CurveSample {
   f: number;
   r: number;
   tf: number;
@@ -185,7 +185,7 @@ interface CurveSample {
   nr: number;
 }
 
-function sampleBeltBezier(curve: "curve_left" | "curve_right", t: number): CurveSample {
+export function sampleBeltBezier(curve: "curve_left" | "curve_right", t: number): CurveSample {
   const rStart = curve === "curve_left" ? -0.5 : 0.5;
   const p0 = { f: 0, r: rStart };
   const p1 = { f: 0, r: 0 };

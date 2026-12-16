@@ -1,7 +1,14 @@
 // Unit tests for collapsible tutorial mission guide card
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { mountTutorialCard } from "../../src/ui/tutorialCard";
+import {
+  createMaterialIconCanvas,
+  createBuildingIconCanvas,
+  getBuildingDisplayName,
+} from "../../src/ui/iconHelpers";
 import { createWorld } from "../../src/sim/world";
+import { QUEST_DURATION_TICKS } from "../../src/sim/quests";
+import { TICKS_PER_MINUTE } from "../../src/sim/constants";
 
 class MockElement {
   public children: MockElement[] = [];
@@ -174,5 +181,123 @@ describe("mountTutorialCard", () => {
     handle.setCollapsed(false);
     expect(bodyEl.style.display).toBe("");
     handle.destroy();
+  });
+
+  it("renders integrated active delivery quests inside .tutorial-quests-section with 16x16 icon, progress bar, remaining minutes, and RP reward", () => {
+    const handle = mountTutorialCard(container as unknown as HTMLElement);
+    const card = container.querySelector(".tutorial-card")!;
+    const questsSection = card.querySelector(".tutorial-quests-section")!;
+    const emptyEl = card.querySelector(".tutorial-quests-empty")!;
+
+    const world = createWorld(42);
+    world.tutorialPhase = 1;
+    world.tick = TICKS_PER_MINUTE * 2 + 10; // ~8 minutes remaining out of 10
+    world.activeQuests = [
+      {
+        questId: "quest_0",
+        stepIndex: 0,
+        progress: { iron_plate: 5 },
+        startedAtTick: 0,
+        questCatalogId: "iron_plate",
+        targets: { iron_plate: 20 },
+        rewardPoints: 30,
+      } as unknown as NonNullable<typeof world.activeQuests>[number],
+    ];
+
+    handle.update(world);
+
+    expect(questsSection.getAttribute("data-has-quests")).toBe("true");
+    expect(emptyEl.style.display).toBe("none");
+
+    const rows = card.querySelectorAll(".quest-row");
+    expect(rows).toHaveLength(1);
+    const row = rows[0]!;
+    expect(row.getAttribute("data-quest-id")).toBe("quest_0");
+    expect(row.getAttribute("data-material")).toBe("iron_plate");
+
+    const icon = row.querySelector(".quest-icon") as unknown as { width: number; height: number; tagName: string };
+    expect(icon).toBeTruthy();
+    expect(icon.tagName).toBe("CANVAS");
+    expect(icon.width).toBe(16);
+    expect(icon.height).toBe(16);
+
+    expect(row.querySelector(".quest-material-name")!.textContent).toBe("鉄板");
+    expect(row.querySelector(".quest-count")!.textContent).toBe("5/20");
+
+    const fill = row.querySelector(".quest-progress-fill")!;
+    expect(fill.style.width).toBe("25%");
+
+    const expectedMinutes = Math.ceil((QUEST_DURATION_TICKS - world.tick) / TICKS_PER_MINUTE);
+    expect(row.querySelector(".quest-time")!.textContent).toBe(`残り${expectedMinutes}分`);
+    expect(row.querySelector(".quest-reward")!.textContent).toBe("+30 RP");
+
+    // Clearing active quests restores empty state
+    world.activeQuests = [];
+    handle.update(world);
+    expect(questsSection.getAttribute("data-has-quests")).toBe("false");
+    expect(emptyEl.style.display).toBe("");
+    expect(card.querySelectorAll(".quest-row")).toHaveLength(0);
+
+    handle.destroy();
+  });
+});
+
+describe("iconHelpers Node stub safety", () => {
+  it("creates material & building canvases safely without getContext and resolves catalog display names", () => {
+    const doc = new MockDocument() as unknown as Document;
+
+    const matCanvas = createMaterialIconCanvas(doc, "iron_gear");
+    expect((matCanvas as unknown as { width: number }).width).toBe(16);
+    expect((matCanvas as unknown as { height: number }).height).toBe(16);
+
+    const bldCanvas = createBuildingIconCanvas(doc, "hub", "E");
+    expect((bldCanvas as unknown as { width: number }).width).toBe(32);
+    expect((bldCanvas as unknown as { height: number }).height).toBe(32);
+
+    expect(getBuildingDisplayName("filter_splitter")).toBe("フィルター分配機");
+    expect(getBuildingDisplayName("hub")).toBe("中枢納品ハブ");
+  });
+
+  it("scales hub 0.25x and non-hub 0.5x cleanly when 2d context is available", () => {
+    const scaleMock = vi.fn();
+    const clearRectMock = vi.fn();
+    const fillRectMock = vi.fn();
+    const stubCtx = {
+      canvas: { width: 32, height: 32 },
+      save: vi.fn(),
+      restore: vi.fn(),
+      scale: scaleMock,
+      clearRect: clearRectMock,
+      fillRect: fillRectMock,
+      beginPath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      closePath: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      arc: vi.fn(),
+      fillStyle: "",
+      strokeStyle: "",
+      lineWidth: 1,
+    };
+    const stubDoc = {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        style: {},
+        getContext: () => stubCtx,
+      }),
+    } as unknown as Document;
+
+    createMaterialIconCanvas(stubDoc, "iron_plate", 16);
+    expect(fillRectMock).toHaveBeenCalled();
+
+    scaleMock.mockClear();
+    createBuildingIconCanvas(stubDoc, "hub", "E", 32);
+    expect(scaleMock).toHaveBeenCalledWith(0.25, 0.25);
+
+    scaleMock.mockClear();
+    createBuildingIconCanvas(stubDoc, "miner", "E", 32);
+    expect(scaleMock).toHaveBeenCalledWith(0.5, 0.5);
   });
 });

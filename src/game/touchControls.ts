@@ -44,7 +44,9 @@ export class TouchControls {
   private boundPointerDown: ((pointer: Phaser.Input.Pointer) => void) | null = null;
   private boundPointerMove: ((pointer: Phaser.Input.Pointer) => void) | null = null;
   private boundPointerUp: ((pointer: Phaser.Input.Pointer) => void) | null = null;
+  private boundPointerUpOutside: ((pointer: Phaser.Input.Pointer) => void) | null = null;
   private boundPointerCancel: ((pointer: Phaser.Input.Pointer) => void) | null = null;
+  private multiTouchLock = false;
 
   constructor(scene: Scene | null = null) {
     this.scene = scene;
@@ -91,12 +93,14 @@ export class TouchControls {
     this.boundPointerDown = this.handlePointerDown.bind(this);
     this.boundPointerMove = this.handlePointerMove.bind(this);
     this.boundPointerUp = this.handlePointerUp.bind(this);
+    this.boundPointerUpOutside = this.handlePointerUp.bind(this);
     this.boundPointerCancel = this.handlePointerCancel.bind(this);
 
     // Set up touch event handlers
     scene.input.on("pointerdown", this.boundPointerDown);
     scene.input.on("pointermove", this.boundPointerMove);
     scene.input.on("pointerup", this.boundPointerUp);
+    scene.input.on("pointerupoutside", this.boundPointerUpOutside);
     scene.input.on("pointercancel", this.boundPointerCancel);
   }
 
@@ -111,13 +115,16 @@ export class TouchControls {
       if (this.boundPointerDown) input.off?.("pointerdown", this.boundPointerDown);
       if (this.boundPointerMove) input.off?.("pointermove", this.boundPointerMove);
       if (this.boundPointerUp) input.off?.("pointerup", this.boundPointerUp);
+      if (this.boundPointerUpOutside) input.off?.("pointerupoutside", this.boundPointerUpOutside);
       if (this.boundPointerCancel) input.off?.("pointercancel", this.boundPointerCancel);
     }
 
     this.boundPointerDown = null;
     this.boundPointerMove = null;
     this.boundPointerUp = null;
+    this.boundPointerUpOutside = null;
     this.boundPointerCancel = null;
+    this.multiTouchLock = false;
     this.state = this.createInitialState();
     this.scene = null;
   }
@@ -163,19 +170,23 @@ export class TouchControls {
   }
 
   /**
-   * Get all active touch pointers
+   * Get all active touch pointers originating on the game canvas
    */
   private getActivePointers(): TouchPoint[] {
     if (!this.scene?.input) return [];
-    
+
     const input = this.scene.input;
+    const canvas = this.scene?.game?.canvas;
     const active: TouchPoint[] = [];
-    
+
     // Check up to 10 possible pointers (Phaser supports multiple pointers via addPointer)
     for (let i = 1; i <= 10; i++) {
       const pointerKey = `pointer${i}` as keyof typeof input;
-      const pointer = input[pointerKey] as Phaser.Input.Pointer | undefined;
+      const pointer = input[pointerKey] as (Phaser.Input.Pointer & { downElement?: unknown }) | undefined;
       if (pointer && pointer.isDown && pointer.id !== undefined) {
+        if (canvas && pointer.downElement && pointer.downElement !== canvas) {
+          continue;
+        }
         active.push({
           pointerId: pointer.id,
           x: pointer.x,
@@ -183,7 +194,7 @@ export class TouchControls {
         });
       }
     }
-    
+
     return active;
   }
 
@@ -193,18 +204,27 @@ export class TouchControls {
   private handlePointerDown(pointer: Phaser.Input.Pointer): void {
     if (!this.state.enabled || pointer.id === undefined || pointer.id === null) return;
 
+    const canvas = this.scene?.game?.canvas;
+    const pointerWithElement = pointer as Phaser.Input.Pointer & { downElement?: unknown };
+    if (canvas && pointerWithElement.downElement && pointerWithElement.downElement !== canvas) {
+      return;
+    }
+
     const pointers = this.getActivePointers();
 
-    if (pointers.length === 2) {
-      // Two-finger gesture detected - cancel any ongoing single-finger interaction
+    if (pointers.length >= 2) {
+      this.multiTouchLock = true;
+
+      // Multi-touch gesture detected - cancel any ongoing single-finger interaction
       if (this.onCancelInteractionCallback) {
         this.onCancelInteractionCallback();
       }
 
-      // Initialize pinch zoom or two-finger pan
+      // Initialize pinch zoom or two-finger pan using the first two active canvas pointers
       const p1 = pointers[0];
       const p2 = pointers[1];
       if (!p1 || !p2) return;
+      const mid = this.calculateMidpoint(p1, p2);
       this.state.primaryPointerId = p1.pointerId;
       this.state.secondaryPointerId = p2.pointerId;
       this.state.initialDistance = this.calculateDistance(p1, p2);
@@ -213,9 +233,9 @@ export class TouchControls {
       this.state.dragStartPos = null;
       this.state.tapStartTime = null;
       this.state.tapStartPosition = null;
-      this.state.initialMidpoint = null;
-      this.state.previousMidpoint = null;
-    } else if (pointers.length === 1) {
+      this.state.initialMidpoint = mid;
+      this.state.previousMidpoint = mid;
+    } else if (pointers.length === 1 && !this.multiTouchLock) {
       // Single finger - start tracking for potential tap or drag
       const p = pointers[0]!;
       this.state.primaryPointerId = p.pointerId;
@@ -241,21 +261,21 @@ export class TouchControls {
     const camera = this.scene?.cameras?.main;
     if (!camera) return;
 
-    if (pointers.length === 2 && 
-        this.state.primaryPointerId !== null && 
+    if (pointers.length >= 2 &&
+        this.state.primaryPointerId !== null &&
         this.state.secondaryPointerId !== null &&
         this.state.initialDistance !== null &&
         this.state.initialZoom !== null) {
       if (!this.state.initialDistance || this.state.initialDistance <= 0) return;
 
-      // Two-finger gesture - pinch zoom or pan
+      // Multi-touch gesture - pinch zoom or pan using the first two active canvas pointers
       const p1 = pointers[0];
       const p2 = pointers[1];
       if (!p1 || !p2) return;
       const currentDistance = this.calculateDistance(p1, p2);
       const midpoint = this.calculateMidpoint(p1, p2);
 
-      // Initialize initialMidpoint on first frame of two-finger gesture
+      // Ensure initialMidpoint is populated
       if (this.state.initialMidpoint === null) {
         this.state.initialMidpoint = midpoint;
       }
@@ -290,7 +310,7 @@ export class TouchControls {
         camera.scrollY -= panDy / newZoom;
       }
       this.state.previousMidpoint = midpoint;
-    } else if (pointers.length === 1 && this.state.primaryPointerId !== null) {
+    } else if (pointers.length === 1 && this.state.primaryPointerId !== null && !this.multiTouchLock) {
       // Single finger - track movement for tap/drag detection
       const p = pointers[0]!;
       
@@ -325,8 +345,23 @@ export class TouchControls {
 
     const pointers = this.getActivePointers();
 
-    if (pointers.length === 1) {
+    if (pointers.length >= 2) {
+      // Still 2+ fingers down (e.g. 3rd finger lifted) - keep multi-touch active
+      const p1 = pointers[0]!;
+      const p2 = pointers[1]!;
+      if (this.state.primaryPointerId !== p1.pointerId || this.state.secondaryPointerId !== p2.pointerId) {
+        this.state.primaryPointerId = p1.pointerId;
+        this.state.secondaryPointerId = p2.pointerId;
+        this.state.initialDistance = this.calculateDistance(p1, p2);
+        this.state.initialZoom = this.scene?.cameras?.main?.zoom ?? 1;
+        const mid = this.calculateMidpoint(p1, p2);
+        this.state.initialMidpoint = mid;
+        this.state.previousMidpoint = mid;
+        this.state.lastPrimaryPos = { x: p1.x, y: p1.y };
+      }
+    } else if (pointers.length === 1) {
       // One finger still down - update primary and clear two-finger gesture state
+      // Note: multiTouchLock remains true until all fingers are lifted
       const p = pointers[0]!;
       this.state.primaryPointerId = p.pointerId;
       this.state.secondaryPointerId = null;
@@ -336,8 +371,8 @@ export class TouchControls {
       this.state.previousMidpoint = null;
       this.state.lastPrimaryPos = { x: p.x, y: p.y };
     } else if (pointers.length === 0) {
-      // All fingers lifted - check for tap gesture
-      if (this.state.tapStartPosition && this.state.tapStartTime) {
+      // All fingers lifted - check for tap gesture (unless locked by multi-touch)
+      if (!this.multiTouchLock && this.state.tapStartPosition && this.state.tapStartTime) {
         const currentTime = Date.now();
         const deltaTime = currentTime - this.state.tapStartTime;
         const dx = pointer.x - this.state.tapStartPosition.x;
@@ -353,7 +388,8 @@ export class TouchControls {
         }
       }
 
-      // Reset state
+      // Reset state and clear multi-touch lock
+      this.multiTouchLock = false;
       this.state.primaryPointerId = null;
       this.state.secondaryPointerId = null;
       this.state.initialDistance = null;
@@ -371,7 +407,8 @@ export class TouchControls {
    * Handle pointer cancel event
    */
   private handlePointerCancel(_pointer: Phaser.Input.Pointer): void {
-    // Reset state on cancel
+    // Reset state and multi-touch lock on cancel
+    this.multiTouchLock = false;
     this.state.primaryPointerId = null;
     this.state.secondaryPointerId = null;
     this.state.initialDistance = null;
@@ -389,6 +426,13 @@ export class TouchControls {
    */
   isMultiTouch(): boolean {
     return this.state.primaryPointerId !== null && this.state.secondaryPointerId !== null;
+  }
+
+  /**
+   * Check if multi-touch lock hysteresis is active (stays true until all fingers lift)
+   */
+  isMultiTouchLocked(): boolean {
+    return this.multiTouchLock;
   }
 
   /**

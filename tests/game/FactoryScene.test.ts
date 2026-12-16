@@ -1,10 +1,10 @@
 // Tests for FactoryScene syncWorld overlay rendering
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { WorldState, BuildingState, ResourceDeposit, BuildingType, Direction } from "../../src/sim/types";
-import { FactoryScene, ZOOM_MIN, ZOOM_MAX } from "../../src/game/FactoryScene";
-import { tileToScreen, getHubDepth, ISO_WORLD_WIDTH, ISO_WORLD_HEIGHT, DIORAMA_DEPTH } from "../../src/game/iso";
-import { BELT_ITEM_SCALE } from "../../src/game/statusRenderer";
-import { playSfx, isMuted, setMuted, toggleMute } from "../../src/game/audio";
+import { FactoryScene, ZOOM_MIN, ZOOM_MAX, isTouchPointer } from "../../src/game/FactoryScene";
+import { tileToScreen, getHubDepth, getFloorLogisticsDepth, getItemDepth, ISO_WORLD_WIDTH, ISO_WORLD_HEIGHT, DIORAMA_DEPTH } from "../../src/game/iso";
+import { BELT_ITEM_SCALE, BELT_SURFACE_Z } from "../../src/game/statusRenderer";
+import { playSfx, isMuted, setMuted, toggleMute, EFFECT_COOLDOWN_MS } from "../../src/game/audio";
 import { PlacementGhost } from "../../src/game/overlays";
 import { Scene } from "phaser";
 
@@ -473,7 +473,7 @@ describe("FactoryScene", () => {
       });
     });
 
-    it("should zoom in by 0.1 on wheel up (deltaY = -100)", () => {
+    it("should zoom in multiplicatively (* 1.12) on wheel up (deltaY = -100) and anchor cursor", () => {
       scene.create();
 
       // Re-capture handler after create() registers it
@@ -485,16 +485,22 @@ describe("FactoryScene", () => {
 
       expect(wheelHandler).toBeDefined();
 
-      const initialZoom = scene.cameras.main.zoom;
-      // Call the handler with deltaY = -100 (realistic wheel up event)
-      wheelHandler!(null as unknown, null as unknown, 0, -100);
+      const cam = scene.cameras.main as any;
+      cam.width = 800;
+      cam.height = 600;
+      cam.scrollX = 100;
+      cam.scrollY = 200;
+      const initialZoom = cam.zoom;
+      const pointer = { x: 600, y: 450 };
+      wheelHandler!(pointer as unknown, null as unknown, 0, -100);
 
-      // Zoom should increase by exactly ZOOM_SENSITIVITY (0.1)
-      expect(scene.cameras.main.zoom).toBe(initialZoom + 0.1);
-      expect(scene.cameras.main.zoom).toBe(1.1);
+      const expectedZoom = initialZoom * 1.12;
+      expect(cam.zoom).toBeCloseTo(expectedZoom, 6);
+      expect(cam.scrollX).toBeCloseTo(100 + (600 - 400) * (1 / initialZoom - 1 / expectedZoom), 6);
+      expect(cam.scrollY).toBeCloseTo(200 + (450 - 300) * (1 / initialZoom - 1 / expectedZoom), 6);
     });
 
-    it("should zoom out by 0.1 on wheel down (deltaY = 100)", () => {
+    it("should zoom out multiplicatively (/ 1.12) on wheel down (deltaY = 100)", () => {
       scene.create();
 
       // Re-capture handler after create() registers it
@@ -507,12 +513,9 @@ describe("FactoryScene", () => {
       expect(wheelHandler).toBeDefined();
 
       const initialZoom = scene.cameras.main.zoom;
-      // Call the handler with deltaY = 100 (realistic wheel down event)
       wheelHandler!(null as unknown, null as unknown, 0, 100);
 
-      // Zoom should decrease by exactly ZOOM_SENSITIVITY (0.1)
-      expect(scene.cameras.main.zoom).toBe(initialZoom - 0.1);
-      expect(scene.cameras.main.zoom).toBe(0.9);
+      expect(scene.cameras.main.zoom).toBeCloseTo(initialZoom / 1.12, 6);
     });
 
     it("should clamp zoom to [ZOOM_MIN, ZOOM_MAX]", () => {
@@ -847,42 +850,40 @@ describe("FactoryScene", () => {
   });
 
   describe("touch tap actionFailed emission", () => {
+    let pointerDownHandler: ((pointer: unknown) => void) | null = null;
     let pointerUpHandler: ((pointer: unknown) => void) | null = null;
-    let worldMutatedCount = 0;
-    let actionFailedCount = 0;
 
     beforeEach(() => {
-      worldMutatedCount = 0;
-      actionFailedCount = 0;
       scene.create();
-      
-      // Set up event listeners
-      scene.events.on("worldMutated", () => { worldMutatedCount++; });
-      scene.events.on("actionFailed", () => { actionFailedCount++; });
 
-      // Capture the pointerup handler
-      const handlers: Array<(pointer: unknown) => void> = [];
+      // Capture the pointerdown and pointerup handlers
+      const downHandlers: Array<(pointer: unknown) => void> = [];
+      const upHandlers: Array<(pointer: unknown) => void> = [];
       (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.forEach((call: unknown[]) => {
+        if (call[0] === "pointerdown" && typeof call[1] === "function") {
+          downHandlers.push(call[1] as (pointer: unknown) => void);
+        }
         if (call[0] === "pointerup" && typeof call[1] === "function") {
-          handlers.push(call[1] as (pointer: unknown) => void);
+          upHandlers.push(call[1] as (pointer: unknown) => void);
         }
       });
-      pointerUpHandler = handlers[0] || null;
+      pointerDownHandler = downHandlers[0] || null;
+      pointerUpHandler = upHandlers[0] || null;
     });
 
     it("should emit actionFailed when handleTileClick fails for touch place mode", () => {
+      expect(pointerDownHandler).toBeDefined();
       expect(pointerUpHandler).toBeDefined();
 
       const world = createMockWorld({
-        buildings: {}, // Empty buildings - placing here might fail depending on rules
+        buildings: {},
         tiles: Array.from({ length: 10 }, (_, y) =>
           Array.from({ length: 10 }, (_, x) => ({
             x, y, terrain: "grass" as const, deposit: null as ResourceDeposit | null, buildingId: null as string | null,
           }))
         ),
       });
-      
-      // Set up input state for place mode with non-belt building
+
       const inputState = {
         mode: "place" as const,
         selectedBuilding: "assembler" as const,
@@ -901,24 +902,22 @@ describe("FactoryScene", () => {
       scene.setContext(world, inputState);
 
       const pt = tileToScreen(5, 5);
-      const mockPointer = { 
-        button: 0, 
+      const mockPointer = {
+        button: 0,
         worldX: pt.x,
-        worldY: pt.y, 
-        x: pt.x, 
+        worldY: pt.y,
+        x: pt.x,
         y: pt.y,
-        pointerType: "touch"
+        pointerType: "touch",
       };
-      
-      (scene as any).isTouchDragTracking = true;
-      (scene as any).touchDragStartPosition = { x: pt.x, y: pt.y };
 
+      pointerDownHandler!(mockPointer);
       pointerUpHandler!(mockPointer);
 
-      // Verify actionFailed was emitted (handleTileClick likely fails for invalid placement)
-      // The exact behavior depends on canPlaceBuildingAt logic
-      // We verify the code path exists by checking the event emission mechanism works
-      expect(typeof actionFailedCount).toBe("number");
+      expect(scene.events.emit).toHaveBeenCalledWith(
+        "actionFailed",
+        expect.objectContaining({ code: "INSUFFICIENT_RESOURCES" })
+      );
     });
   });
 });
@@ -1050,7 +1049,12 @@ describe("FactoryScene syncWorld ID-based differential updates", () => {
       const setTextureCall = (mockSprite.setTexture as ReturnType<typeof vi.fn>).mock.calls[0];
       expect(setTextureCall).toBeDefined();
       const secondTextureKey = setTextureCall?.[0] as string;
-      expect(secondTextureKey).toMatch(/_1_ok$/); // Frame 1
+      expect(secondTextureKey).toMatch(/_2_ok$/); // Frame 2 at tick 5 (5/10 * 4 = 2)
+
+      (mockSprite.setTexture as ReturnType<typeof vi.fn>).mockClear();
+      scene.syncWorld({ ...world2, tick: 3 });
+      const thirdTextureKey = (mockSprite.setTexture as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as string;
+      expect(thirdTextureKey).toMatch(/_1_ok$/); // Frame 1 at tick 3
     });
   });
 
@@ -1971,5 +1975,578 @@ describe("Phase 4A Isometric FactoryScene & Headless Audio", () => {
     expect(toggleMute()).toBe(true);
     expect(isMuted()).toBe(true);
     setMuted(false);
+  });
+});
+
+describe("Phase 1 PC Controls in FactoryScene", () => {
+  function getInputHandler(scene: FactoryScene, eventName: string): ((p: any) => void) {
+    const call = (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c: unknown[]) => c[0] === eventName
+    );
+    expect(call).toBeDefined();
+    return call![1] as (p: any) => void;
+  }
+
+  function getKeyboardHandler(scene: FactoryScene, eventName: string): ((e?: any) => void) {
+    const call = (scene.input.keyboard?.on as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c: unknown[]) => c[0] === eventName
+    );
+    expect(call).toBeDefined();
+    return call![1] as (e?: any) => void;
+  }
+
+  it("handles pointerupoutside and strict buttons === 0 auto-release without breaking undefined buttons", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({ stockpile: { iron_plate: 100 } });
+    const input = createInputState();
+    scene.setContext(world, input);
+    scene.create();
+
+    const moveHandler = getInputHandler(scene, "pointermove");
+    const upOutsideHandler = getInputHandler(scene, "pointerupoutside");
+
+    (scene as any).cameraPanStart = { x: 100, y: 100 };
+    (scene as any).lastMousePos = { x: 100, y: 100 };
+
+    // buttons: undefined continues panning
+    moveHandler({ x: 120, y: 110 });
+    expect((scene as any).cameraPanStart).not.toBeNull();
+
+    // strict buttons === 0 releases stuck pan
+    moveHandler({ x: 130, y: 120, buttons: 0 });
+    expect((scene as any).cameraPanStart).toBeNull();
+    expect((scene as any).lastMousePos).toBeNull();
+
+    // pointerupoutside also releases pan
+    (scene as any).cameraPanStart = { x: 100, y: 100 };
+    (scene as any).lastMousePos = { x: 100, y: 100 };
+    upOutsideHandler({ button: 1, x: 100, y: 100 });
+    expect((scene as any).cameraPanStart).toBeNull();
+  });
+
+  it("distinguishes right-click <=6px delete/cancel vs >6px camera pan and Shift+right-drag rect demolish", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({
+      width: 64,
+      height: 64,
+      stockpile: { iron_plate: 100 },
+      tiles: Array.from({ length: 64 }, (_, y) =>
+        Array.from({ length: 64 }, (_, x) => ({
+          x,
+          y,
+          terrain: "grass" as const,
+          deposit: null,
+          buildingId: null as string | null,
+        }))
+      ),
+    });
+    const b1 = createMockBuilding({ id: "b1", type: "belt", x: 10, y: 10, direction: "E" });
+    const b2 = createMockBuilding({ id: "b2", type: "belt", x: 11, y: 10, direction: "E" });
+    const b3 = createMockBuilding({ id: "b3", type: "belt", x: 11, y: 11, direction: "E" });
+    world.buildings["b1"] = b1;
+    world.buildings["b2"] = b2;
+    world.buildings["b3"] = b3;
+    world.tiles[10]![10]!.buildingId = "b1";
+    world.tiles[10]![11]!.buildingId = "b2";
+    world.tiles[11]![11]!.buildingId = "b3";
+
+    const input = createInputState();
+    input.mode = "place";
+    input.selectedBuilding = "smelter";
+    scene.setContext(world, input);
+    scene.create();
+
+    const downHandler = getInputHandler(scene, "pointerdown");
+    const moveHandler = getInputHandler(scene, "pointermove");
+    const upHandler = getInputHandler(scene, "pointerup");
+
+    // 1. Short right-click (<=6px) on occupied non-hub tile removes 1x1 building
+    const pt10 = tileToScreen(10, 10);
+    downHandler({ button: 2, worldX: pt10.x, worldY: pt10.y, x: 200, y: 200 });
+    moveHandler({ button: 2, buttons: 2, worldX: pt10.x, worldY: pt10.y, x: 203, y: 204 }); // dist = 5 <= 6
+    upHandler({ button: 2, worldX: pt10.x, worldY: pt10.y, x: 203, y: 204 });
+    expect(world.tiles[10]![10]!.buildingId).toBeNull();
+    expect(input.mode).toBe("place"); // stayed in place mode after deleting building
+
+    // 2. Short right-click on empty tile resets to neutral inspect mode
+    const ptEmpty = tileToScreen(5, 5);
+    downHandler({ button: 2, worldX: ptEmpty.x, worldY: ptEmpty.y, x: 100, y: 100 });
+    upHandler({ button: 2, worldX: ptEmpty.x, worldY: ptEmpty.y, x: 101, y: 101 });
+    expect(input.mode).toBe("inspect");
+    expect(input.selectedBuilding).toBeNull();
+
+    // 3. Right-drag >6px pans camera without deleting or switching mode
+    input.mode = "place";
+    input.selectedBuilding = "belt";
+    scene.cameras.main.scrollX = 0;
+    scene.cameras.main.scrollY = 0;
+    scene.cameras.main.zoom = 1;
+    const pt11 = tileToScreen(11, 10);
+    downHandler({ button: 2, worldX: pt11.x, worldY: pt11.y, x: 300, y: 300 });
+    moveHandler({ button: 2, buttons: 2, worldX: pt11.x, worldY: pt11.y, x: 310, y: 300 }); // >6px enters pan
+    moveHandler({ button: 2, buttons: 2, worldX: pt11.x, worldY: pt11.y, x: 330, y: 310 }); // pans dx=20, dy=10
+    upHandler({ button: 2, worldX: pt11.x, worldY: pt11.y, x: 330, y: 310 });
+    expect(world.tiles[10]![11]!.buildingId).toBe("b2");
+    expect(scene.cameras.main.scrollX).toBe(-20);
+    expect(scene.cameras.main.scrollY).toBe(-10);
+
+    // 4. Shift + right-drag performs rectangular demolish
+    const pt11_11 = tileToScreen(11, 11);
+    downHandler({ button: 2, worldX: pt11.x, worldY: pt11.y, x: 300, y: 300, event: { shiftKey: true } });
+    upHandler({ button: 2, worldX: pt11_11.x, worldY: pt11_11.y, x: 300, y: 332 });
+    expect(world.tiles[10]![11]!.buildingId).toBeNull();
+    expect(world.tiles[11]![11]!.buildingId).toBeNull();
+  });
+
+  it("supports R / Shift+R rotation, Delete/Backspace, Esc, empty Q, Space pause, and zoom-scaled WASD", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({
+      width: 64,
+      height: 64,
+      tiles: Array.from({ length: 64 }, (_, y) =>
+        Array.from({ length: 64 }, (_, x) => ({
+          x,
+          y,
+          terrain: "grass" as const,
+          deposit: null,
+          buildingId: null as string | null,
+        }))
+      ),
+    });
+    const b1 = createMockBuilding({ id: "b1", type: "belt", x: 10, y: 10, direction: "E" });
+    world.buildings["b1"] = b1;
+    world.tiles[10]![10]!.buildingId = "b1";
+
+    const input = createInputState();
+    input.mode = "place";
+    input.selectedBuilding = "belt";
+    input.direction = "E";
+    scene.setContext(world, input);
+    scene.create();
+    (scene as any).isInputFocused = () => false;
+
+    const rKey = getKeyboardHandler(scene, "keydown-R");
+    const escKey = getKeyboardHandler(scene, "keydown-ESC");
+    const qKey = getKeyboardHandler(scene, "keydown-Q");
+    const delKey = getKeyboardHandler(scene, "keydown-DELETE");
+    const spaceKey = getKeyboardHandler(scene, "keydown-SPACE");
+
+    // R / Shift+R rotates ghost in place mode
+    rKey({});
+    expect(input.direction).toBe("S");
+    rKey({ shiftKey: true });
+    expect(input.direction).toBe("E");
+
+    // Esc resets to neutral inspect
+    escKey();
+    expect(input.mode).toBe("inspect");
+    expect(input.selectedBuilding).toBeNull();
+
+    // R / Shift+R in inspect mode rotates inspected building
+    input.inspectedCoord = { x: 10, y: 10 };
+    rKey({});
+    expect(b1.direction).toBe("S");
+    rKey({ shiftKey: true });
+    expect(b1.direction).toBe("E");
+
+    // Delete removes inspected non-hub building
+    delKey();
+    expect(world.tiles[10]![10]!.buildingId).toBeNull();
+    expect(input.inspectedCoord).toBeNull();
+
+    // Empty Q resets to neutral inspect
+    input.mode = "place";
+    input.selectedBuilding = "smelter";
+    (scene as any).lastHoveredTile = { x: 5, y: 5 };
+    qKey();
+    expect(input.mode).toBe("inspect");
+    expect(input.selectedBuilding).toBeNull();
+
+    // Space emits togglePause
+    const preventDefault = vi.fn();
+    spaceKey({ preventDefault });
+    expect(preventDefault).toHaveBeenCalled();
+    expect(scene.events.emit).toHaveBeenCalledWith("togglePause");
+  });
+
+  it("scales WASD camera speed inversely with camera zoom", () => {
+    const scene = new FactoryScene();
+    const mockCursors = {
+      left: { isDown: false },
+      right: { isDown: true },
+      up: { isDown: false },
+      down: { isDown: false },
+    };
+    (scene.input.keyboard!.createCursorKeys as ReturnType<typeof vi.fn>).mockReturnValue(mockCursors);
+    const updateListeners: Array<() => void> = [];
+    (scene.events.on as ReturnType<typeof vi.fn>).mockImplementation((ev: string, fn: () => void) => {
+      if (ev === "update") updateListeners.push(fn);
+    });
+
+    scene.create();
+    (scene as any).isInputFocused = () => false;
+    scene.cameras.main.scrollX = 0;
+    scene.cameras.main.zoom = 0.5;
+    for (const fn of updateListeners) fn();
+    expect(scene.cameras.main.scrollX).toBe(10); // CAMERA_SPEED (5) / 0.5 = 10
+  });
+});
+
+describe("Phase 2 Touch State Machine & isTouchPointer", () => {
+  function getFirstInputHandler(scene: FactoryScene, eventName: string): ((p: any) => void) {
+    const call = (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c: unknown[]) => c[0] === eventName
+    );
+    expect(call).toBeDefined();
+    return call![1] as (p: any) => void;
+  }
+
+  it("detects Phaser 3.88.2 touch pointers via wasTouch, pointerType, or event.pointerType", () => {
+    expect(isTouchPointer({ wasTouch: true, pointerType: "mouse" })).toBe(true);
+    expect(isTouchPointer({ pointerType: "touch" })).toBe(true);
+    expect(isTouchPointer({ event: { pointerType: "touch" } })).toBe(true);
+    expect(isTouchPointer({ wasTouch: false, pointerType: "mouse" })).toBe(false);
+    expect(isTouchPointer(null)).toBe(false);
+  });
+
+  it("handles 1-finger tap-to-place and >10px SINGLE_PAN in belt place mode when touchDragEnabled is false", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({
+      width: 64,
+      height: 64,
+      stockpile: { iron_plate: 100 },
+      tiles: Array.from({ length: 64 }, (_, y) =>
+        Array.from({ length: 64 }, (_, x) => ({
+          x, y, terrain: "grass" as const, deposit: null, buildingId: null as string | null,
+        }))
+      ),
+    });
+    const input = createInputState();
+    input.mode = "place";
+    input.selectedBuilding = "belt";
+    input.touchDragEnabled = false;
+    scene.setContext(world, input);
+    scene.create();
+
+    const down = getFirstInputHandler(scene, "pointerdown");
+    const move = getFirstInputHandler(scene, "pointermove");
+    const up = getFirstInputHandler(scene, "pointerup");
+
+    // 1. Short tap (wasTouch: true, <=10px) places belt immediately
+    const pt = tileToScreen(8, 8);
+    down({ button: 0, wasTouch: true, pointerType: "mouse", worldX: pt.x, worldY: pt.y, x: pt.x, y: pt.y });
+    expect((scene as any).touchPhase).toBe("TOUCH_PENDING");
+    expect(input.isDraggingBelt).toBe(false);
+    up({ button: 0, wasTouch: true, pointerType: "mouse", worldX: pt.x, worldY: pt.y, x: pt.x + 4, y: pt.y + 4 });
+    expect(world.tiles[8]![8]!.buildingId).toBeTruthy();
+    expect((scene as any).touchPhase).toBe("IDLE");
+
+    // 2. Drag >10px transitions to SINGLE_PAN and pans without placing
+    scene.cameras.main.scrollX = 0;
+    const pt2 = tileToScreen(9, 8);
+    down({ button: 0, wasTouch: true, worldX: pt2.x, worldY: pt2.y, x: 100, y: 100 });
+    move({ button: 0, wasTouch: true, worldX: pt2.x, worldY: pt2.y, x: 120, y: 100 });
+    expect((scene as any).touchPhase).toBe("SINGLE_PAN");
+    move({ button: 0, wasTouch: true, worldX: pt2.x, worldY: pt2.y, x: 150, y: 110 });
+    expect(scene.cameras.main.scrollX).toBe(-30);
+    up({ button: 0, wasTouch: true, worldX: pt2.x, worldY: pt2.y, x: 150, y: 110 });
+    expect(world.tiles[8]![9]!.buildingId).toBeNull();
+    expect((scene as any).touchPhase).toBe("IDLE");
+  });
+
+  it("supports BELT_PAINT_DRAG and DEMOLISH_DRAG only when touchDragEnabled is true", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({
+      width: 64,
+      height: 64,
+      stockpile: { iron_plate: 100 },
+      tiles: Array.from({ length: 64 }, (_, y) =>
+        Array.from({ length: 64 }, (_, x) => ({
+          x, y, terrain: "grass" as const, deposit: null, buildingId: null as string | null,
+        }))
+      ),
+    });
+    const input = createInputState();
+    input.mode = "place";
+    input.selectedBuilding = "belt";
+    input.touchDragEnabled = true;
+    scene.setContext(world, input);
+    scene.create();
+
+    const down = getFirstInputHandler(scene, "pointerdown");
+    const up = getFirstInputHandler(scene, "pointerup");
+
+    const pStart = tileToScreen(10, 10);
+    const pEnd = tileToScreen(12, 10);
+    down({ button: 0, wasTouch: true, worldX: pStart.x, worldY: pStart.y, x: pStart.x, y: pStart.y });
+    expect((scene as any).touchPhase).toBe("BELT_PAINT_DRAG");
+    expect(input.isDraggingBelt).toBe(true);
+    up({ button: 0, wasTouch: true, worldX: pEnd.x, worldY: pEnd.y, x: pEnd.x, y: pEnd.y });
+    expect(world.tiles[10]![10]!.buildingId).toBeTruthy();
+    expect(world.tiles[10]![11]!.buildingId).toBeTruthy();
+    expect(world.tiles[10]![12]!.buildingId).toBeTruthy();
+
+    // Demolish drag when touchDragEnabled = true
+    input.mode = "demolish";
+    input.touchDragEnabled = true;
+    down({ button: 0, wasTouch: true, worldX: pStart.x, worldY: pStart.y, x: pStart.x, y: pStart.y });
+    expect((scene as any).touchPhase).toBe("DEMOLISH_DRAG");
+    up({ button: 0, wasTouch: true, worldX: pEnd.x, worldY: pEnd.y, x: pEnd.x, y: pEnd.y });
+    expect(world.tiles[10]![10]!.buildingId).toBeNull();
+    expect(world.tiles[10]![12]!.buildingId).toBeNull();
+  });
+
+  it("prevents single-finger pan during MULTI_TOUCH_PINCH and resets only when all pointers lift", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({ width: 64, height: 64 });
+    const input = createInputState();
+    scene.setContext(world, input);
+    scene.create();
+
+    const down = getFirstInputHandler(scene, "pointerdown");
+    const move = getFirstInputHandler(scene, "pointermove");
+    const up = getFirstInputHandler(scene, "pointerup");
+
+    let locked = false;
+    let activeCount = 1;
+    (scene as any).touchControls = {
+      isMultiTouchLocked: () => locked,
+      getCurrentPointers: () => Array.from({ length: activeCount }, (_, i) => ({ pointerId: i + 1, x: 0, y: 0 })),
+    };
+
+    const pt = tileToScreen(5, 5);
+    down({ button: 0, wasTouch: true, worldX: pt.x, worldY: pt.y, x: 100, y: 100 });
+    expect((scene as any).touchPhase).toBe("TOUCH_PENDING");
+
+    // Second finger locks multi-touch
+    locked = true;
+    activeCount = 2;
+    scene.cameras.main.scrollX = 0;
+    move({ button: 0, wasTouch: true, worldX: pt.x, worldY: pt.y, x: 200, y: 200 });
+    expect((scene as any).touchPhase).toBe("MULTI_TOUCH_PINCH");
+    expect(scene.cameras.main.scrollX).toBe(0);
+
+    // Lifting 1 finger (1 remaining) keeps MULTI_TOUCH_PINCH
+    activeCount = 1;
+    up({ button: 0, wasTouch: true, worldX: pt.x, worldY: pt.y, x: 200, y: 200 });
+    expect((scene as any).touchPhase).toBe("MULTI_TOUCH_PINCH");
+
+    // Lifting last finger (0 remaining) resets to IDLE
+    locked = false;
+    activeCount = 0;
+    up({ button: 0, wasTouch: true, worldX: pt.x, worldY: pt.y, x: 200, y: 200 });
+    expect((scene as any).touchPhase).toBe("IDLE");
+  });
+});
+
+describe("Phase 3 Belt Item Transport, Sub-Tick Interpolation, Depth Sort & Underground Dive/Emerge", () => {
+  it("interpolates belt items with subTickAlpha, sets alpha on new & reused sprites, and intra-tile sorts depth > floor", () => {
+    const scene = new FactoryScene();
+    const createdSprites: Array<typeof mockSprite> = [];
+    (scene.add.sprite as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      const s = {
+        setDepth: vi.fn(),
+        setName: vi.fn(),
+        destroy: vi.fn(),
+        setDisplaySize: vi.fn(),
+        setAlpha: vi.fn(),
+        setOrigin: vi.fn(),
+        setPosition: vi.fn(),
+        setVisible: vi.fn(),
+        setTexture: vi.fn(),
+        setScale: vi.fn(),
+      };
+      createdSprites.push(s);
+      return s;
+    });
+
+    const b1 = createMockBuilding({
+      id: "b1",
+      type: "belt",
+      x: 5,
+      y: 5,
+      direction: "E",
+      beltItems: [{ material: "iron_ore", movedAtTick: 0 }],
+    });
+    const b2 = createMockBuilding({ id: "b2", type: "belt", x: 6, y: 5, direction: "E" });
+    const world = createMockWorld({ tick: 5, buildings: { b1, b2 } });
+    world.tiles[5]![5]!.buildingId = "b1";
+    world.tiles[5]![6]!.buildingId = "b2";
+
+    scene.syncWorld(world, 0.5);
+
+    const itemSprite = createdSprites[1]!; // b1 item_0 (after b1 sprite)
+    const center = tileToScreen(5, 5);
+    const spriteAddCall = (scene.add.sprite as ReturnType<typeof vi.fn>).mock.calls[1]!;
+    expect(spriteAddCall[0]).toBeCloseTo(center.x + 32 * 0.05, 4);
+    expect(spriteAddCall[1]).toBeCloseTo(center.y + 16 * 0.05 - BELT_SURFACE_Z, 4);
+    expect(itemSprite.setAlpha).toHaveBeenCalledWith(1);
+    const depthArg = (itemSprite.setDepth as ReturnType<typeof vi.fn>).mock.calls[0]![0] as number;
+    expect(depthArg).toBeGreaterThan(getFloorLogisticsDepth(5, 5));
+    expect(depthArg).toBeCloseTo(getItemDepth(5, 5) + 16 * 0.05 * 0.01, 5);
+
+    // Reused item sprite updates position via setPosition and resets setAlpha(1)
+    itemSprite.setAlpha.mockClear();
+    scene.syncWorld({ ...world, tick: 6 }, 0);
+    expect(itemSprite.setPosition).toHaveBeenCalledWith(
+      expect.closeTo(center.x + 32 * 0.1, 4),
+      expect.closeTo(center.y + 16 * 0.1 - BELT_SURFACE_Z, 4)
+    );
+    expect(itemSprite.setAlpha).toHaveBeenCalledWith(1);
+  });
+
+  it("renders undergroundTransit dive (_ug_in_) and emerge (_ug_out_) with alpha scaling and cleans up orphaned sprites", () => {
+    const scene = new FactoryScene();
+    const inBelt = createMockBuilding({
+      id: "ug_in",
+      type: "underground_belt",
+      x: 2,
+      y: 4,
+      direction: "E",
+      undergroundMode: "in",
+      beltItems: [{ material: "copper_ore", movedAtTick: 8 }],
+      undergroundTransit: [{ material: "iron_ore", readyAtTick: 22 }], // step=2 -> duration=10 -> enteredAt=12
+    });
+    const outBelt = createMockBuilding({
+      id: "ug_out",
+      type: "underground_belt",
+      x: 4,
+      y: 4,
+      direction: "E",
+      undergroundMode: "out",
+    });
+    const world = createMockWorld({ tick: 14, buildings: { ug_in: inBelt, ug_out: outBelt } });
+    world.tiles[4]![2]!.buildingId = "ug_in";
+    world.tiles[4]![4]!.buildingId = "ug_out";
+
+    scene.syncWorld(world, 0);
+    expect((scene as any).itemSprites.has("ug_in_item_0")).toBe(true);
+    expect((scene as any).itemSprites.has("ug_in_ug_in_0")).toBe(true);
+    expect((scene as any).itemSprites.has("ug_out_ug_out_0")).toBe(false); // remaining = 8 > 5
+
+    // At tick 19: elapsed = 7 > 5 (dive finished), remaining = 3 <= 5 (emerge active)
+    world.tick = 19;
+    scene.syncWorld(world, 0);
+    expect((scene as any).itemSprites.has("ug_in_ug_in_0")).toBe(false);
+    expect((scene as any).itemSprites.has("ug_out_ug_out_0")).toBe(true);
+    expect((scene as any).itemShadows.has("ug_out_ug_out_0")).toBe(true);
+  });
+
+  it("resets BeltVisualTracker on setContext()", () => {
+    const scene = new FactoryScene();
+    const b1 = createMockBuilding({
+      id: "b1",
+      type: "belt",
+      x: 5,
+      y: 5,
+      direction: "E",
+      beltItems: [{ material: "iron_ore", movedAtTick: 0 }],
+    });
+    const w1 = createMockWorld({ tick: 8, buildings: { b1 } });
+    scene.syncWorld(w1, 0);
+    expect((scene as any).beltVisualTracker.getSlotU("b1", 0)).toBeGreaterThan(0.5);
+
+    const w2 = createMockWorld({ tick: 8, buildings: {} });
+    scene.setContext(w2, createInputState());
+    expect((scene as any).beltVisualTracker.getSlotU("b1", 0)).toBeUndefined();
+  });
+});
+
+describe("Phase 4 PlacementEffects integration, wall-clock update, and AI audio", () => {
+  it("supports ai_place (35ms cooldown) and ai_batch_complete (140ms cooldown) headlessly", () => {
+    expect(EFFECT_COOLDOWN_MS.ai_place).toBe(35);
+    expect(EFFECT_COOLDOWN_MS.ai_batch_complete).toBe(140);
+    setMuted(false);
+    expect(() => playSfx("ai_place")).not.toThrow();
+    expect(() => playSfx("ai_batch_complete")).not.toThrow();
+  });
+
+  it("spawns zero animations on baseline syncWorld, animates manual & AI placements, resets scale on completion, and drives wall-clock particles in update()", () => {
+    const scene = new FactoryScene();
+    const createdSprites: Array<typeof mockSprite & { clearTint: ReturnType<typeof vi.fn>; setTint: ReturnType<typeof vi.fn> }> = [];
+    (scene.add.sprite as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      const s = {
+        setDepth: vi.fn(),
+        setName: vi.fn(),
+        destroy: vi.fn(),
+        setDisplaySize: vi.fn(),
+        setAlpha: vi.fn(),
+        setOrigin: vi.fn(),
+        setPosition: vi.fn(),
+        setVisible: vi.fn(),
+        setTexture: vi.fn(),
+        setScale: vi.fn(),
+        setTint: vi.fn(),
+        clearTint: vi.fn(),
+      };
+      createdSprites.push(s);
+      return s;
+    });
+
+    const w0 = createMockWorld({
+      tick: 0,
+      buildings: {
+        b0: createMockBuilding({ id: "b0", type: "belt", x: 2, y: 2 }),
+      },
+    });
+    scene.setContext(w0, createInputState());
+    scene.create();
+
+    // Baseline syncWorld spawned 0 placement animations
+    expect(scene.getPlacementEffects().isInitialized()).toBe(true);
+    expect(scene.getPlacementEffects().getActiveAnimationCount()).toBe(0);
+    const b0Pos = tileToScreen(2, 2);
+    const addCallB0 = (scene.add.sprite as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(addCallB0[0]).toBe(b0Pos.x);
+    expect(addCallB0[1]).toBe(b0Pos.y);
+
+    // Subsequent manual building addition spawns drop animation and resets scale/tint cleanly after 250ms
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(10000);
+    const b1 = createMockBuilding({ id: "b1", type: "smelter", x: 4, y: 4 });
+    const w1 = createMockWorld({ tick: 1, buildings: { b0: w0.buildings["b0"]!, b1 } });
+    scene.syncWorld(w1);
+    expect(scene.getPlacementEffects().getActiveAnimationCount()).toBe(1);
+    const b1Pos = tileToScreen(4, 4);
+    const b1Sprite = createdSprites[1]!;
+    // At t=0 of drop, offsetY = -18 -> b1Pos.y - 18
+    const addCallB1 = (scene.add.sprite as ReturnType<typeof vi.fn>).mock.calls[1]!;
+    expect(addCallB1[1]).toBeCloseTo(b1Pos.y - 18, 4);
+
+    // Advance wall clock past 200ms -> animation finishes and sprite resets to (posX, posY), scale (1, 1)
+    nowSpy.mockReturnValue(10250);
+    scene.syncWorld(w1);
+    expect(scene.getPlacementEffects().getActiveAnimationCount()).toBe(0);
+    expect(b1Sprite.setPosition).toHaveBeenLastCalledWith(b1Pos.x, b1Pos.y);
+    expect(b1Sprite.setScale).toHaveBeenLastCalledWith(1, 1);
+    expect(b1Sprite.clearTint).toHaveBeenCalled();
+
+    // Wall-clock update() advances wall particles even when sim tick does not advance
+    const pool = (scene as any).particlePool;
+    const countBefore = pool.getActiveCount(); // 6 impact particles (ring + 5 dust) from b1
+    expect(countBefore).toBe(6);
+    pool.spawn("dust", 100, 100, 600, { maxAge: 2, timeMode: "wall" });
+    expect(pool.getActiveCount()).toBe(7);
+    scene.update(0, 100); // 6 frames: maxAge=2 expires, 6 impact particles remain
+    expect(pool.getActiveCount()).toBe(6);
+    scene.update(0, 400); // +24 frames: all wall particles expire
+    expect(pool.getActiveCount()).toBe(0);
+
+    // AI cascade marks next sync source and renders holograms for staggered buildings
+    nowSpy.mockReturnValue(20000);
+    scene.markNextSyncEffectSource("ai");
+    const b2 = createMockBuilding({ id: "b2", type: "belt", x: 5, y: 5 });
+    const b3 = createMockBuilding({ id: "b3", type: "belt", x: 6, y: 5 });
+    const w2 = createMockWorld({ tick: 1, buildings: { ...w1.buildings, b2, b3 } });
+    scene.syncWorld(w2);
+    // b3 is delayed (staggered > 0), so its sprite starts hidden (alpha = 0)
+    const b3Sprite = createdSprites[3]!;
+    expect(b3Sprite.setAlpha).toHaveBeenCalledWith(0);
+
+    // setContext resets placementEffects baseline
+    scene.setContext(w0, createInputState());
+    expect(scene.getPlacementEffects().isInitialized()).toBe(false);
+    expect(scene.getPlacementEffects().getActiveAnimationCount()).toBe(0);
+    nowSpy.mockRestore();
   });
 });

@@ -6,7 +6,9 @@ export type SoundEffect =
   | "rotate"
   | "unlock"
   | "deliver"
-  | "fault";
+  | "fault"
+  | "ai_place"
+  | "ai_batch_complete";
 
 type AudioContextCtor = new () => AudioContext;
 
@@ -19,19 +21,28 @@ function resolveAudioContextCtor(): AudioContextCtor | null {
   return win.AudioContext ?? win.webkitAudioContext ?? null;
 }
 
-const EFFECT_COOLDOWN_MS: Record<SoundEffect, number> = {
+export const EFFECT_COOLDOWN_MS: Record<SoundEffect, number> = {
   place: 30,
   demolish: 40,
   rotate: 25,
   unlock: 120,
   deliver: 60,
   fault: 180,
+  ai_place: 35,
+  ai_batch_complete: 140,
 };
+
+const AI_PLACE_STREAK_RESET_MS = 350;
+const AI_PLACE_MIN_HZ = 320;
+const AI_PLACE_MAX_HZ = 680;
+const AI_PLACE_STEP_HZ = 36;
 
 export class AudioController {
   private ctx: AudioContext | null = null;
   private muted = false;
   private lastPlayedMs: Partial<Record<SoundEffect, number>> = {};
+  private aiPlaceStreak = 0;
+  private lastAiPlaceMs = 0;
 
   setMuted(muted: boolean): void {
     this.muted = muted;
@@ -55,6 +66,12 @@ export class AudioController {
       return;
     }
 
+    if (effect === "ai_place") {
+      if (this.lastAiPlaceMs === 0 || nowMs - this.lastAiPlaceMs > AI_PLACE_STREAK_RESET_MS) {
+        this.aiPlaceStreak = 0;
+      }
+    }
+
     const ctx = this.ensureContext();
     if (!ctx) return;
 
@@ -64,7 +81,7 @@ export class AudioController {
       if (ctx.state === "suspended" && typeof ctx.resume === "function") {
         void ctx.resume().catch(() => {});
       }
-      this.synthesize(ctx, effect);
+      this.synthesize(ctx, effect, nowMs);
     } catch {
       // Safe no-op if audio graph fails in restricted browser environments
     }
@@ -93,7 +110,7 @@ export class AudioController {
     }
   }
 
-  private synthesize(ctx: AudioContext, effect: SoundEffect): void {
+  private synthesize(ctx: AudioContext, effect: SoundEffect, nowMs: number): void {
     const t0 = ctx.currentTime;
 
     switch (effect) {
@@ -122,6 +139,21 @@ export class AudioController {
       case "fault": {
         this.playTone(ctx, "square", 240, 180, t0, 0.09, 0.07);
         this.playTone(ctx, "square", 200, 145, t0 + 0.1, 0.1, 0.07);
+        break;
+      }
+      case "ai_place": {
+        const freq = Math.min(
+          AI_PLACE_MAX_HZ,
+          AI_PLACE_MIN_HZ + this.aiPlaceStreak * AI_PLACE_STEP_HZ
+        );
+        this.aiPlaceStreak++;
+        this.lastAiPlaceMs = nowMs;
+        this.playTone(ctx, "sine", freq, freq * 1.15, t0, 0.06, 0.08);
+        break;
+      }
+      case "ai_batch_complete": {
+        this.playTone(ctx, "sine", 587.33, 587.33, t0, 0.09, 0.09);
+        this.playTone(ctx, "sine", 880, 880, t0 + 0.07, 0.14, 0.09);
         break;
       }
     }

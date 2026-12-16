@@ -137,7 +137,7 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "input must be an object" } };
     }
 
-    const { x, y, type, direction, recipeId, filterMaterial, undergroundMode } = input;
+    const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, replace } = input;
 
     if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
       return { success: false, error: { code: "INVALID_INPUT", message: "x and y must be integers" } };
@@ -170,6 +170,9 @@ export function createBuildToolHandlers(
     if (undergroundMode !== undefined && !isValidUndergroundMode(undergroundMode)) {
       return { success: false, error: { code: "INVALID_INPUT", message: "undergroundMode must be 'in' or 'out'" } };
     }
+    if (replace !== undefined && typeof replace !== "boolean") {
+      return { success: false, error: { code: "INVALID_INPUT", message: "replace must be a boolean" } };
+    }
 
     const world = getWorld();
     const result = placeBuilding(world, {
@@ -180,6 +183,7 @@ export function createBuildToolHandlers(
       recipeId,
       filterMaterial,
       undergroundMode,
+      replace,
     });
 
     if (result.success) {
@@ -400,7 +404,7 @@ export function createBuildToolHandlers(
 
       switch (typedAction.kind) {
         case "place_building": {
-          const { x, y, type, direction, recipeId, filterMaterial, undergroundMode } = inp;
+          const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, replace } = inp;
           if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: x and y must be integers` } };
           }
@@ -428,6 +432,9 @@ export function createBuildToolHandlers(
           }
           if (undergroundMode !== undefined && !isValidUndergroundMode(undergroundMode)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid undergroundMode` } };
+          }
+          if (replace !== undefined && typeof replace !== "boolean") {
+            return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: replace must be a boolean` } };
           }
           break;
         }
@@ -534,6 +541,7 @@ export function createBuildToolHandlers(
             recipeId: inp.recipeId as RecipeId | undefined,
             filterMaterial: inp.filterMaterial as MaterialId | undefined,
             undergroundMode: inp.undergroundMode as UndergroundMode | undefined,
+            replace: inp.replace as boolean | undefined,
           });
         case "place_belt_line":
           return placeBeltLine(world, {

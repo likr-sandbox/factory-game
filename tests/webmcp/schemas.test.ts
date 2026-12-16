@@ -144,18 +144,20 @@ describe("Mutate Tool Schemas", () => {
     expect(properties.undergroundMode?.enum).toEqual(["in", "out"]);
   });
 
-  it("place_building direction should have N, E, S, W", () => {
+  it("place_building direction should have N, E, S, W and optional boolean replace", () => {
     const schema = TOOL_SCHEMAS.place_building;
     const props = schema.inputSchema as Record<string, unknown>;
-    const dirEnum = ((props.properties as Record<string, unknown>)?.direction as Record<string, unknown>)
-      .enum as string[];
+    const properties = props.properties as Record<string, Record<string, unknown>>;
+    const dirEnum = properties.direction?.enum as string[];
     expect(dirEnum).toEqual(["N", "E", "S", "W"]);
+    expect(properties.replace?.type).toBe("boolean");
   });
 
-  it("place_belt_line should require startX, startY, endX, endY", () => {
+  it("place_belt_line should require startX, startY, endX, endY and document in-place belt updates", () => {
     const schema = TOOL_SCHEMAS.place_belt_line;
     const props = schema.inputSchema as Record<string, unknown>;
     expect(props.required).toEqual(["startX", "startY", "endX", "endY"]);
+    expect(schema.description).toContain("in-place");
   });
 
   it("remove_area should require x, y, width, height", () => {

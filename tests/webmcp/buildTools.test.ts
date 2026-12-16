@@ -530,4 +530,59 @@ describe("createBuildToolHandlers", () => {
       expect((partialRes.error.details as { succeededCount?: number; failedCount?: number }).failedCount).toBe(1);
     }
   });
+
+  it("validates and forwards replace in place_building and batch_actions, and supports place_belt_line over existing belts", () => {
+    const world = createWorld(42);
+    world.stockpile = { iron_plate: 20, iron_gear: 10, copper_wire: 10 };
+    let mutatedCount = 0;
+    const handlers = createBuildToolHandlers(() => world, () => { mutatedCount++; });
+
+    // Invalid non-boolean replace -> INVALID_INPUT without mutating
+    const invalidReplace = handlers.place_building({ x: 10, y: 10, type: "belt", direction: "E", replace: "true" as unknown });
+    expect(invalidReplace.success).toBe(false);
+    if (!invalidReplace.success) expect(invalidReplace.error.code).toBe("INVALID_INPUT");
+    expect(mutatedCount).toBe(0);
+
+    const invalidBatchReplace = handlers.batch_actions({
+      actions: [{ kind: "place_building", input: { x: 10, y: 10, type: "belt", direction: "E", replace: 1 } }],
+    });
+    expect(invalidBatchReplace.success).toBe(false);
+    if (!invalidBatchReplace.success) expect(invalidBatchReplace.error.code).toBe("INVALID_INPUT");
+
+    // Place belt then replace: false rejects OCCUPIED; default/true replaces with smelter
+    const beltRes = handlers.place_building({ x: 10, y: 10, type: "belt", direction: "E" });
+    expect(beltRes.success).toBe(true);
+    const noReplace = handlers.place_building({ x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate", replace: false });
+    expect(noReplace.success).toBe(false);
+    if (!noReplace.success) expect(noReplace.error.code).toBe("OCCUPIED");
+
+    const replaced = handlers.place_building({ x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" });
+    expect(replaced.success).toBe(true);
+    expect(world.buildings[world.tiles[10]![10]!.buildingId!]!.type).toBe("smelter");
+
+    // batch_actions forwards replace: false and replace: true
+    const batchRes = handlers.batch_actions({
+      atomic: false,
+      actions: [
+        { kind: "place_building", input: { x: 12, y: 10, type: "belt", direction: "E" } },
+        { kind: "place_building", input: { x: 12, y: 10, type: "smelter", direction: "S", recipeId: "iron_plate", replace: false } },
+        { kind: "place_building", input: { x: 12, y: 10, type: "smelter", direction: "S", recipeId: "iron_plate", replace: true } },
+      ],
+    });
+    expect(batchRes.success).toBe(false);
+    if (!batchRes.success) {
+      expect((batchRes.error.details as { succeededCount?: number; failedCount?: number }).succeededCount).toBe(2);
+      expect((batchRes.error.details as { succeededCount?: number; failedCount?: number }).failedCount).toBe(1);
+    }
+    expect(world.buildings[world.tiles[10]![12]!.buildingId!]!.type).toBe("smelter");
+
+    // place_belt_line over existing belts updates direction in-place
+    handlers.place_building({ x: 15, y: 10, type: "belt", direction: "N" });
+    const lineRes = handlers.place_belt_line({ startX: 15, startY: 10, endX: 16, endY: 10 });
+    expect(lineRes.success).toBe(true);
+    if (lineRes.success) {
+      expect(lineRes.changes).toEqual({ placedCount: 1, updatedCount: 1 });
+    }
+    expect(world.buildings[world.tiles[10]![15]!.buildingId!]!.direction).toBe("E");
+  });
 });

@@ -78,12 +78,13 @@ export function mountWebMcpPanel(
     ? "webmcp-panel-badge webmcp-panel-badge-compact connected"
     : "webmcp-panel-badge webmcp-panel-badge-compact manual";
   badge.textContent = handle.detected ? "接続済み" : "手動";
-  badge.setAttribute("data-connected", handle.detected ? "true" : "false");
+  badge.setAttribute?.("data-connected", handle.detected ? "true" : "false");
 
   const toggleBtn = doc.createElement("button");
   toggleBtn.className = "webmcp-panel-toggle";
+  toggleBtn.setAttribute?.("type", "button");
   toggleBtn.textContent = "展開";
-  toggleBtn.setAttribute("aria-expanded", "false");
+  toggleBtn.setAttribute?.("aria-expanded", "false");
 
   header.appendChild(title);
   header.appendChild(badge);
@@ -102,14 +103,14 @@ export function mountWebMcpPanel(
   // Copy factory summary button
   const copySummaryBtn = doc.createElement("button");
   copySummaryBtn.className = "webmcp-copy-summary-btn";
-  copySummaryBtn.setAttribute("type", "button");
+  copySummaryBtn.setAttribute?.("type", "button");
   copySummaryBtn.textContent = "工場状況サマリーをコピー";
-  copySummaryBtn.addEventListener("click", () => {
+  copySummaryBtn.addEventListener?.("click", () => {
     const summaryText = options.onCopySummary?.();
     if (typeof summaryText !== "string") {
       return;
     }
-    copySummaryBtn.setAttribute("data-copied", "true");
+    copySummaryBtn.setAttribute?.("data-copied", "true");
     try {
       const nav =
         typeof navigator !== "undefined"
@@ -138,23 +139,29 @@ export function mountWebMcpPanel(
 
   // Toggle collapse/expand (collapsed by default)
   let isExpanded = false;
-  content.style.display = "none";
+  if (content.style) {
+    content.style.display = "none";
+  }
   panel.classList?.add?.("collapsed");
-  panel.setAttribute("data-collapsed", "true");
-  toggleBtn.addEventListener("click", () => {
+  panel.setAttribute?.("data-collapsed", "true");
+  toggleBtn.addEventListener?.("click", () => {
     isExpanded = !isExpanded;
     if (isExpanded) {
-      content.style.display = "";
+      if (content.style) {
+        content.style.display = "";
+      }
       toggleBtn.textContent = "折りたたみ";
-      toggleBtn.setAttribute("aria-expanded", "true");
+      toggleBtn.setAttribute?.("aria-expanded", "true");
       panel.classList?.remove?.("collapsed");
-      panel.setAttribute("data-collapsed", "false");
+      panel.setAttribute?.("data-collapsed", "false");
     } else {
-      content.style.display = "none";
+      if (content.style) {
+        content.style.display = "none";
+      }
       toggleBtn.textContent = "展開";
-      toggleBtn.setAttribute("aria-expanded", "false");
+      toggleBtn.setAttribute?.("aria-expanded", "false");
       panel.classList?.add?.("collapsed");
-      panel.setAttribute("data-collapsed", "true");
+      panel.setAttribute?.("data-collapsed", "true");
     }
   });
 
@@ -201,6 +208,7 @@ export function mountWebMcpPanel(
     li.className = coord
       ? "webmcp-log-entry webmcp-log-jumpable"
       : "webmcp-log-entry";
+    li.setAttribute?.("data-success", entry.success ? "true" : "false");
 
     const time = doc.createElement("span");
     time.className = "webmcp-log-time";
@@ -212,6 +220,7 @@ export function mountWebMcpPanel(
 
     const statusSpan = doc.createElement("span");
     statusSpan.className = "webmcp-log-status";
+    statusSpan.setAttribute?.("data-success", entry.success ? "true" : "false");
     statusSpan.textContent = entry.success ? "成功" : "失敗";
 
     const duration = doc.createElement("span");
@@ -229,15 +238,15 @@ export function mountWebMcpPanel(
     li.appendChild(summary);
 
     if (coord) {
-      li.setAttribute("data-coord-x", String(coord.x));
-      li.setAttribute("data-coord-y", String(coord.y));
+      li.setAttribute?.("data-coord-x", String(coord.x));
+      li.setAttribute?.("data-coord-y", String(coord.y));
       li.title = `(${coord.x}, ${coord.y}) にカメラを移動`;
       const coordSpan = doc.createElement("span");
       coordSpan.className = "webmcp-log-coord";
       coordSpan.textContent = `(${coord.x},${coord.y})`;
       li.appendChild(coordSpan);
 
-      li.addEventListener("click", () => {
+      li.addEventListener?.("click", () => {
         options.onJumpToCoord?.(coord.x, coord.y);
       });
     }

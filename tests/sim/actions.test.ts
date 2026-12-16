@@ -802,3 +802,234 @@ describe("unlockTechAction", () => {
     expect(getFailureResult(r).error.code).toBe("INVALID_TECH");
   });
 });
+
+describe("smart replacement in placeBuilding & placeBeltLine", () => {
+  let world: WorldState;
+  beforeEach(() => {
+    world = createWorld(42);
+    for (let y = 8; y <= 18; y++) {
+      for (let x = 8; x <= 22; x++) {
+        world.tiles[y]![x]!.terrain = "grass";
+      }
+    }
+  });
+
+  it("validates direction at entry and rejects non-boolean replace", () => {
+    const rDir = placeBuilding(world, { x: 10, y: 10, type: "belt", direction: "NE" as Direction });
+    expect(rDir.success).toBe(false);
+    expect(getFailureResult(rDir).error.code).toBe("INVALID_INPUT");
+
+    const rRep = placeBuilding(world, { x: 10, y: 10, type: "belt", direction: "E", replace: "yes" as unknown as boolean });
+    expect(rRep.success).toBe(false);
+    expect(getFailureResult(rRep).error.code).toBe("INVALID_INPUT");
+  });
+
+  it("protects hub (31,31) with OCCUPIED even with replace: true", () => {
+    const r = placeBuilding(world, { x: 31, y: 31, type: "belt", direction: "E", replace: true });
+    expect(r.success).toBe(false);
+    expect(getFailureResult(r).error.code).toBe("OCCUPIED");
+  });
+
+  it("Rule 1: replaces belt with any non-hub machine (smelter, miner on deposit), settling net cost and disposing residual beltItems", () => {
+    world.stockpile = { iron_plate: 8, iron_gear: 2 };
+    const beltRes = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "belt", direction: "E" }));
+    const oldBeltId = beltRes.buildingId!;
+    world.buildings[oldBeltId]!.beltItems.push({ material: "iron_ore", movedAtTick: 5 });
+    expect(world.stockpile.iron_plate).toBe(7);
+
+    // Replacing belt (cost 1 iron_plate) with smelter (cost 8 iron_plate) costs net 7 iron_plate
+    const smRes = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "S", recipeId: "iron_plate" }));
+    expect(smRes.buildingId).not.toBe(oldBeltId);
+    expect(smRes.changes).toEqual({ replacedBuildingId: oldBeltId, replacedType: "belt" });
+    expect(world.buildings[oldBeltId]).toBeUndefined();
+    expect(world.buildings[smRes.buildingId!]!.type).toBe("smelter");
+    expect(world.stockpile.iron_plate).toBe(0);
+    expect(world.stockpile.iron_ore).toBeUndefined(); // beltItems disposed, not refunded into stockpile
+
+    // Find a deposit tile and replace a belt on it with a miner
+    let depX = -1, depY = -1;
+    for (let y = 0; y < world.height && depX < 0; y++) {
+      for (let x = 0; x < world.width && depX < 0; x++) {
+        const t = world.tiles[y]![x]!;
+        if (t.terrain === "grass" && t.deposit && t.deposit.remaining > 0 && t.buildingId === null) {
+          depX = x;
+          depY = y;
+        }
+      }
+    }
+    expect(depX).toBeGreaterThanOrEqual(0);
+    world.stockpile = { iron_plate: 6, iron_gear: 2 };
+    const b2 = getSuccessResult(placeBuilding(world, { x: depX, y: depY, type: "belt", direction: "E" }));
+    expect(world.stockpile.iron_plate).toBe(5);
+    const minerRes = getSuccessResult(placeBuilding(world, { x: depX, y: depY, type: "miner", direction: "N" }));
+    expect(minerRes.changes).toEqual({ replacedBuildingId: b2.buildingId, replacedType: "belt" });
+    expect(world.stockpile.iron_plate).toBe(0);
+    expect(world.stockpile.iron_gear).toBe(0);
+  });
+
+  it("Rule 2: supports bidirectional splitter <-> filter_splitter and underground_belt <-> belt with transit safety", () => {
+    world.unlockedTechs.push("filter_splitter", "underground_belt");
+    world.stockpile = { iron_plate: 10, iron_gear: 10, copper_wire: 10 };
+
+    // splitter -> filter_splitter -> splitter
+    const sp1 = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "splitter", direction: "N" }));
+    const fs1 = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "filter_splitter", direction: "E", filterMaterial: "iron_ore" }));
+    expect(fs1.changes).toEqual({ replacedBuildingId: sp1.buildingId, replacedType: "splitter" });
+    expect(world.buildings[fs1.buildingId!]!.filterMaterial).toBe("iron_ore");
+    expect(world.stockpile.copper_wire).toBe(6);
+
+    const sp2 = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "splitter", direction: "S" }));
+    expect(sp2.changes).toEqual({ replacedBuildingId: fs1.buildingId, replacedType: "filter_splitter" });
+    expect(world.stockpile.copper_wire).toBe(10); // refunded 4 copper_wire
+
+    // underground_belt <-> belt
+    const b1 = getSuccessResult(placeBuilding(world, { x: 12, y: 10, type: "belt", direction: "E" }));
+    const ug1 = getSuccessResult(placeBuilding(world, { x: 12, y: 10, type: "underground_belt", direction: "E", undergroundMode: "in" }));
+    expect(ug1.changes).toEqual({ replacedBuildingId: b1.buildingId, replacedType: "belt" });
+
+    // Non-empty undergroundTransit blocks replacing underground_belt with belt
+    world.buildings[ug1.buildingId!]!.undergroundTransit = [{ material: "iron_plate", readyAtTick: 25 }];
+    const failTransit = placeBuilding(world, { x: 12, y: 10, type: "belt", direction: "E" });
+    expect(failTransit.success).toBe(false);
+    expect(getFailureResult(failTransit).error.code).toBe("INVALID_STATE");
+    expect(world.tiles[10]![12]!.buildingId).toBe(ug1.buildingId);
+
+    // Empty transit allows underground_belt -> belt even when stockpile has 0 iron_plate (refund >= cost)
+    world.buildings[ug1.buildingId!]!.undergroundTransit = [];
+    world.stockpile = { iron_plate: 0, iron_gear: 0 };
+    const backToBelt = getSuccessResult(placeBuilding(world, { x: 12, y: 10, type: "belt", direction: "E" }));
+    expect(backToBelt.changes).toEqual({ replacedBuildingId: ug1.buildingId, replacedType: "underground_belt" });
+    expect(world.stockpile.iron_plate).toBe(5); // refunded 6 - 1
+    expect(world.stockpile.iron_gear).toBe(2); // refunded 2
+  });
+
+  it("Rule 3: same-type click updates in-place at 0 cost or returns unchanged: true when identical", () => {
+    world.unlockedTechs.push("filter_splitter", "underground_belt");
+    world.stockpile = { iron_plate: 20, iron_gear: 10, copper_wire: 10 };
+
+    // Smelter: same config -> unchanged: true
+    const sm = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" }));
+    const smObj = world.buildings[sm.buildingId!]!;
+    smObj.craftProgress = 20;
+    smObj.inputBuffer = { iron_ore: 3 };
+    const stockpileAfterPlace = { ...world.stockpile };
+
+    const noop = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" }));
+    expect(noop.buildingId).toBe(sm.buildingId);
+    expect(noop.changes).toEqual({ unchanged: true });
+    expect(world.stockpile).toEqual(stockpileAfterPlace);
+
+    // Change direction only -> 0 cost, preserves craftProgress & inputBuffer
+    const rotOnly = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "E", recipeId: "iron_plate" }));
+    expect(rotOnly.buildingId).toBe(sm.buildingId);
+    expect(rotOnly.changes).toEqual({ updatedInPlace: true, buildingId: sm.buildingId });
+    expect(smObj.direction).toBe("E");
+    expect(smObj.craftProgress).toBe(20);
+    expect(smObj.inputBuffer.iron_ore).toBe(3);
+    expect(world.stockpile).toEqual(stockpileAfterPlace);
+
+    // Change recipe -> resets craftProgress & prunes incompatible inputBuffer
+    const recChange = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "E", recipeId: "copper_plate" }));
+    expect(recChange.changes).toEqual({ updatedInPlace: true, buildingId: sm.buildingId });
+    expect(smObj.recipeId).toBe("copper_plate");
+    expect(smObj.craftProgress).toBe(0);
+    expect(smObj.inputBuffer.iron_ore).toBeUndefined();
+
+    // Underground belt: preserves undergroundMode when omitted on same-type overwrite, rejects in->out if transit active
+    const ug = getSuccessResult(placeBuilding(world, { x: 12, y: 10, type: "underground_belt", direction: "E", undergroundMode: "out" }));
+    const ugObj = world.buildings[ug.buildingId!]!;
+    const ugRot = getSuccessResult(placeBuilding(world, { x: 12, y: 10, type: "underground_belt", direction: "S" }));
+    expect(ugRot.changes).toEqual({ updatedInPlace: true, buildingId: ug.buildingId });
+    expect(ugObj.direction).toBe("S");
+    expect(ugObj.undergroundMode).toBe("out");
+
+    const ugIn = getSuccessResult(placeBuilding(world, { x: 14, y: 10, type: "underground_belt", direction: "E", undergroundMode: "in" }));
+    const ugInObj = world.buildings[ugIn.buildingId!]!;
+    ugInObj.undergroundTransit = [{ material: "iron_ore", readyAtTick: 30 }];
+    const ugFlipFail = placeBuilding(world, { x: 14, y: 10, type: "underground_belt", direction: "E", undergroundMode: "out" });
+    expect(ugFlipFail.success).toBe(false);
+    expect(getFailureResult(ugFlipFail).error.code).toBe("INVALID_STATE");
+    expect(ugInObj.undergroundMode).toBe("in");
+
+    // Same-type update succeeds even with 0 stockpile
+    world.stockpile = {};
+    const zeroStockUpdate = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "W", recipeId: "copper_plate" }));
+    expect(zeroStockUpdate.changes).toEqual({ updatedInPlace: true, buildingId: sm.buildingId });
+  });
+
+  it("Rule 4 & replace: false return OCCUPIED and atomic validation prevents partial mutations", () => {
+    world.stockpile = { iron_plate: 20, iron_gear: 10, copper_wire: 10 };
+    const beltRes = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "belt", direction: "E" }));
+    const beltId = beltRes.buildingId!;
+
+    // replace: false rejects even belt -> smelter
+    const noRep = placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate", replace: false });
+    expect(noRep.success).toBe(false);
+    expect(getFailureResult(noRep).error.code).toBe("OCCUPIED");
+    expect(world.tiles[10]![10]!.buildingId).toBe(beltId);
+
+    // Validation failure (missing deposit for miner) leaves old belt and stockpile intact
+    const stockBefore = { ...world.stockpile };
+    const failMiner = placeBuilding(world, { x: 10, y: 10, type: "miner", direction: "N" });
+    expect(failMiner.success).toBe(false);
+    expect(getFailureResult(failMiner).error.code).toBe("NO_DEPOSIT");
+    expect(world.tiles[10]![10]!.buildingId).toBe(beltId);
+    expect(world.stockpile).toEqual(stockBefore);
+
+    // Insufficient net cost leaves old belt and stockpile intact
+    world.stockpile = { iron_plate: 2 }; // belt->smelter needs net 7
+    const failCost = placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" });
+    expect(failCost.success).toBe(false);
+    expect(getFailureResult(failCost).error.code).toBe("INSUFFICIENT_RESOURCES");
+    expect(world.tiles[10]![10]!.buildingId).toBe(beltId);
+    expect(world.stockpile).toEqual({ iron_plate: 2 });
+
+    // Distinct machine types (smelter -> assembler) return OCCUPIED
+    world.stockpile = { iron_plate: 50, iron_gear: 50, copper_wire: 50 };
+    placeBuilding(world, { x: 11, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" });
+    const distinctFail = placeBuilding(world, { x: 11, y: 10, type: "assembler", direction: "N", recipeId: "iron_gear" });
+    expect(distinctFail.success).toBe(false);
+    expect(getFailureResult(distinctFail).error.code).toBe("OCCUPIED");
+  });
+
+  it("placeBeltLine updates existing belts in-place at 0 cost while preserving id/items/ticks and rolls back cleanly on collision", () => {
+    world.stockpile = { iron_plate: 10, iron_gear: 2 };
+    const b10 = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "belt", direction: "N" }));
+    const b11 = getSuccessResult(placeBuilding(world, { x: 11, y: 10, type: "belt", direction: "N" }));
+    const b10Obj = world.buildings[b10.buildingId!]!;
+    b10Obj.beltItems.push({ material: "iron_plate", movedAtTick: 12 });
+    b10Obj.lastSentTick = 9;
+    b10Obj.blockedTicks = 3;
+    b10Obj.idleTicks = 4;
+
+    // Place splitter at (13, 10) -> placeBeltLine across (10,10)..(13,10) must fail COLLISION without mutating b10/b11 directions
+    expect(placeBuilding(world, { x: 13, y: 10, type: "splitter", direction: "N" }).success).toBe(true);
+    const stockBeforeFail = world.stockpile.iron_plate;
+    const collideRes = placeBeltLine(world, { startX: 10, startY: 10, endX: 13, endY: 10 });
+    expect(collideRes.success).toBe(false);
+    expect(getFailureResult(collideRes).error.code).toBe("COLLISION");
+    expect(b10Obj.direction).toBe("N");
+    expect(world.buildings[b11.buildingId!]!.direction).toBe("N");
+    expect(world.stockpile.iron_plate).toBe(stockBeforeFail);
+
+    // Now drag belt line (10,10)..(12,10): 2 existing belts updated + 1 new belt placed (only 1 iron_plate charged)
+    const beforeIp = world.stockpile.iron_plate!;
+    const okRes = getSuccessResult(placeBeltLine(world, { startX: 10, startY: 10, endX: 12, endY: 10 }));
+    expect(okRes.changes).toEqual({ placedCount: 1, updatedCount: 2 });
+    expect(world.stockpile.iron_plate).toBe(beforeIp - 1);
+    expect(world.tiles[10]![10]!.buildingId).toBe(b10.buildingId);
+    expect(b10Obj.direction).toBe("E");
+    expect(b10Obj.beltItems).toEqual([{ material: "iron_plate", movedAtTick: 12 }]);
+    expect(b10Obj.lastSentTick).toBe(9);
+    expect(b10Obj.blockedTicks).toBe(3);
+    expect(b10Obj.idleTicks).toBe(4);
+    expect(world.buildings[b11.buildingId!]!.direction).toBe("E");
+
+    // Dragging solely over existing belts succeeds even with 0 iron_plate in stockpile
+    world.stockpile.iron_plate = 0;
+    const allExisting = getSuccessResult(placeBeltLine(world, { startX: 12, startY: 10, endX: 10, endY: 10 }));
+    expect(allExisting.buildingId).toBeDefined();
+    expect(allExisting.changes).toEqual({ placedCount: 0, updatedCount: 3 });
+    expect(b10Obj.direction).toBe("W");
+  });
+});

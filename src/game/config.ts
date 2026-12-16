@@ -24,6 +24,7 @@ export function createPhaserConfig(
     pixelArt: true,
     roundPixels: true,
     antialias: false,
+    disableContextMenu: true,
     backgroundColor: "#141923",
     scene: sceneInstance ?? [FactoryScene],
     render: {

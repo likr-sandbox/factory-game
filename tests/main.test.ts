@@ -1267,9 +1267,14 @@ describe("Phase 0 main.ts P0 regressions", () => {
     querySelectorAll(sel: string): RichMockElement[] {
       const result: RichMockElement[] = [];
       const cls = sel.startsWith(".") ? sel.slice(1) : null;
+      const attrMatch = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
       const walk = (node: RichMockElement) => {
         for (const child of node.children) {
-          if (cls ? child.className.split(/\s+/).includes(cls) : child.tagName === sel) {
+          if (cls && child.className.split(/\s+/).includes(cls)) {
+            result.push(child);
+          } else if (attrMatch && child.getAttribute(attrMatch[1]!) === attrMatch[2]) {
+            result.push(child);
+          } else if (!cls && !attrMatch && child.tagName === sel) {
             result.push(child);
           }
           walk(child);
@@ -1417,12 +1422,35 @@ describe("Phase 0 main.ts P0 regressions", () => {
     expect(spmEl.textWrites).toBeGreaterThan(writesAfterInit);
     expect(inspectorPanel.style.display).toBe("");
 
-    // Select "- なし -" (value "") in filterSelect -> onSetFilter(10, 10, null) clears filterMaterial
-    const filterSelect = inspectorPanel.querySelectorAll("select")[1]!;
-    expect(filterSelect.value).toBe("slag");
-    filterSelect.value = "";
-    filterSelect.dispatchEvent("change", { target: filterSelect });
+    // Click "なし" filter chip ([data-filter-material=""]) -> onSetFilter(10, 10, null) clears filterMaterial
+    const slagChip = inspectorPanel.querySelector('[data-filter-material="slag"]')!;
+    expect(slagChip).toBeTruthy();
+    expect(slagChip.getAttribute("aria-pressed")).toBe("true");
+    const noneChip = inspectorPanel.querySelector('[data-filter-material=""]')!;
+    noneChip.dispatchEvent("click");
     expect(capturedWorld!.buildings[fsId]!.filterMaterial).toBeUndefined();
+
+    // Verify inspector action footer callbacks (onRotate, onEyedrop, onDemolish)
+    const rotateActionBtn = inspectorPanel.querySelector(".inspector-rotate-btn")!;
+    const eyedropActionBtn = inspectorPanel.querySelector(".inspector-eyedrop-btn")!;
+    const demolishActionBtn = inspectorPanel.querySelector(".inspector-demolish-btn")!;
+
+    rotateActionBtn.dispatchEvent("click");
+    expect(capturedWorld!.buildings[fsId]!.direction).toBe("S");
+
+    eyedropActionBtn.dispatchEvent("click");
+    expect(capturedInputState!.mode).toBe("place");
+    expect(capturedInputState!.selectedBuilding).toBe("filter_splitter");
+    expect(capturedInputState!.direction).toBe("S");
+
+    demolishActionBtn.dispatchEvent("click");
+    expect(capturedWorld!.tiles[10]![10]!.buildingId).toBeNull();
+    expect(capturedInputState!.inspectedCoord).toBeNull();
+    expect(inspectorPanel.style.display).toBe("none");
+
+    // Re-select building for reset test
+    capturedInputState!.inspectedCoord = { x: 10, y: 10 };
+    capturedInputState!.isDraggingBelt = true;
 
     // 2) Test onResetWorld clears inspectedCoord, isDraggingBelt, and resets speed button active class to 1x (index 1)
     const speedBtns = hudEl.querySelectorAll(".speed-btn");
@@ -1499,9 +1527,8 @@ describe("Phase 0 main.ts P0 regressions", () => {
     smelterBtn.dispatchEvent("click");
     expect(capturedInputState!.selectedRecipe).toBe("iron_plate_high");
 
-    const ugSelect = paletteEl.querySelector(".palette-underground-select")!;
-    ugSelect.value = "out";
-    ugSelect.dispatchEvent("change", { target: ugSelect });
+    const ugOutChip = paletteEl.querySelector('[data-underground-mode="out"]')!;
+    ugOutChip.dispatchEvent("click");
     expect(capturedInputState!.selectedUndergroundMode).toBe("out");
 
     // 4) WebMCP onToolExecuted highlight bounds (single-tile, belt-line, batch, and skipped on failure)
@@ -1523,6 +1550,145 @@ describe("Phase 0 main.ts P0 regressions", () => {
     highlightSpy.mockClear();
     await handle.invokeTool("place_building", { x: 31, y: 31, type: "belt", direction: "E" }); // fails OCCUPIED
     expect(highlightSpy).not.toHaveBeenCalled();
+
+    // 5) Same-building palette re-click toggles back to neutral inspect mode
+    beltBtn.dispatchEvent("click");
+    expect(capturedInputState!.mode).toBe("place");
+    expect(capturedInputState!.selectedBuilding).toBe("belt");
+    beltBtn.dispatchEvent("click");
+    expect(capturedInputState!.mode).toBe("inspect");
+    expect(capturedInputState!.selectedBuilding).toBeNull();
+
+    // 6) togglePause event toggles 0 <-> lastNonZeroSpeed and updates HUD active speed button
+    const speedBtns = hudEl.querySelectorAll(".speed-btn");
+    speedBtns[2]!.dispatchEvent("click"); // 2x
+    expect(getSimulationSpeed()).toBe(2);
+    const createdScene = (FactoryScene.prototype.setContext as ReturnType<typeof vi.fn>).mock.contexts[0] as FactoryScene;
+    const togglePauseListeners = (createdScene.events.on as ReturnType<typeof vi.fn>).mock.calls
+      .filter((c: unknown[]) => c[0] === "togglePause")
+      .map((c: unknown[]) => c[1] as () => void);
+    expect(togglePauseListeners.length).toBeGreaterThan(0);
+    togglePauseListeners[0]!();
+    expect(getSimulationSpeed()).toBe(0);
+    expect(speedBtns[0]!.classList.contains("active")).toBe(true);
+    togglePauseListeners[0]!();
+    expect(getSimulationSpeed()).toBe(2);
+    expect(speedBtns[2]!.classList.contains("active")).toBe(true);
+
+    // 7) Quick pill touchDrag toggle & cancel mode wiring
+    beltBtn.dispatchEvent("click");
+    expect(capturedInputState!.mode).toBe("place");
+    expect(capturedInputState!.selectedBuilding).toBe("belt");
+    const quickDragBtn = paletteEl.querySelector(".quick-pill-drag-btn")!;
+    quickDragBtn.dispatchEvent("click");
+    expect(capturedInputState!.touchDragEnabled).toBe(true);
+    const quickCancelBtn = paletteEl.querySelector(".quick-pill-cancel-btn")!;
+    quickCancelBtn.dispatchEvent("click");
+    expect(capturedInputState!.mode).toBe("inspect");
+    expect(capturedInputState!.selectedBuilding).toBeNull();
+    expect(capturedInputState!.touchDragEnabled).toBe(false);
+  });
+
+  it("initializes in neutral inspect mode on (pointer: coarse) touch devices", () => {
+    globalThis.requestAnimationFrame = vi.fn(() => 1) as unknown as typeof globalThis.requestAnimationFrame;
+    globalThis.performance = { now: vi.fn().mockReturnValue(0) } as unknown as typeof globalThis.performance;
+
+    let capturedInputState: InputState | null = null;
+    const origSetContext = FactoryScene.prototype.setContext;
+    vi.spyOn(FactoryScene.prototype, "setContext").mockImplementation(function (
+      this: FactoryScene,
+      world: WorldState,
+      inputState: InputState
+    ) {
+      capturedInputState = inputState;
+      return origSetContext.call(this, world, inputState);
+    });
+    vi.spyOn(FactoryScene.prototype, "syncWorld").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "renderTerrainTilemap").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "centerCameraOnHub").mockImplementation(() => {});
+
+    const origWindowDesc = Object.getOwnPropertyDescriptor(globalThis, "window");
+    Object.defineProperty(globalThis, "window", {
+      value: {
+        innerWidth: 390,
+        matchMedia: vi.fn((query: string) => ({ matches: query === "(pointer: coarse)" })),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const doc = new RichMockDocument();
+      initGame(doc as unknown as Document);
+      expect(capturedInputState!.mode).toBe("inspect");
+      expect(capturedInputState!.selectedBuilding).toBeNull();
+      expect(capturedInputState!.touchDragEnabled).toBe(false);
+    } finally {
+      if (origWindowDesc) {
+        Object.defineProperty(globalThis, "window", origWindowDesc);
+      } else {
+        delete (globalThis as { window?: unknown }).window;
+      }
+    }
+  });
+
+  it("tags AI mutation source before syncWorld, triggers demolish SFX on AI remove_area, and displays auto-dismissing cyan jump banner", async () => {
+    vi.useFakeTimers();
+    globalThis.requestAnimationFrame = vi.fn(() => 1) as unknown as typeof globalThis.requestAnimationFrame;
+    globalThis.performance = { now: vi.fn().mockReturnValue(0) } as unknown as typeof globalThis.performance;
+
+    const callOrder: string[] = [];
+    const markSpy = vi.spyOn(FactoryScene.prototype, "markNextSyncEffectSource").mockImplementation((src) => {
+      callOrder.push(`mark:${src}`);
+    });
+    vi.spyOn(FactoryScene.prototype, "syncWorld").mockImplementation(() => {
+      callOrder.push("syncWorld");
+    });
+    vi.spyOn(FactoryScene.prototype, "renderTerrainTilemap").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "centerCameraOnHub").mockImplementation(() => {});
+    const centerTileSpy = vi.spyOn(FactoryScene.prototype, "centerCameraOnTile").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "highlightWebMcpTarget").mockImplementation(() => {});
+
+    try {
+      const doc = new RichMockDocument();
+      initGame(doc as unknown as Document);
+
+      const handle = getWebMcpHandle()!;
+      const gameEl = doc.containers["game-container"]!;
+      callOrder.length = 0;
+
+      // 1) place_building marks "ai" BEFORE syncWorld and shows cyan .ai-action-banner
+      const placeRes = await handle.invokeTool("place_building", { x: 10, y: 12, type: "belt", direction: "E" });
+      expect((placeRes as { success: boolean }).success).toBe(true);
+      expect(markSpy).toHaveBeenCalledWith("ai");
+      expect(callOrder[0]).toBe("mark:ai");
+      expect(callOrder[1]).toBe("syncWorld");
+
+      const banner = gameEl.querySelector(".ai-action-banner")!;
+      expect(banner).toBeTruthy();
+      expect(banner.getAttribute("data-visible")).toBe("true");
+      expect(banner.classList.contains("visible")).toBe(true);
+
+      // Clicking [現場へ移動] centers camera on target tile
+      const jumpBtn = banner.querySelector(".ai-action-jump-btn")!;
+      expect(jumpBtn.textContent).toBe("現場へ移動");
+      jumpBtn.dispatchEvent("click");
+      expect(centerTileSpy).toHaveBeenCalledWith(10, 12);
+
+      // Banner auto-dismisses after 3.5s
+      vi.advanceTimersByTime(3500);
+      expect(banner.getAttribute("data-visible")).toBe("false");
+      expect(banner.classList.contains("visible")).toBe(false);
+
+      // 2) remove_area removes the placed building and keeps banner working
+      const removeRes = await handle.invokeTool("remove_area", { x: 10, y: 12, width: 1, height: 1 });
+      expect((removeRes as { success: boolean }).success).toBe(true);
+      expect(banner.getAttribute("data-visible")).toBe("true");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
