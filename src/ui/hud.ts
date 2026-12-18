@@ -32,8 +32,12 @@ import {
   getAgentCapabilities,
   hasToolNode,
 } from "../sim/agentPolicy";
-import { TICKS_PER_MINUTE } from "../sim/constants";
-import { createMaterialIconCanvas, createPauseSvg } from "./iconHelpers";
+import { TICKS_PER_MINUTE, TICKS_PER_SECOND } from "../sim/constants";
+import {
+  createMaterialIconCanvas,
+  createPauseSvg,
+  formatRecipeSummaryForUi,
+} from "./iconHelpers";
 
 export interface HudOptions {
   onSpeedChange?: (speed: number) => void;
@@ -72,22 +76,22 @@ const TECH_TIERS: ReadonlyArray<{
 }> = [
   {
     id: "tier1",
-    titleJa: "Tier 1 — 基礎拡張",
+    titleJa: "段階 1 — 基礎拡張",
     techIds: ["filter_splitter", "underground_belt", "sensor"],
   },
   {
     id: "tier2",
-    titleJa: "Tier 2 — 精錬・リサイクル",
+    titleJa: "段階 2 — 精錬・循環",
     techIds: ["recycler", "high_efficiency", "advanced_smelting"],
   },
   {
     id: "branches",
-    titleJa: "専門技術ブランチ — 重工業・精密・高速物流・広域計測",
+    titleJa: "専門技術 — 重工業・精密・高速物流・広域",
     techIds: ["heavy_industry", "precision_engineering", "express_logistics", "wide_telemetry"],
   },
   {
     id: "tier3",
-    titleJa: "Tier 3 — 電子・自動化",
+    titleJa: "段階 3 — 電子・自動化",
     techIds: ["electronics", "automation"],
   },
 ];
@@ -105,9 +109,9 @@ const AI_TOOL_BRANCHES: ReadonlyArray<{
   id: ToolBranchId;
   titleJa: string;
 }> = [
-  { id: "recon", titleJa: "A. 偵察・計測 (Recon)" },
-  { id: "construction", titleJa: "B. 施工・展開 (Construction)" },
-  { id: "operations", titleJa: "C. 精密運用 (Operations)" },
+  { id: "recon", titleJa: "系統 A — 偵察・計測" },
+  { id: "construction", titleJa: "系統 B — 施工・展開" },
+  { id: "operations", titleJa: "系統 C — 精密運用" },
 ];
 
 function formatToolStockpileCostText(cost: Partial<Record<MaterialId, number>>): string {
@@ -138,6 +142,7 @@ interface TechCardRefs {
   titleEl: HTMLElement;
   statusEl: HTMLElement;
   costEl: HTMLElement;
+  descEl: HTMLElement;
   deliveryRows: Array<{
     material: MaterialId;
     required: number;
@@ -151,6 +156,7 @@ interface EndlessCardRefs {
   titleEl: HTMLElement;
   statusEl: HTMLElement;
   costEl: HTMLElement;
+  descEl: HTMLElement;
   meta: (typeof ENDLESS_TECH_ENTRIES)[number];
 }
 
@@ -229,22 +235,26 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   const spmEl = doc.createElement("span");
   spmEl.className = "hud-item spm-display";
   spmEl.textContent = "IPM:-- SPM:--";
+  spmEl.title = "IPM: 毎分総納品数 / SPM: 毎分自動化モジュール納品数";
 
   // Endgame Rank badge
   const rankEl = doc.createElement("span");
   rankEl.className = "hud-item rank-display";
   rankEl.textContent = "ランク:—";
+  rankEl.title = "工場評価ランク";
   rankEl.setAttribute?.("data-rank", "none");
 
   // Compact Active/Faulted building counts
   const countEl = doc.createElement("span");
   countEl.className = "hud-item building-counts";
   countEl.textContent = "稼働/故障:0/0";
+  countEl.title = "稼働中の施設数 / 故障中の施設数";
 
   // Research points display
   const rpEl = doc.createElement("span");
   rpEl.className = "hud-item research-points";
   rpEl.textContent = "RP:0";
+  rpEl.title = "研究ポイント (RP)";
 
   // Speed controls
   const speedControlsEl = doc.createElement("span");
@@ -259,6 +269,46 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   let isSavePopoverOpen = false;
   let isXRayActive = false;
   let isMutedState = false;
+  let seedOpenerEl: HTMLElement | null = null;
+  let saveOpenerEl: HTMLElement | null = null;
+
+  function isElementVisibleForFocus(el: HTMLElement | null | undefined): boolean {
+    if (!el) return false;
+    if ((el as HTMLButtonElement).disabled) return false;
+    if (el.getAttribute?.("tabindex") === "-1") return false;
+    if (el.style?.display === "none") return false;
+    if (typeof el.getClientRects === "function") {
+      return el.getClientRects().length > 0;
+    }
+    let cur: HTMLElement | null = el;
+    while (cur) {
+      if (cur.style?.display === "none") return false;
+      cur = (cur.parentNode as HTMLElement | null) ?? null;
+    }
+    return true;
+  }
+
+  function restoreFocusTo(preferred: HTMLElement | null | undefined, fallback?: HTMLElement): void {
+    if (preferred && isElementVisibleForFocus(preferred)) {
+      preferred.focus?.();
+      return;
+    }
+    if (fallback && isElementVisibleForFocus(fallback)) {
+      fallback.focus?.();
+      return;
+    }
+    preferred?.focus?.();
+  }
+
+  function getFocusableElements(root: HTMLElement): HTMLElement[] {
+    if (typeof root.querySelectorAll !== "function") return [];
+    const nodes = Array.from(
+      root.querySelectorAll(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ) as HTMLElement[];
+    return nodes.filter((el) => isElementVisibleForFocus(el));
+  }
 
   const pauseBtn = doc.createElement("button");
   pauseBtn.type = "button";
@@ -348,7 +398,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   techToggleBtn.className = "tech-toggle-btn";
   techToggleBtn.textContent = "研究";
   techToggleBtn.setAttribute?.("aria-expanded", "false");
-  techToggleBtn.title = "研究ツリーを開く";
+  techToggleBtn.title = "研究・AIツール拡張を開く";
 
   const techBadge = doc.createElement("span");
   techBadge.className = "tech-badge";
@@ -358,12 +408,12 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   techBadge.textContent = "0";
   techToggleBtn.appendChild?.(techBadge);
 
-  // X-Ray toggle button
+  // X-Ray (transparency) toggle button
   const xrayBtn = doc.createElement("button");
   xrayBtn.type = "button";
   xrayBtn.className = "xray-btn";
-  xrayBtn.textContent = "X-Ray";
-  xrayBtn.title = "建物透過表示を切替 (V)";
+  xrayBtn.textContent = "透過";
+  xrayBtn.title = "施設の透過表示を切替 (V)";
   xrayBtn.setAttribute?.("aria-pressed", "false");
   xrayBtn.setAttribute?.("data-active", "false");
   xrayBtn.addEventListener?.("click", (e?: unknown) => {
@@ -416,40 +466,49 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   if (techDrawerEl.style) {
     techDrawerEl.style.display = "none";
   }
+  techDrawerEl.setAttribute?.("role", "dialog");
+  techDrawerEl.setAttribute?.("aria-label", "研究・AIツール拡張");
   techDrawerEl.setAttribute?.("aria-hidden", "true");
 
   const techCloseBtn = doc.createElement("button");
   techCloseBtn.type = "button";
-  techCloseBtn.className = "tech-close-btn";
+  techCloseBtn.className = "popover-close-btn tech-close-btn";
   techCloseBtn.textContent = "×";
   techCloseBtn.title = "閉じる";
   techCloseBtn.setAttribute?.("aria-label", "閉じる");
   techCloseBtn.addEventListener?.("click", () => {
-    closeTechDrawer();
+    closeTechDrawer(true);
   });
 
   const techDrawerTopRow = doc.createElement("div");
-  techDrawerTopRow.className = "tech-drawer-top-row";
+  techDrawerTopRow.className = "popover-header tech-drawer-top-row";
 
   const techDrawerTabs = doc.createElement("div");
   techDrawerTabs.className = "tech-drawer-tabs";
   techDrawerTabs.setAttribute?.("role", "tablist");
+  techDrawerTabs.setAttribute?.("aria-label", "研究カテゴリ");
 
   const factoryTabBtn = doc.createElement("button") as HTMLButtonElement;
   factoryTabBtn.type = "button";
+  factoryTabBtn.id = "tech-tab-factory";
   factoryTabBtn.className = "tech-tab-btn active";
   factoryTabBtn.textContent = "工場テック";
   factoryTabBtn.setAttribute?.("role", "tab");
   factoryTabBtn.setAttribute?.("data-tab", "factory");
   factoryTabBtn.setAttribute?.("aria-selected", "true");
+  factoryTabBtn.setAttribute?.("aria-controls", "tech-panel-factory");
+  factoryTabBtn.setAttribute?.("tabindex", "0");
 
   const aiToolsTabBtn = doc.createElement("button") as HTMLButtonElement;
   aiToolsTabBtn.type = "button";
+  aiToolsTabBtn.id = "tech-tab-ai-tools";
   aiToolsTabBtn.className = "tech-tab-btn";
   aiToolsTabBtn.textContent = "AI ツール拡張（手動）";
   aiToolsTabBtn.setAttribute?.("role", "tab");
   aiToolsTabBtn.setAttribute?.("data-tab", "ai-tools");
   aiToolsTabBtn.setAttribute?.("aria-selected", "false");
+  aiToolsTabBtn.setAttribute?.("aria-controls", "tech-panel-ai-tools");
+  aiToolsTabBtn.setAttribute?.("tabindex", "-1");
 
   techDrawerTabs.appendChild?.(factoryTabBtn);
   techDrawerTabs.appendChild?.(aiToolsTabBtn);
@@ -457,33 +516,92 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   techDrawerTopRow.appendChild?.(techCloseBtn);
   techDrawerEl.appendChild?.(techDrawerTopRow);
 
+  const techDrawerBody = doc.createElement("div");
+  techDrawerBody.className = "popover-body tech-drawer-body";
+  techDrawerEl.appendChild?.(techDrawerBody);
+
   const factoryTabPanel = doc.createElement("div");
+  factoryTabPanel.id = "tech-panel-factory";
   factoryTabPanel.className = "tech-tab-panel";
+  factoryTabPanel.setAttribute?.("role", "tabpanel");
   factoryTabPanel.setAttribute?.("data-tab-panel", "factory");
+  factoryTabPanel.setAttribute?.("aria-labelledby", "tech-tab-factory");
+
+  // Symmetric Factory RP & progress summary banner
+  const factoryTechStatusEl = doc.createElement("div");
+  factoryTechStatusEl.className = "factory-tech-status";
+  factoryTechStatusEl.setAttribute?.("data-testid", "factory-tech-status");
+
+  const factoryTechStatusTextEl = doc.createElement("div");
+  factoryTechStatusTextEl.className = "factory-tech-status-text";
+  factoryTechStatusTextEl.textContent = "研究ポイント: 0 RP · 解放済み 0/12";
+
+  const factoryTechBarEl = doc.createElement("div");
+  factoryTechBarEl.className = "factory-tech-bar";
+  const factoryTechFillEl = doc.createElement("div");
+  factoryTechFillEl.className = "factory-tech-fill";
+  if (factoryTechFillEl.style) {
+    factoryTechFillEl.style.width = "0%";
+  }
+  factoryTechBarEl.appendChild?.(factoryTechFillEl);
+
+  const factoryTechNoticeEl = doc.createElement("div");
+  factoryTechNoticeEl.className = "factory-tech-notice";
+  factoryTechNoticeEl.textContent = "製品をハブへ納品して得た研究ポイント（RP）で施設・レシピを解放します";
+
+  factoryTechStatusEl.appendChild?.(factoryTechStatusTextEl);
+  factoryTechStatusEl.appendChild?.(factoryTechBarEl);
+  factoryTechStatusEl.appendChild?.(factoryTechNoticeEl);
+  factoryTabPanel.appendChild?.(factoryTechStatusEl);
 
   const aiToolsTabPanel = doc.createElement("div");
+  aiToolsTabPanel.id = "tech-panel-ai-tools";
   aiToolsTabPanel.className = "tech-tab-panel ai-tools-panel";
+  aiToolsTabPanel.setAttribute?.("role", "tabpanel");
   aiToolsTabPanel.setAttribute?.("data-tab-panel", "ai-tools");
+  aiToolsTabPanel.setAttribute?.("aria-labelledby", "tech-tab-ai-tools");
   if (aiToolsTabPanel.style) {
     aiToolsTabPanel.style.display = "none";
   }
 
-  function setActiveTechTab(tab: "factory" | "ai-tools"): void {
+  function setActiveTechTab(tab: "factory" | "ai-tools", focusTab = false): void {
     const isFactory = tab === "factory";
     factoryTabBtn.classList?.toggle?.("active", isFactory);
     aiToolsTabBtn.classList?.toggle?.("active", !isFactory);
     factoryTabBtn.setAttribute?.("aria-selected", isFactory ? "true" : "false");
     aiToolsTabBtn.setAttribute?.("aria-selected", !isFactory ? "true" : "false");
+    factoryTabBtn.setAttribute?.("tabindex", isFactory ? "0" : "-1");
+    aiToolsTabBtn.setAttribute?.("tabindex", !isFactory ? "0" : "-1");
     if (factoryTabPanel.style) {
       factoryTabPanel.style.display = isFactory ? "" : "none";
     }
     if (aiToolsTabPanel.style) {
       aiToolsTabPanel.style.display = !isFactory ? "" : "none";
     }
+    if (focusTab) {
+      (isFactory ? factoryTabBtn : aiToolsTabBtn).focus?.();
+    }
   }
+
+  const handleTabKeyDown = (event: KeyboardEvent): void => {
+    const key = event?.key;
+    if (key === "ArrowRight" || key === "ArrowLeft") {
+      event.preventDefault?.();
+      const next = factoryTabBtn.getAttribute?.("aria-selected") === "true" ? "ai-tools" : "factory";
+      setActiveTechTab(next, true);
+    } else if (key === "Home") {
+      event.preventDefault?.();
+      setActiveTechTab("factory", true);
+    } else if (key === "End") {
+      event.preventDefault?.();
+      setActiveTechTab("ai-tools", true);
+    }
+  };
 
   factoryTabBtn.addEventListener?.("click", () => setActiveTechTab("factory"));
   aiToolsTabBtn.addEventListener?.("click", () => setActiveTechTab("ai-tools"));
+  factoryTabBtn.addEventListener?.("keydown", handleTabKeyDown);
+  aiToolsTabBtn.addEventListener?.("keydown", handleTabKeyDown);
 
   // Seed popover
   let latestWorldSeed = 0;
@@ -495,7 +613,32 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   if (seedPopoverEl.style) {
     seedPopoverEl.style.display = "none";
   }
+  seedPopoverEl.setAttribute?.("role", "dialog");
+  seedPopoverEl.setAttribute?.("aria-label", "ワールドシード");
   seedPopoverEl.setAttribute?.("aria-hidden", "true");
+
+  const seedHeaderEl = doc.createElement("div");
+  seedHeaderEl.className = "popover-header";
+
+  const seedHeaderTitle = doc.createElement("span");
+  seedHeaderTitle.className = "popover-title";
+  seedHeaderTitle.textContent = "ワールドシード";
+
+  const seedCloseBtn = doc.createElement("button");
+  seedCloseBtn.type = "button";
+  seedCloseBtn.className = "popover-close-btn seed-close-btn";
+  seedCloseBtn.textContent = "×";
+  seedCloseBtn.title = "閉じる";
+  seedCloseBtn.setAttribute?.("aria-label", "閉じる");
+  seedCloseBtn.addEventListener?.("click", () => {
+    closeSeedPopover(true);
+  });
+
+  seedHeaderEl.appendChild?.(seedHeaderTitle);
+  seedHeaderEl.appendChild?.(seedCloseBtn);
+
+  const seedBodyEl = doc.createElement("div");
+  seedBodyEl.className = "popover-body";
 
   const seedCurrentEl = doc.createElement("div");
   seedCurrentEl.className = "seed-current-value";
@@ -525,6 +668,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   }
 
   const seedConfirmMessage = doc.createElement("div");
+  seedConfirmMessage.id = "seed-confirm-message";
   seedConfirmMessage.className = "seed-confirm-message";
   seedConfirmMessage.setAttribute?.("data-testid", "seed-confirm-message");
   seedConfirmMessage.textContent = "";
@@ -536,12 +680,14 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   seedCancelBtn.type = "button";
   seedCancelBtn.className = "seed-cancel-btn";
   seedCancelBtn.setAttribute?.("data-testid", "seed-cancel-btn");
+  seedCancelBtn.setAttribute?.("aria-describedby", "seed-confirm-message");
   seedCancelBtn.textContent = "キャンセル";
 
   const seedConfirmBtn = doc.createElement("button");
   seedConfirmBtn.type = "button";
   seedConfirmBtn.className = "seed-confirm-btn";
   seedConfirmBtn.setAttribute?.("data-testid", "seed-confirm-btn");
+  seedConfirmBtn.setAttribute?.("aria-describedby", "seed-confirm-message");
   seedConfirmBtn.textContent = "確定";
 
   seedConfirmActions.appendChild?.(seedCancelBtn);
@@ -555,6 +701,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (seedConfirmBox.style) {
       seedConfirmBox.style.display = "";
     }
+    seedCancelBtn.focus?.();
   }
 
   function hideSeedConfirm(): void {
@@ -594,6 +741,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     hideSeedConfirm();
     seedInputDirty = false;
     seedInput.value = String(latestWorldSeed);
+    seedInput.focus?.();
   });
 
   seedConfirmBtn.addEventListener?.("click", (e?: unknown) => {
@@ -611,9 +759,12 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   seedControlsRow.appendChild?.(resetBtn);
   seedControlsRow.appendChild?.(randomBtn);
 
-  seedPopoverEl.appendChild?.(seedCurrentEl);
-  seedPopoverEl.appendChild?.(seedControlsRow);
-  seedPopoverEl.appendChild?.(seedConfirmBox);
+  seedBodyEl.appendChild?.(seedCurrentEl);
+  seedBodyEl.appendChild?.(seedControlsRow);
+  seedBodyEl.appendChild?.(seedConfirmBox);
+
+  seedPopoverEl.appendChild?.(seedHeaderEl);
+  seedPopoverEl.appendChild?.(seedBodyEl);
 
   // Info drawer (mobile)
   const infoDrawerEl = doc.createElement("div");
@@ -621,17 +772,35 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   if (infoDrawerEl.style) {
     infoDrawerEl.style.display = "none";
   }
+  infoDrawerEl.setAttribute?.("role", "dialog");
+  infoDrawerEl.setAttribute?.("aria-label", "工場ステータス");
   infoDrawerEl.setAttribute?.("aria-hidden", "true");
+
+  const infoHeaderEl = doc.createElement("div");
+  infoHeaderEl.className = "popover-header";
+
+  const infoHeaderTitle = doc.createElement("span");
+  infoHeaderTitle.className = "popover-title";
+  infoHeaderTitle.textContent = "工場ステータス";
 
   const infoCloseBtn = doc.createElement("button");
   infoCloseBtn.type = "button";
-  infoCloseBtn.className = "info-close-btn";
+  infoCloseBtn.className = "popover-close-btn info-close-btn";
   infoCloseBtn.textContent = "×";
   infoCloseBtn.title = "閉じる";
   infoCloseBtn.setAttribute?.("aria-label", "閉じる");
   infoCloseBtn.addEventListener?.("click", () => {
-    closeInfoDrawer();
+    closeInfoDrawer(true);
   });
+
+  infoHeaderEl.appendChild?.(infoHeaderTitle);
+  infoHeaderEl.appendChild?.(infoCloseBtn);
+
+  const infoBodyEl = doc.createElement("div");
+  infoBodyEl.className = "popover-body";
+
+  const infoGridEl = doc.createElement("div");
+  infoGridEl.className = "info-grid";
 
   const infoContentTutorial = doc.createElement("div");
   infoContentTutorial.className = "info-section info-content-tutorial";
@@ -643,11 +812,11 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
   const infoContentQuests = doc.createElement("div");
   infoContentQuests.className = "info-section info-content-quests";
-  infoContentQuests.textContent = "クエスト：なし";
+  infoContentQuests.textContent = "納品リクエスト：なし";
 
   const infoContentBuildings = doc.createElement("div");
   infoContentBuildings.className = "info-section info-content-buildings";
-  infoContentBuildings.textContent = "稼働/故障:0/0";
+  infoContentBuildings.textContent = "稼働/故障：0 / 0";
 
   const infoContentPower = doc.createElement("div");
   infoContentPower.className = "info-section info-content-power";
@@ -675,7 +844,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   const infoXrayBtn = doc.createElement("button");
   infoXrayBtn.type = "button";
   infoXrayBtn.className = "info-action-btn info-xray-btn";
-  infoXrayBtn.textContent = "X-Ray";
+  infoXrayBtn.textContent = "透過";
   infoXrayBtn.setAttribute?.("aria-pressed", "false");
   infoXrayBtn.setAttribute?.("data-active", "false");
   infoXrayBtn.addEventListener?.("click", () => {
@@ -701,7 +870,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   infoSeedBtn.addEventListener?.("click", (e?: Event) => {
     e?.stopPropagation?.();
     closeInfoDrawer();
-    openSeedPopover();
+    openSeedPopover(infoToggleBtn);
   });
 
   const infoSaveBtn = doc.createElement("button");
@@ -711,7 +880,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   infoSaveBtn.addEventListener?.("click", (e?: Event) => {
     e?.stopPropagation?.();
     closeInfoDrawer();
-    openSavePopover();
+    openSavePopover(infoToggleBtn);
   });
 
   infoDrawerActionsEl.appendChild?.(infoXrayBtn);
@@ -719,17 +888,21 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   infoDrawerActionsEl.appendChild?.(infoSeedBtn);
   infoDrawerActionsEl.appendChild?.(infoSaveBtn);
 
-  infoDrawerEl.appendChild?.(infoCloseBtn);
-  infoDrawerEl.appendChild?.(infoContentTutorial);
-  infoDrawerEl.appendChild?.(infoContentTech);
-  infoDrawerEl.appendChild?.(infoContentQuests);
-  infoDrawerEl.appendChild?.(infoContentBuildings);
-  infoDrawerEl.appendChild?.(infoContentPower);
-  infoDrawerEl.appendChild?.(infoContentStockpile);
-  infoDrawerEl.appendChild?.(infoContentRp);
-  infoDrawerEl.appendChild?.(infoContentRank);
-  infoDrawerEl.appendChild?.(infoContentSpm);
-  infoDrawerEl.appendChild?.(infoDrawerActionsEl);
+  infoGridEl.appendChild?.(infoContentPower);
+  infoGridEl.appendChild?.(infoContentBuildings);
+  infoGridEl.appendChild?.(infoContentRp);
+  infoGridEl.appendChild?.(infoContentRank);
+  infoGridEl.appendChild?.(infoContentSpm);
+  infoGridEl.appendChild?.(infoContentTech);
+
+  infoBodyEl.appendChild?.(infoGridEl);
+  infoBodyEl.appendChild?.(infoContentStockpile);
+  infoBodyEl.appendChild?.(infoContentTutorial);
+  infoBodyEl.appendChild?.(infoContentQuests);
+  infoBodyEl.appendChild?.(infoDrawerActionsEl);
+
+  infoDrawerEl.appendChild?.(infoHeaderEl);
+  infoDrawerEl.appendChild?.(infoBodyEl);
 
   // Save popover
   const savePopoverEl = doc.createElement("div");
@@ -737,17 +910,32 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   if (savePopoverEl.style) {
     savePopoverEl.style.display = "none";
   }
+  savePopoverEl.setAttribute?.("role", "dialog");
+  savePopoverEl.setAttribute?.("aria-label", "セーブ・データ管理");
   savePopoverEl.setAttribute?.("aria-hidden", "true");
+
+  const saveHeaderEl = doc.createElement("div");
+  saveHeaderEl.className = "popover-header";
+
+  const saveHeaderTitle = doc.createElement("span");
+  saveHeaderTitle.className = "popover-title";
+  saveHeaderTitle.textContent = "セーブ・データ管理";
 
   const saveCloseBtn = doc.createElement("button");
   saveCloseBtn.type = "button";
-  saveCloseBtn.className = "save-close-btn";
+  saveCloseBtn.className = "popover-close-btn save-close-btn";
   saveCloseBtn.textContent = "×";
   saveCloseBtn.title = "閉じる";
   saveCloseBtn.setAttribute?.("aria-label", "閉じる");
   saveCloseBtn.addEventListener?.("click", () => {
-    closeSavePopover();
+    closeSavePopover(true);
   });
+
+  saveHeaderEl.appendChild?.(saveHeaderTitle);
+  saveHeaderEl.appendChild?.(saveCloseBtn);
+
+  const saveBodyEl = doc.createElement("div");
+  saveBodyEl.className = "popover-body";
 
   const bestSpmEl = doc.createElement("div");
   bestSpmEl.className = "best-spm-display";
@@ -818,12 +1006,14 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     saveFileInput.click?.();
   });
 
-  savePopoverEl.appendChild?.(saveCloseBtn);
-  savePopoverEl.appendChild?.(bestSpmEl);
-  savePopoverEl.appendChild?.(saveNowBtn);
-  savePopoverEl.appendChild?.(saveExportBtn);
-  savePopoverEl.appendChild?.(saveImportBtn);
-  savePopoverEl.appendChild?.(saveFileInput);
+  saveBodyEl.appendChild?.(bestSpmEl);
+  saveBodyEl.appendChild?.(saveNowBtn);
+  saveBodyEl.appendChild?.(saveExportBtn);
+  saveBodyEl.appendChild?.(saveImportBtn);
+  saveBodyEl.appendChild?.(saveFileInput);
+
+  savePopoverEl.appendChild?.(saveHeaderEl);
+  savePopoverEl.appendChild?.(saveBodyEl);
 
   // Append top bar items (streamlined industrial layout, no tutorial/quest clutter)
   hudEl.appendChild?.(powerEl);
@@ -887,10 +1077,15 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
       const costEl = doc.createElement("div");
       costEl.className = "tech-card-cost";
-      costEl.textContent = `${tech.cost}RP — ${tech.description}`;
+      costEl.textContent = `${tech.cost}RP`;
+
+      const descEl = doc.createElement("div");
+      descEl.className = "tech-card-desc";
+      descEl.textContent = tech.description;
 
       btn.appendChild?.(header);
       btn.appendChild?.(costEl);
+      btn.appendChild?.(descEl);
 
       // Render detailed recipe specifications for recipes unlocked by this tech
       const unlockedRecipes = tech.unlocks
@@ -903,7 +1098,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
           const spec = formatRecipeSpec(recipe);
           const row = doc.createElement("div");
           row.className = "tech-recipe-spec";
-          row.textContent = `${recipe.nameJa}: ${spec.summaryText}`;
+          row.textContent = `${recipe.nameJa}: ${formatRecipeSummaryForUi(spec.summaryText)}`;
           recipesEl.appendChild?.(row);
         }
         btn.appendChild?.(recipesEl);
@@ -949,7 +1144,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
         options.onUnlockTech?.(techId as keyof typeof TECH_CATALOG);
       });
 
-      techButtonMap[techId] = { btn, titleEl, statusEl, costEl, deliveryRows };
+      techButtonMap[techId] = { btn, titleEl, statusEl, costEl, descEl, deliveryRows };
       grid.appendChild?.(btn);
     }
 
@@ -964,7 +1159,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
   const endlessTitle = doc.createElement("div");
   endlessTitle.className = "tech-tier-title";
-  endlessTitle.textContent = "Endless — 拡張研究";
+  endlessTitle.textContent = "継続研究 — 効率強化";
   endlessSection.appendChild?.(endlessTitle);
 
   const endlessGrid = doc.createElement("div");
@@ -997,22 +1192,27 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
     const costEl = doc.createElement("div");
     costEl.className = "tech-card-cost";
-    costEl.textContent = `300RP — ${entry.description}`;
+    costEl.textContent = "300RP";
+
+    const descEl = doc.createElement("div");
+    descEl.className = "tech-card-desc";
+    descEl.textContent = entry.description;
 
     btn.appendChild?.(header);
     btn.appendChild?.(costEl);
+    btn.appendChild?.(descEl);
 
     btn.addEventListener?.("click", () => {
       options.onUnlockTech?.(entry.id);
     });
 
-    endlessButtonMap[entry.id] = { btn, titleEl, statusEl, costEl, meta: entry };
+    endlessButtonMap[entry.id] = { btn, titleEl, statusEl, costEl, descEl, meta: entry };
     endlessGrid.appendChild?.(btn);
   }
 
   endlessSection.appendChild?.(endlessGrid);
   factoryTabPanel.appendChild?.(endlessSection);
-  techDrawerEl.appendChild?.(factoryTabPanel);
+  techDrawerBody.appendChild?.(factoryTabPanel);
 
   // Build AI Tool Expansion (Manual-only) tab inside .tech-drawer
   const aiApStatusEl = doc.createElement("div");
@@ -1030,11 +1230,11 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
   const aiApTextEl = doc.createElement("div");
   aiApTextEl.className = "ai-ap-text";
-  aiApTextEl.textContent = "AP: 12 / 12 (+20/分)";
+  aiApTextEl.textContent = "AP: 12/12 (+20/分 · 満タン)";
 
   const aiToolsNoticeEl = doc.createElement("div");
   aiToolsNoticeEl.className = "ai-tools-notice";
-  aiToolsNoticeEl.textContent = "AI (WebMCP) ツール拡張は手動解放専用です（同じ RP・資材備蓄を消費）";
+  aiToolsNoticeEl.textContent = "プレイヤー手動操作でのみ解放できます（研究ポイントと備蓄資材を消費）";
 
   aiApStatusEl.appendChild?.(aiApTextEl);
   aiApStatusEl.appendChild?.(aiApGaugeBarEl);
@@ -1107,7 +1307,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     aiToolsTabPanel.appendChild?.(section);
   }
 
-  techDrawerEl.appendChild?.(aiToolsTabPanel);
+  techDrawerBody.appendChild?.(aiToolsTabPanel);
 
   // Append popovers to container
   container.appendChild?.(techDrawerEl);
@@ -1115,7 +1315,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   container.appendChild?.(infoDrawerEl);
   container.appendChild?.(savePopoverEl);
 
-  function closeTechDrawer(): void {
+  function closeTechDrawer(restoreFocus = false): void {
     isTechDrawerOpen = false;
     if (techDrawerEl.style) {
       techDrawerEl.style.display = "none";
@@ -1124,9 +1324,12 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     techDrawerEl.setAttribute?.("aria-hidden", "true");
     techToggleBtn.setAttribute?.("aria-expanded", "false");
     techToggleBtn.classList?.remove?.("active");
+    if (restoreFocus) restoreFocusTo(techToggleBtn);
   }
 
-  function closeSeedPopover(): void {
+  function closeSeedPopover(restoreFocus = false): void {
+    const opener = seedOpenerEl ?? seedToggleBtn;
+    seedOpenerEl = null;
     isSeedPopoverOpen = false;
     hideSeedConfirm();
     seedInputDirty = false;
@@ -1138,9 +1341,10 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     seedPopoverEl.setAttribute?.("aria-hidden", "true");
     seedToggleBtn.setAttribute?.("aria-expanded", "false");
     seedToggleBtn.classList?.remove?.("active");
+    if (restoreFocus) restoreFocusTo(opener, infoToggleBtn);
   }
 
-  function closeInfoDrawer(): void {
+  function closeInfoDrawer(restoreFocus = false): void {
     isInfoDrawerOpen = false;
     if (infoDrawerEl.style) {
       infoDrawerEl.style.display = "none";
@@ -1149,9 +1353,11 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     infoDrawerEl.setAttribute?.("aria-hidden", "true");
     infoToggleBtn.setAttribute?.("aria-expanded", "false");
     infoToggleBtn.classList?.remove?.("active");
+    if (restoreFocus) restoreFocusTo(infoToggleBtn);
   }
 
-  function openSeedPopover(): void {
+  function openSeedPopover(opener: HTMLElement = seedToggleBtn): void {
+    seedOpenerEl = opener;
     isSeedPopoverOpen = true;
     hideSeedConfirm();
     if (!seedInputDirty || seedInput.value === "") {
@@ -1167,9 +1373,12 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (isInfoDrawerOpen) closeInfoDrawer();
     if (isSavePopoverOpen) closeSavePopover();
     seedToggleBtn.classList?.add?.("active");
+    seedInput.focus?.();
   }
 
-  function closeSavePopover(): void {
+  function closeSavePopover(restoreFocus = false): void {
+    const opener = saveOpenerEl ?? saveToggleBtn;
+    saveOpenerEl = null;
     isSavePopoverOpen = false;
     if (savePopoverEl.style) {
       savePopoverEl.style.display = "none";
@@ -1178,9 +1387,11 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     savePopoverEl.setAttribute?.("aria-hidden", "true");
     saveToggleBtn.setAttribute?.("aria-expanded", "false");
     saveToggleBtn.classList?.remove?.("active");
+    if (restoreFocus) restoreFocusTo(opener, infoToggleBtn);
   }
 
-  function openSavePopover(): void {
+  function openSavePopover(opener: HTMLElement = saveToggleBtn): void {
+    saveOpenerEl = opener;
     isSavePopoverOpen = true;
     if (savePopoverEl.style) {
       savePopoverEl.style.display = "";
@@ -1192,6 +1403,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (isSeedPopoverOpen) closeSeedPopover();
     if (isInfoDrawerOpen) closeInfoDrawer();
     saveToggleBtn.classList?.add?.("active");
+    saveNowBtn.focus?.();
   }
 
   function applyXRayActive(active: boolean): void {
@@ -1284,7 +1496,45 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     }
   }
 
+  function getActivePopoverDialog(): HTMLElement | null {
+    if (isTechDrawerOpen) return techDrawerEl;
+    if (isSeedPopoverOpen) return seedPopoverEl;
+    if (isInfoDrawerOpen) return infoDrawerEl;
+    if (isSavePopoverOpen) return savePopoverEl;
+    return null;
+  }
+
+  function handleKeyDown(event: KeyboardEvent): void {
+    if (event.key === "Escape") {
+      if (isTechDrawerOpen) closeTechDrawer(true);
+      if (isSeedPopoverOpen) closeSeedPopover(true);
+      if (isInfoDrawerOpen) closeInfoDrawer(true);
+      if (isSavePopoverOpen) closeSavePopover(true);
+      return;
+    }
+    if (event.key === "Tab") {
+      const activeDialog = getActivePopoverDialog();
+      if (!activeDialog) return;
+      const focusables = getFocusableElements(activeDialog);
+      if (focusables.length === 0) return;
+      const first = focusables[0]!;
+      const last = focusables[focusables.length - 1]!;
+      const activeEl = doc.activeElement as HTMLElement | null;
+      const inside = activeEl ? activeDialog.contains?.(activeEl) : false;
+      if (event.shiftKey) {
+        if (!inside || activeEl === first) {
+          event.preventDefault?.();
+          last.focus?.();
+        }
+      } else if (!inside || activeEl === last) {
+        event.preventDefault?.();
+        first.focus?.();
+      }
+    }
+  }
+
   doc.addEventListener?.("click", handleOutsideClick);
+  doc.addEventListener?.("keydown", handleKeyDown);
 
   techToggleBtn.addEventListener?.("click", () => {
     isTechDrawerOpen = !isTechDrawerOpen;
@@ -1300,13 +1550,18 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (isSavePopoverOpen) closeSavePopover();
 
     techToggleBtn.classList?.toggle?.("active", isTechDrawerOpen);
+    if (isTechDrawerOpen) {
+      const activeTab =
+        factoryTabBtn.getAttribute?.("aria-selected") === "true" ? factoryTabBtn : aiToolsTabBtn;
+      activeTab.focus?.();
+    }
   });
 
   seedToggleBtn.addEventListener?.("click", () => {
     if (isSeedPopoverOpen) {
       closeSeedPopover();
     } else {
-      openSeedPopover();
+      openSeedPopover(seedToggleBtn);
     }
   });
 
@@ -1324,13 +1579,16 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (isSavePopoverOpen) closeSavePopover();
 
     infoToggleBtn.classList?.toggle?.("active", isInfoDrawerOpen);
+    if (isInfoDrawerOpen) {
+      infoCloseBtn.focus?.();
+    }
   });
 
   saveToggleBtn.addEventListener?.("click", () => {
     if (isSavePopoverOpen) {
       closeSavePopover();
     } else {
-      openSavePopover();
+      openSavePopover(saveToggleBtn);
     }
   });
 
@@ -1347,7 +1605,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
       const normalized = Number.isFinite(bestSpm) ? Math.max(0, Math.round(bestSpm * 10) / 10) : 0;
       const text = `このシード最高 SPM: ${normalized}`;
       bestSpmEl.textContent = text;
-      rankEl.title = text;
+      rankEl.title = `工場評価ランク (${text})`;
     },
 
     setSpeed(speed: number): void {
@@ -1457,6 +1715,16 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
       // Update tech tree cards non-destructively (keep unlocked visible with "済" badge)
       const unlockedTechs = new Set(world.unlockedTechs || []);
+      const totalBaseTechs = Object.keys(TECH_CATALOG).length;
+      const unlockedBaseTechCount = Object.keys(TECH_CATALOG).filter((id) => unlockedTechs.has(id)).length;
+      const techProgressPct =
+        totalBaseTechs > 0
+          ? Math.max(0, Math.min(100, Math.round((unlockedBaseTechCount / totalBaseTechs) * 100)))
+          : 0;
+      factoryTechStatusTextEl.textContent = `研究ポイント: ${summary.researchPoints} RP · 解放済み ${unlockedBaseTechCount}/${totalBaseTechs}`;
+      if (factoryTechFillEl.style) {
+        factoryTechFillEl.style.width = `${techProgressPct}%`;
+      }
       if (techToggleBtn.style) {
         techToggleBtn.style.display = "";
       }
@@ -1466,13 +1734,14 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
         const tech = TECH_CATALOG[techId];
         if (!refs || !tech) continue;
 
-        const { btn, titleEl, statusEl, costEl, deliveryRows } = refs;
+        const { btn, titleEl, statusEl, costEl, descEl, deliveryRows } = refs;
         const cost = tech.cost;
         const isUnlocked = unlockedTechs.has(techId);
         const missingPrereqs = getMissingPrerequisites(world, techId as TechId);
         const missingDeliveries = getMissingDeliveries(world, techId as TechId);
 
         titleEl.textContent = tech.nameJa;
+        descEl.textContent = tech.description;
 
         // Update required delivery progress bars regardless of state
         for (const row of deliveryRows) {
@@ -1496,7 +1765,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
           btn.setAttribute?.("data-unlocked", "true");
           btn.setAttribute?.("data-unlockable", "false");
           statusEl.textContent = "済";
-          costEl.textContent = `解放済み (${cost}RP) — ${tech.description}`;
+          costEl.textContent = `解放済み (${cost}RP)`;
           btn.title = `${tech.nameJa} - 解放済み`;
         } else if (missingPrereqs.length > 0) {
           btn.disabled = true;
@@ -1504,7 +1773,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
           btn.setAttribute?.("data-unlockable", "false");
           const prereqLabels = missingPrereqs.map((p) => TECH_CATALOG[p]?.nameJa ?? p).join(", ");
           statusEl.textContent = "要前提";
-          costEl.textContent = `${cost}RP / 要:${prereqLabels}`;
+          costEl.textContent = `${cost}RP · 要:${prereqLabels}`;
           btn.title = `${tech.nameJa} - 前提技術：${prereqLabels}（未解放）`;
         } else if (missingDeliveries.length > 0) {
           btn.disabled = true;
@@ -1514,7 +1783,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
             .map((d) => `${MATERIAL_CATALOG[d.material]?.nameJa ?? d.material} ${d.delivered}/${d.required}`)
             .join(", ");
           statusEl.textContent = "要納品";
-          costEl.textContent = `${cost}RP / 要納品:${deliveryLabels}`;
+          costEl.textContent = `${cost}RP · 要納品:${deliveryLabels}`;
           btn.title = `${tech.nameJa} - 納品条件未達成：${deliveryLabels}`;
         } else if ((world.researchPoints ?? 0) < cost) {
           btn.disabled = true;
@@ -1528,7 +1797,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
           btn.setAttribute?.("data-unlocked", "false");
           btn.setAttribute?.("data-unlockable", "true");
           statusEl.textContent = "解放可";
-          costEl.textContent = `${cost}RP — ${tech.description}`;
+          costEl.textContent = `${cost}RP`;
           btn.title = `${tech.nameJa} - RP コスト：${cost}`;
         }
       }
@@ -1537,7 +1806,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
       for (const entry of ENDLESS_TECH_ENTRIES) {
         const mapped = endlessButtonMap[entry.id];
         if (!mapped) continue;
-        const { btn, titleEl, statusEl, costEl } = mapped;
+        const { btn, titleEl, statusEl, costEl, descEl } = mapped;
         const level = getEndlessResearchLevel(world, entry.id);
         const cost = getEndlessResearchCost(world, entry.id);
         const missingPrereqs = getMissingPrerequisites(world, entry.id);
@@ -1548,25 +1817,26 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
         btn.setAttribute?.("data-level", String(level));
         btn.setAttribute?.("data-unlocked", "false");
         titleEl.textContent = `${entry.nameJa} Lv.${level}`;
+        descEl.textContent = entry.description;
 
         if (missingPrereqs.length > 0) {
           btn.disabled = true;
           btn.setAttribute?.("data-unlockable", "false");
           const prereqLabels = missingPrereqs.map((p) => TECH_CATALOG[p]?.nameJa ?? p).join(", ");
           statusEl.textContent = "要前提";
-          costEl.textContent = `${cost}RP / 要:${prereqLabels}`;
+          costEl.textContent = `${cost}RP · 要:${prereqLabels}`;
           btn.title = `${entry.nameJa} Lv.${level} - 前提技術：${prereqLabels}（未解放）`;
         } else if ((world.researchPoints ?? 0) < cost) {
           btn.disabled = true;
           btn.setAttribute?.("data-unlockable", "false");
           statusEl.textContent = "RP不足";
-          costEl.textContent = `${cost}RP — ${entry.description}`;
+          costEl.textContent = `${cost}RP (現在:${world.researchPoints ?? 0})`;
           btn.title = `${entry.nameJa} Lv.${level} → Lv.${level + 1} - RP コスト：${cost}（現在：${world.researchPoints ?? 0}）`;
         } else {
           btn.disabled = false;
           btn.setAttribute?.("data-unlockable", "true");
           statusEl.textContent = "研究可";
-          costEl.textContent = `${cost}RP — ${entry.description}`;
+          costEl.textContent = `${cost}RP`;
           btn.title = `${entry.nameJa} Lv.${level} → Lv.${level + 1} - RP コスト：${cost}`;
         }
       }
@@ -1578,12 +1848,13 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
       if (aiApGaugeFillEl.style) {
         aiApGaugeFillEl.style.width = `${apPct}%`;
       }
+      const nextApSeconds = (caps.ap.nextApInTicks / TICKS_PER_SECOND).toFixed(1);
       const nextApLabel =
-        caps.ap.nextApInTicks > 0 ? `次AP: ${caps.ap.nextApInTicks}t` : "満タン";
+        caps.ap.nextApInTicks > 0 ? `次回復 ${nextApSeconds}秒` : "満タン";
       const zeroApLabel = hasToolNode(world, "tool_auto_repair")
-        ? ` | 0-AP操作残: ${caps.ap.zeroApOpsRemainingThisTick}/10`
+        ? " · 軽量操作無料枠あり"
         : "";
-      aiApTextEl.textContent = `AP: ${caps.ap.current}/${caps.ap.max} (+${caps.ap.regenPerMinute}/分 | ${nextApLabel}${zeroApLabel})`;
+      aiApTextEl.textContent = `AP: ${caps.ap.current}/${caps.ap.max} (+${caps.ap.regenPerMinute}/分 · ${nextApLabel}${zeroApLabel})`;
 
       for (const nodeId of TOOL_NODE_ORDER) {
         const mapped = aiToolButtonMap[nodeId];
@@ -1667,7 +1938,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
       // Info drawer quests section
       const activeQuests = getActiveQuests(world);
       if (activeQuests.length === 0) {
-        infoContentQuests.textContent = "クエスト：なし";
+        infoContentQuests.textContent = "納品リクエスト：なし";
       } else {
         const questLabels: string[] = [];
         for (const quest of activeQuests) {
@@ -1681,12 +1952,13 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
           const remainingTicks = Math.max(0, QUEST_DURATION_TICKS - (world.tick - quest.startedAtTick));
           questLabels.push(`[${parts.join(", ")} 残り${Math.ceil(remainingTicks / TICKS_PER_MINUTE)}分]`);
         }
-        infoContentQuests.textContent = `クエスト：${questLabels.join(", ")}`;
+        infoContentQuests.textContent = `納品リクエスト：${questLabels.join(", ")}`;
       }
     },
 
     destroy(): void {
       doc.removeEventListener?.("click", handleOutsideClick);
+      doc.removeEventListener?.("keydown", handleKeyDown);
       closeTechDrawer();
       closeSeedPopover();
       closeInfoDrawer();

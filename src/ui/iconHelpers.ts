@@ -193,3 +193,11 @@ export function getVariantDisplayName(type: BuildingType, variantId?: string): s
   const def = findVariantDef(type, variantId);
   return def?.nameJa ?? getBuildingDisplayName(type);
 }
+
+/**
+ * Format a catalog recipe summary string for player-facing UI display
+ * (converts ASCII arrow `->` to typographic arrow `→` and unifies `鉱滓` to `スラグ`).
+ */
+export function formatRecipeSummaryForUi(summaryText: string): string {
+  return summaryText.replace(/\s*->\s*/g, " → ").replace(/鉱滓/g, "スラグ");
+}

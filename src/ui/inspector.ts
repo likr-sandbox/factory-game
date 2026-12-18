@@ -48,6 +48,7 @@ import {
   createBuildingIconCanvas,
   createMaterialIconCanvas,
   createWrenchSvg,
+  formatRecipeSummaryForUi,
   getBuildingDisplayName,
   getVariantDisplayName,
 } from "./iconHelpers";
@@ -72,11 +73,11 @@ export interface InspectorHandle {
 const LABELS = {
   repair: "修理",
   recipe: "レシピ選択",
-  filter: "フィルター素材:",
-  underground: "交差ブリッジモード:",
-  outputSplit: "出力ポート分配:",
-  sensor: "センサー情報:",
-  none: "建物なし",
+  filter: "フィルター素材",
+  underground: "接続方向",
+  outputSplit: "出力ポート分配",
+  sensor: "センサー監視",
+  none: "施設なし",
   faulted: "(故障)",
   noneChip: "なし",
 };
@@ -153,6 +154,8 @@ export function createInspector(
   const doc = container.ownerDocument;
   const panel = doc.createElement("div");
   panel.className = "inspector-panel";
+  panel.setAttribute?.("role", "region");
+  panel.setAttribute?.("aria-label", "施設インスペクタ");
 
   // Header (.inspector-header)
   const header = doc.createElement("div");
@@ -169,26 +172,34 @@ export function createInspector(
   let currentIconCanvas: HTMLCanvasElement | null = null;
   let lastIconKey: string | null = null;
 
+  const titleStack = doc.createElement("div");
+  titleStack.className = "inspector-title-stack";
+  titleGroup.appendChild(titleStack);
+
   const titleEl = doc.createElement("span");
   titleEl.className = "inspector-title";
   titleEl.textContent = "インスペクタ";
-  titleGroup.appendChild(titleEl);
+  titleStack.appendChild(titleEl);
+
+  const metaRow = doc.createElement("div");
+  metaRow.className = "inspector-meta-row";
+  titleStack.appendChild(metaRow);
 
   const coordEl = doc.createElement("span");
   coordEl.className = "inspector-coord";
   setDisplay(coordEl, "none");
-  titleGroup.appendChild(coordEl);
+  metaRow.appendChild(coordEl);
 
   const dirBadgeEl = doc.createElement("span");
   dirBadgeEl.className = "inspector-dir-badge";
   setDisplay(dirBadgeEl, "none");
-  titleGroup.appendChild(dirBadgeEl);
+  metaRow.appendChild(dirBadgeEl);
 
   const footprintBadgeEl = doc.createElement("span");
   footprintBadgeEl.className = "inspector-footprint";
   footprintBadgeEl.setAttribute?.("data-testid", "inspector-footprint");
   setDisplay(footprintBadgeEl, "none");
-  titleGroup.appendChild(footprintBadgeEl);
+  metaRow.appendChild(footprintBadgeEl);
 
   const ledEl = doc.createElement("span");
   ledEl.className = "inspector-led ok";
@@ -200,24 +211,36 @@ export function createInspector(
 
   const closeBtn = doc.createElement("button") as HTMLButtonElement;
   closeBtn.type = "button";
-  closeBtn.className = "inspector-close-btn";
+  closeBtn.className = "popover-close-btn inspector-close-btn";
   closeBtn.setAttribute?.("data-testid", "inspector-close-btn");
   closeBtn.setAttribute?.("aria-label", "インスペクタを閉じる");
   closeBtn.textContent = "×";
   closeBtn.addEventListener?.("click", () => callbacks.onClose?.());
   header.appendChild(closeBtn);
 
+  // Scrollable body (.inspector-body)
+  const body = doc.createElement("div");
+  body.className = "inspector-body";
+  panel.appendChild(body);
+
+  // Pinned footer (.inspector-footer)
+  const footer = doc.createElement("div");
+  footer.className = "inspector-footer";
+  setDisplay(footer, "none");
+  panel.appendChild(footer);
+
   container.appendChild(panel);
 
   // Summary info readout (.inspector-info)
   const infoDiv = doc.createElement("div");
   infoDiv.className = "inspector-info";
-  panel.appendChild(infoDiv);
+  body.appendChild(infoDiv);
 
   // 600-tick rolling utilization readout (.inspector-utilization)
   const utilizationDiv = doc.createElement("div");
   utilizationDiv.className = "inspector-utilization";
   utilizationDiv.setAttribute?.("data-testid", "inspector-utilization");
+  utilizationDiv.setAttribute?.("data-util-state", "idle");
   setDisplay(utilizationDiv, "none");
   const utilizationRateEl = doc.createElement("div");
   utilizationRateEl.className = "inspector-utilization-rate";
@@ -225,14 +248,14 @@ export function createInspector(
   utilizationOutputEl.className = "inspector-utilization-output";
   utilizationDiv.appendChild(utilizationRateEl);
   utilizationDiv.appendChild(utilizationOutputEl);
-  panel.appendChild(utilizationDiv);
+  body.appendChild(utilizationDiv);
 
   // Deposit text readout (.inspector-deposit-info, preserving data-testid contract)
   const depositInfo = doc.createElement("div");
   depositInfo.className = "inspector-deposit-info";
   depositInfo.setAttribute?.("data-testid", "inspector-deposit-info");
   setDisplay(depositInfo, "none");
-  panel.appendChild(depositInfo);
+  body.appendChild(depositInfo);
 
   // Deposit remaining bar (.inspector-meter > .inspector-deposit-bar)
   const depositMeter = doc.createElement("div");
@@ -255,14 +278,14 @@ export function createInspector(
   depositBar.appendChild(depositFill);
   depositMeter.appendChild(depositMeterLabelRow);
   depositMeter.appendChild(depositBar);
-  panel.appendChild(depositMeter);
+  body.appendChild(depositMeter);
 
   // Input / Output buffers (.inspector-buffers)
   const buffersDiv = doc.createElement("div");
   buffersDiv.className = "inspector-buffers";
   buffersDiv.setAttribute?.("data-testid", "inspector-buffers");
   setDisplay(buffersDiv, "none");
-  panel.appendChild(buffersDiv);
+  body.appendChild(buffersDiv);
 
   // Craft progress meter (.inspector-progress-bar)
   const craftMeter = doc.createElement("div");
@@ -285,7 +308,7 @@ export function createInspector(
   craftBar.appendChild(craftFill);
   craftMeter.appendChild(craftLabelRow);
   craftMeter.appendChild(craftBar);
-  panel.appendChild(craftMeter);
+  body.appendChild(craftMeter);
 
   // Thermal Load meter (.inspector-load-bar) with 55% sensor threshold marker (.inspector-threshold-55)
   const threshold55Value = Math.round(OVERLOAD_THRESHOLD * SENSOR_NORMAL_CLAMP_RATIO);
@@ -295,7 +318,7 @@ export function createInspector(
   const loadLabelRow = doc.createElement("div");
   loadLabelRow.className = "inspector-meter-label";
   const loadTitle = doc.createElement("span");
-  loadTitle.textContent = `熱負荷 (保護上限 55%: ${threshold55Value})`;
+  loadTitle.textContent = "熱負荷 (センサー保護上限 55%)";
   const loadValue = doc.createElement("span");
   loadLabelRow.appendChild(loadTitle);
   loadLabelRow.appendChild(loadValue);
@@ -312,12 +335,12 @@ export function createInspector(
   loadThresholdMarker.setAttribute?.("data-threshold", String(threshold55Value));
   loadThresholdMarker.setAttribute?.("data-max", String(OVERLOAD_THRESHOLD));
   loadThresholdMarker.setAttribute?.("aria-hidden", "true");
-  loadThresholdMarker.title = `センサー保護上限 55% (${threshold55Value} / ${OVERLOAD_THRESHOLD})`;
+  loadThresholdMarker.title = "センサー保護上限 55%";
   loadBar.appendChild(loadFill);
   loadBar.appendChild(loadThresholdMarker);
   loadMeter.appendChild(loadLabelRow);
   loadMeter.appendChild(loadBar);
-  panel.appendChild(loadMeter);
+  body.appendChild(loadMeter);
 
   // Fuel remaining meter (.inspector-fuel-bar)
   const fuelMeter = doc.createElement("div");
@@ -340,13 +363,13 @@ export function createInspector(
   fuelBar.appendChild(fuelFill);
   fuelMeter.appendChild(fuelLabelRow);
   fuelMeter.appendChild(fuelBar);
-  panel.appendChild(fuelMeter);
+  body.appendChild(fuelMeter);
 
   // Interactive chip selectors container (.inspector-chips)
   const chipsContainer = doc.createElement("div");
   chipsContainer.className = "inspector-chips";
   setDisplay(chipsContainer, "none");
-  panel.appendChild(chipsContainer);
+  body.appendChild(chipsContainer);
 
   // Recipe chip section
   const recipeSection = doc.createElement("div");
@@ -422,7 +445,7 @@ export function createInspector(
   sensorAlertInfo.className = "inspector-sensor-alert";
   sensorAlertInfo.setAttribute?.("data-testid", "inspector-sensor-alert");
   sensorAlertSection.appendChild(sensorAlertInfo);
-  panel.appendChild(sensorAlertSection);
+  body.appendChild(sensorAlertSection);
 
   // Action footer buttons (.inspector-actions)
   const actionsBar = doc.createElement("div");
@@ -465,7 +488,7 @@ export function createInspector(
     }
   });
   actionsBar.appendChild(demolishBtn);
-  panel.appendChild(actionsBar);
+  footer.appendChild(actionsBar);
 
   // Repair button (.inspector-repair-btn, shown when faulted)
   const repairBtn = doc.createElement("button") as HTMLButtonElement;
@@ -484,7 +507,7 @@ export function createInspector(
       callbacks.onRepair(currentCoord.x, currentCoord.y);
     }
   });
-  panel.appendChild(repairBtn);
+  footer.appendChild(repairBtn);
 
   // Internal state
   let currentCoord: { x: number; y: number } | null = null;
@@ -499,8 +522,8 @@ export function createInspector(
 
   // Populate underground mode chips once
   for (const [mode, label] of [
-    ["in", "入口 (in)"],
-    ["out", "出口 (out)"],
+    ["in", "入口"],
+    ["out", "出口"],
   ] as const) {
     const btn = doc.createElement("button") as HTMLButtonElement;
     btn.type = "button";
@@ -572,11 +595,12 @@ export function createInspector(
 
       const specSpan = doc.createElement("span");
       specSpan.className = "inspector-chip-spec";
-      specSpan.textContent = `${spec.summaryText} · ${powerKw}kW`;
+      const uiSummary = formatRecipeSummaryForUi(spec.summaryText);
+      specSpan.textContent = `${uiSummary} · ${powerKw}kW`;
       textWrap.appendChild(specSpan);
 
       btn.appendChild(textWrap);
-      btn.title = `${recipe.nameJa}: ${spec.summaryText} / 消費 ${powerKw}kW`;
+      btn.title = `${recipe.nameJa}: ${uiSummary} / 消費 ${powerKw}kW`;
 
       const recipeId = id as RecipeId;
       btn.disabled = worldStateForRecipeCheck
@@ -753,10 +777,12 @@ export function createInspector(
     const sensor = sensorTile?.buildingId ? world.buildings[sensorTile.buildingId] : undefined;
     if (sensor?.faulted) {
       sensorAlertInfo.textContent = "センサー故障中";
+      sensorAlertInfo.setAttribute?.("data-alert-state", "fault");
       return;
     }
     if ((world.power?.powerRatio ?? 1) < SENSOR_MIN_POWER_RATIO) {
       sensorAlertInfo.textContent = "電力不足のため停止";
+      sensorAlertInfo.setAttribute?.("data-alert-state", "warn");
       return;
     }
 
@@ -777,8 +803,8 @@ export function createInspector(
         if (!building || seenBuildings.has(building.id)) continue;
         seenBuildings.add(building.id);
 
-        const buildingName = getBuildingDisplayName(building.type);
-        const label = `${buildingName}(${nx},${ny})`;
+        const buildingName = getVariantDisplayName(building.type, building.variantId);
+        const label = `${buildingName}(${building.x},${building.y})`;
 
         if (building.faulted) {
           alerts.push(`${label}:故障`);
@@ -806,7 +832,13 @@ export function createInspector(
       }
     }
 
-    sensorAlertInfo.textContent = alerts.length > 0 ? alerts.join(", ") : "異常なし";
+    if (alerts.length > 0) {
+      sensorAlertInfo.textContent = alerts.join(", ");
+      sensorAlertInfo.setAttribute?.("data-alert-state", "warn");
+    } else {
+      sensorAlertInfo.textContent = "異常なし";
+      sensorAlertInfo.setAttribute?.("data-alert-state", "ok");
+    }
   }
 
   function safeVariantDef(type: BuildingState["type"], variantId?: string): BuildingVariantDef | undefined {
@@ -898,6 +930,7 @@ export function createInspector(
       setDisplay(sensorAlertSection, "none");
       setDisplay(actionsBar, "none");
       setDisplay(repairBtn, "none");
+      setDisplay(footer, "none");
       return;
     }
 
@@ -935,18 +968,18 @@ export function createInspector(
           infoDiv.setAttribute?.("data-lakeside", lakeside ? "true" : "false");
           infoText += lakeside ? " | 湖畔 +720 kW" : " | 内陸 +480 kW";
         }
-        infoText += ` | 残り燃料: ${fuelTicks}t (${fuelSeconds}秒)`;
+        infoText += ` | 残り燃料: ${fuelSeconds}秒`;
       }
     } else if (building.type === "sensor") {
       infoText +=
         variantId === "wide_radar"
-          ? " | 5×5 監視 / 熱負荷 -20% (クランプなし)"
+          ? " | 5×5 監視 / 熱負荷 -20% (上限保護なし)"
           : " | 3×3 監視 / 熱負荷 -50% (上限55%)";
     } else if (building.type === "underground_belt") {
       infoText +=
         variantId === "long_bridge"
-          ? " | 最大 8 マス / 10/s (3kW/端)"
-          : " | 最大 4 マス / 6/s";
+          ? " | 最大 8 マス / 600/分 (3kW/端)"
+          : " | 最大 4 マス / 360/分";
     } else if (building.type === "recycler") {
       if (variantId === "refining_separator") {
         const processed = building.recycleExtractCounter ?? 0;
@@ -965,6 +998,13 @@ export function createInspector(
     // 600-tick rolling utilization readout (omitted for sensor/hub)
     const util = getBuildingUtilization(world, building);
     if (util) {
+      const utilState =
+        util.utilizationPct >= 60
+          ? "ok"
+          : util.starvedPct > 0 || util.blockedPct > 0
+            ? "warn"
+            : "idle";
+      utilizationDiv.setAttribute?.("data-util-state", utilState);
       utilizationRateEl.textContent = `稼働率: ${util.utilizationPct}% (不足 ${util.starvedPct}% / 詰まり ${util.blockedPct}%)`;
       utilizationOutputEl.textContent =
         building.type === "coal_generator"
@@ -993,7 +1033,7 @@ export function createInspector(
     if (craftTicks !== null) {
       const progress = Math.max(0, Math.round(building.craftProgress));
       const pct = Math.max(0, Math.min(100, Math.round((progress / craftTicks) * 100)));
-      craftValue.textContent = `${progress}/${craftTicks}t (${pct}%)`;
+      craftValue.textContent = `${pct}%`;
       if (craftFill.style) craftFill.style.width = `${pct}%`;
       craftBar.setAttribute?.("aria-valuemax", String(craftTicks));
       craftBar.setAttribute?.("aria-valuenow", String(progress));
@@ -1008,13 +1048,13 @@ export function createInspector(
       const pct = Math.max(0, Math.min(100, Math.round((loadVal / OVERLOAD_THRESHOLD) * 100)));
       const protectedBySensor = isSensorProtected(world, building);
       if (protectedBySensor) {
-        loadTitle.textContent = `熱負荷 (センサー保護上限 55%: ${threshold55Value})`;
+        loadTitle.textContent = "熱負荷 (センサー保護上限 55%)";
         setDisplay(loadThresholdMarker, "block");
       } else {
         loadTitle.textContent = "熱負荷 (センサー未保護)";
         setDisplay(loadThresholdMarker, "none");
       }
-      loadValue.textContent = `${loadVal} / ${OVERLOAD_THRESHOLD} (${pct}%)`;
+      loadValue.textContent = `${pct}%`;
       if (loadFill.style) loadFill.style.width = `${pct}%`;
       loadBar.setAttribute?.("aria-valuemax", String(OVERLOAD_THRESHOLD));
       loadBar.setAttribute?.("aria-valuenow", String(loadVal));
@@ -1028,7 +1068,7 @@ export function createInspector(
       const fuelTicks = Math.max(0, Math.round(building.fuelTicksRemaining ?? 0));
       const fuelSeconds = (fuelTicks / TICKS_PER_SECOND).toFixed(1);
       const pct = Math.max(0, Math.min(100, Math.round((fuelTicks / COAL_FUEL_TICKS) * 100)));
-      fuelValue.textContent = `${fuelTicks}t (${fuelSeconds}秒)`;
+      fuelValue.textContent = `${fuelSeconds}秒 (${pct}%)`;
       if (fuelFill.style) fuelFill.style.width = `${pct}%`;
       fuelBar.setAttribute?.("aria-valuemax", String(COAL_FUEL_TICKS));
       fuelBar.setAttribute?.("aria-valuenow", String(fuelTicks));
@@ -1056,7 +1096,7 @@ export function createInspector(
       if (activeRecipe && activeRecipe.building === building.type) {
         const activeSpec = formatRecipeSpec(activeRecipe);
         const powerKw = getRecipePowerKw(activeRecipe.id, building.type, variantId);
-        recipeSpecEl.textContent = `${activeRecipe.nameJa}: ${activeSpec.summaryText} · ${powerKw}kW`;
+        recipeSpecEl.textContent = `${activeRecipe.nameJa}: ${formatRecipeSummaryForUi(activeSpec.summaryText)} · ${powerKw}kW`;
         setDisplay(recipeSpecEl, "block");
       } else {
         recipeSpecEl.textContent = "";
@@ -1132,6 +1172,7 @@ export function createInspector(
     eyedropBtn.disabled = isHub;
     demolishBtn.disabled = isHub;
     setDisplay(actionsBar, "flex");
+    setDisplay(footer, "flex");
 
     // Repair button (shown when faulted) with repair cost
     if (building.faulted) {

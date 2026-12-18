@@ -1055,6 +1055,7 @@ export function registerFactoryWebMcpTools(options: {
       durationMs,
       resultSummary: errorMessage.slice(0, 200),
       error: errorMessage,
+      errorCode: result.error.code,
     };
     history.push(entry);
     onToolExecuted?.(entry);
@@ -1151,6 +1152,7 @@ export function registerFactoryWebMcpTools(options: {
           durationMs,
           resultSummary: errorMessage.slice(0, 200),
           error: errorMessage,
+          errorCode: errorObj?.code,
         };
       }
 

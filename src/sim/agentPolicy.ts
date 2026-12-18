@@ -81,7 +81,7 @@ export const TOOL_NODE_CATALOG: Record<ToolNodeId, ToolNodeDef> = {
     branch: "recon",
     nameJa: "広域資源偵察",
     descriptionJa:
-      "find_resources（最大12件）解放、inspect_region 11×11 拡張・鉱床残量表示",
+      "資源探索（最大12件）を解放。エリア調査を11×11へ拡張し、鉱脈残量を確認可能",
     rpCost: 60,
     stockpileCost: { iron_plate: 20, copper_plate: 10 },
     prerequisites: [],
@@ -91,7 +91,7 @@ export const TOOL_NODE_CATALOG: Record<ToolNodeId, ToolNodeDef> = {
     branch: "recon",
     nameJa: "稼働テレメトリ",
     descriptionJa:
-      "get_metrics（センサー圏・ハブ周囲）解放、バッファ・負荷・600t稼働率・レシピ毎分レート表示",
+      "稼働計測（ハブ周囲・センサー圏）を解放。入出力在庫・熱負荷・稼働率・毎分生産レートを確認可能",
     rpCost: 120,
     stockpileCost: { iron_gear: 12, copper_wire: 18 },
     prerequisites: ["tool_survey"],
@@ -101,7 +101,7 @@ export const TOOL_NODE_CATALOG: Record<ToolNodeId, ToolNodeDef> = {
     branch: "recon",
     nameJa: "全域スキャン",
     descriptionJa:
-      "find_resources クラスタ集約＆無制限（1 AP）、inspect_region 24×24（0 AP）、get_metrics 全域＆カスタム窓（0 AP）",
+      "資源探索を鉱脈群ごとに無制限化（1 AP）。エリア調査（24×24）と全域の稼働計測をAP消費なしで実行",
     rpCost: 220,
     stockpileCost: { steel_plate: 12, circuit_board: 8 },
     prerequisites: ["tool_telemetry"],
@@ -113,7 +113,7 @@ export const TOOL_NODE_CATALOG: Record<ToolNodeId, ToolNodeDef> = {
     branch: "construction",
     nameJa: "ライン施工・置換",
     descriptionJa:
-      "place_belt_line（長さ12まで）解放、place_building(replace: true)・全施設1 AP、remove_area 3×3、AP上限20 / 回復35/分",
+      "ベルト一括敷設（最大12マス）と既存施設の上書き置換を解放。建設一律1 AP・撤去3×3・AP上限20（35/分）",
     rpCost: 70,
     stockpileCost: { iron_plate: 24, iron_gear: 8 },
     prerequisites: [],
@@ -123,9 +123,9 @@ export const TOOL_NODE_CATALOG: Record<ToolNodeId, ToolNodeDef> = {
   tool_batch_small: {
     id: "tool_batch_small",
     branch: "construction",
-    nameJa: "小規模バッチ施工",
+    nameJa: "小規模一括施工",
     descriptionJa:
-      "batch_actions（最大8件・非atomic）解放、place_belt_line 長さ24（2 AP）、remove_area 8×8、AP上限36 / 回復60/分",
+      "複数操作の一括実行（最大8件）を解放。ベルト敷設24マス（2 AP）・撤去8×8・AP上限36（60/分）",
     rpCost: 150,
     stockpileCost: { iron_plate: 35, iron_gear: 16, copper_wire: 16 },
     prerequisites: ["tool_belt_line"],
@@ -135,9 +135,9 @@ export const TOOL_NODE_CATALOG: Record<ToolNodeId, ToolNodeDef> = {
   tool_batch_atomic: {
     id: "tool_batch_atomic",
     branch: "construction",
-    nameJa: "アトミック一括施工",
+    nameJa: "完全一括施工",
     descriptionJa:
-      "batch_actions 最大32件・atomic対応・AP 20%割引、place_belt_line 無制限（1 AP）、remove_area 16×16、AP上限64 / 回復100/分",
+      "最大32件の一括実行（失敗時自動取消・AP 20%割引）を解放。ベルト敷設無制限（1 AP）・撤去16×16・AP上限64（100/分）",
     rpCost: 300,
     stockpileCost: { steel_plate: 20, circuit_board: 12 },
     prerequisites: ["tool_batch_small"],
@@ -149,9 +149,9 @@ export const TOOL_NODE_CATALOG: Record<ToolNodeId, ToolNodeDef> = {
   tool_ops_control: {
     id: "tool_ops_control",
     branch: "operations",
-    nameJa: "精密設備制御",
+    nameJa: "精密施設制御",
     descriptionJa:
-      "rotate_building 解放、filterMaterial・undergroundMode・outputSplit・set_recipe({ repair: true }) 解放",
+      "施設の回転・個別修理と詳細設定（フィルター選別・交差ブリッジ入出力・大型炉の出力分配）を解放",
     rpCost: 55,
     stockpileCost: { iron_plate: 16, copper_wire: 12 },
     prerequisites: [],
@@ -161,7 +161,7 @@ export const TOOL_NODE_CATALOG: Record<ToolNodeId, ToolNodeDef> = {
     branch: "operations",
     nameJa: "自動保全・一括修理",
     descriptionJa:
-      "repair_all（2 AP、センサー圏最大4棟 / wide_telemetry時全域）解放、回転・設定変更が毎tick10回まで0 AP",
+      "故障施設の一括修理（2 AP・センサー圏最大4棟／広域レーダー運用時は全域）を解放。回転・設定変更の軽量操作をAP消費なしで実行",
     rpCost: 160,
     stockpileCost: { iron_gear: 16, copper_wire: 20, steel_plate: 8 },
     prerequisites: ["tool_ops_control"],

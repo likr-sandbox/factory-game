@@ -31,6 +31,7 @@ import { createInspector, type InspectorHandle } from "./ui/inspector";
 import { mountTutorialCard, type TutorialCardHandle } from "./ui/tutorialCard";
 import { registerFactoryWebMcpTools } from "./webmcp/bridge";
 import { mountWebMcpPanel } from "./ui/webmcpPanel";
+import { getVariantDisplayName } from "./ui/iconHelpers";
 import type { ModelContextLike, WebMcpHandle, ToolCallLogEntry } from "./webmcp/types";
 import { TICKS_PER_SECOND } from "./sim/constants";
 import { serializeWorld, deserializeWorld } from "./sim/save";
@@ -695,12 +696,12 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         } else {
           inputState.eyedropPending = true;
           inputState.mode = "inspect";
-          paletteBar?.setFeedback("コピーする建物をクリック/タップしてください", "info");
+          paletteBar?.setFeedback("コピーする施設をクリック/タップしてください", "info");
         }
       } else {
         inputState.eyedropPending = true;
         inputState.mode = "inspect";
-        paletteBar?.setFeedback("コピーする建物をクリック/タップしてください", "info");
+        paletteBar?.setFeedback("コピーする施設をクリック/タップしてください", "info");
       }
       paletteBar?.sync(activeWorld, inputState);
     },
@@ -875,7 +876,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       parts.push(`${matJa} ${info.deposit.remaining}/${info.deposit.initialAmount}`);
     }
     if (info.building) {
-      const bldJa = BUILDING_CATALOG[info.building.type]?.nameJa ?? info.building.type;
+      const bldJa = getVariantDisplayName(info.building.type, info.building.variantId);
       const statusJa = info.building.faulted
         ? "故障"
         : info.building.blockedTicks >= 10
@@ -916,6 +917,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       const textSpan = doc.createElement("span");
       textSpan.className = "ai-action-banner-text";
       const jumpBtn = doc.createElement("button");
+      jumpBtn.type = "button";
       jumpBtn.className = "ai-action-jump-btn";
       jumpBtn.textContent = "現場へ移動";
       jumpBtn.addEventListener?.("click", () => {
@@ -1219,7 +1221,7 @@ export function formatActionErrorJa(code?: string): string {
     case "HUB_PROTECTED":
       return "中枢納品ハブは保護されています";
     case "OCCUPIED":
-      return "既に建物が配置されています";
+      return "既に施設が配置されています";
     case "INVALID_TERRAIN":
       return "この地形には配置できません";
     case "OUT_OF_BOUNDS":
@@ -1249,15 +1251,15 @@ export function formatActionErrorJa(code?: string): string {
     case "COLLISION":
       return "他の施設と衝突しています";
     case "INVALID_TECH":
-      return "無効なテクノロジーです";
+      return "無効な研究項目です";
     case "ROTATE_FAILED":
       return "この施設は回転できません";
     case "ALREADY_UNLOCKED":
-      return "このテクノロジーは既に解放されています";
+      return "この技術は既に解放済みです";
     case "TOOL_LOCKED":
-      return "AIツールノードが未解放です";
+      return "AIツール拡張が未解放です";
     case "VARIANT_LOCKED":
-      return "この設備バリアントは未解放です";
+      return "この施設仕様は未解放です";
     case "INSUFFICIENT_AP":
       return "AIの行動ポイント(AP)が不足しています";
     case "INVALID_SAVE":
@@ -1300,7 +1302,7 @@ function formatAiActionBannerLabel(toolName: string, cx: number, cy: number): st
     case "batch_actions":
       return `AI: 一括操作 (${cx}, ${cy})`;
     default:
-      return `AI: ${toolName} (${cx}, ${cy})`;
+      return `AI: 操作実行 (${cx}, ${cy})`;
   }
 }
 

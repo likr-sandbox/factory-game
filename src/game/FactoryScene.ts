@@ -433,6 +433,9 @@ export class FactoryScene extends Scene {
       if (building) {
         info.building = {
           type: building.type,
+          ...(building.variantId && building.variantId !== "standard"
+            ? { variantId: building.variantId }
+            : {}),
           direction: building.direction,
           recipeId: building.recipeId ?? null,
           faulted: building.faulted,

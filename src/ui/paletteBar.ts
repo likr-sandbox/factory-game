@@ -27,7 +27,12 @@ import {
   isVariantUnlocked,
   supportsOutputSplit,
 } from "../sim/variants";
-import { createBuildingIconCanvas, createMaterialIconCanvas, getBuildingDisplayName } from "./iconHelpers";
+import {
+  createBuildingIconCanvas,
+  createMaterialIconCanvas,
+  formatRecipeSummaryForUi,
+  getBuildingDisplayName,
+} from "./iconHelpers";
 
 export interface PaletteBarOptions {
   onBuildingSelect: (building: Exclude<BuildingType, "hub">) => void;
@@ -108,6 +113,10 @@ const COMPACT_MATERIAL_ABBR: Partial<Record<MaterialId, string>> = {
   copper_plate: "銅",
   iron_gear: "歯",
   copper_wire: "線",
+  steel_plate: "鋼",
+  silicon_wafer: "ウェハ",
+  circuit_board: "基板",
+  microchip: "チップ",
 };
 
 function formatCompactCostMap(cost: Partial<Record<MaterialId, number>>): string {
@@ -160,15 +169,42 @@ function blurIfPointerClick(btn: HTMLButtonElement, event?: unknown): void {
   }
 }
 
-const ACTION_LABELS = {
-  pan: "移動",
-  rotate: "回転 [R]",
-  demolish: "撤去 [X]",
-  inspect: "調査 [I]",
-  corner: "L字 [Tab]",
-  eyedrop: "スポイト [Q]",
-  xray: "透過 [V]",
-};
+function setActionButtonLabel(
+  doc: Document,
+  btn: HTMLButtonElement,
+  label: string,
+  hotkey?: string
+): void {
+  if (!hotkey) {
+    btn.textContent = label;
+    return;
+  }
+  const textSpan = doc.createElement("span");
+  textSpan.className = "palette-action-text";
+  textSpan.textContent = label;
+  const keySpan = doc.createElement("span");
+  keySpan.className = "palette-action-key";
+  keySpan.textContent = ` [${hotkey}]`;
+  btn.appendChild?.(textSpan);
+  btn.appendChild?.(keySpan);
+}
+
+function createPreselectGroupLabel(doc: Document, text: string): HTMLElement {
+  const el = doc.createElement("span");
+  el.className = "preselect-group-label";
+  el.textContent = text;
+  return el;
+}
+
+const ACTION_SPECS = {
+  pan: { label: "移動" },
+  rotate: { label: "回転", hotkey: "R" },
+  demolish: { label: "撤去", hotkey: "X" },
+  inspect: { label: "調査", hotkey: "I" },
+  corner: { label: "L字", hotkey: "Tab" },
+  eyedrop: { label: "スポイト", hotkey: "Q" },
+  xray: { label: "透過", hotkey: "V" },
+} as const;
 
 function formatBuildingCost(type: Exclude<BuildingType, "hub">): string {
   const cost = BUILDING_CATALOG[type]?.cost ?? {};
@@ -207,7 +243,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   const buildingGroup = doc.createElement("div");
   buildingGroup.className = "palette-building-group";
   buildingGroup.setAttribute?.("role", "toolbar");
-  buildingGroup.setAttribute?.("aria-label", "建物パレット");
+  buildingGroup.setAttribute?.("aria-label", "施設パレット");
   wrapper.appendChild?.(buildingGroup);
 
   const tooltipEl = doc.createElement("div");
@@ -344,7 +380,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   const panBtn = doc.createElement("button") as HTMLButtonElement;
   panBtn.type = "button";
-  panBtn.textContent = ACTION_LABELS.pan;
+  setActionButtonLabel(doc, panBtn, ACTION_SPECS.pan.label);
   panBtn.className = "palette-action-btn palette-pan-btn";
   panBtn.setAttribute?.("data-testid", "palette-pan-btn");
   panBtn.setAttribute?.("aria-pressed", "false");
@@ -361,7 +397,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   const rotateBtn = doc.createElement("button") as HTMLButtonElement;
   rotateBtn.type = "button";
-  rotateBtn.textContent = ACTION_LABELS.rotate;
+  setActionButtonLabel(doc, rotateBtn, ACTION_SPECS.rotate.label, ACTION_SPECS.rotate.hotkey);
   rotateBtn.className = "palette-action-btn palette-rotate-btn";
   rotateBtn.setAttribute?.("data-testid", "palette-rotate-btn");
   rotateBtn.addEventListener?.("click", (e?: unknown) => {
@@ -372,7 +408,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   const demolishBtn = doc.createElement("button") as HTMLButtonElement;
   demolishBtn.type = "button";
-  demolishBtn.textContent = ACTION_LABELS.demolish;
+  setActionButtonLabel(doc, demolishBtn, ACTION_SPECS.demolish.label, ACTION_SPECS.demolish.hotkey);
   demolishBtn.className = "palette-action-btn palette-demolish-btn";
   demolishBtn.setAttribute?.("data-testid", "palette-demolish-btn");
   demolishBtn.setAttribute?.("aria-pressed", "false");
@@ -384,7 +420,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   const inspectBtn = doc.createElement("button") as HTMLButtonElement;
   inspectBtn.type = "button";
-  inspectBtn.textContent = ACTION_LABELS.inspect;
+  setActionButtonLabel(doc, inspectBtn, ACTION_SPECS.inspect.label, ACTION_SPECS.inspect.hotkey);
   inspectBtn.className = "palette-action-btn palette-inspect-btn";
   inspectBtn.setAttribute?.("data-testid", "palette-inspect-btn");
   inspectBtn.setAttribute?.("aria-pressed", "false");
@@ -396,7 +432,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   const cornerBtn = doc.createElement("button") as HTMLButtonElement;
   cornerBtn.type = "button";
-  cornerBtn.textContent = ACTION_LABELS.corner;
+  setActionButtonLabel(doc, cornerBtn, ACTION_SPECS.corner.label, ACTION_SPECS.corner.hotkey);
   cornerBtn.className = "palette-action-btn palette-corner-btn";
   cornerBtn.setAttribute?.("data-testid", "palette-corner-btn");
   cornerBtn.addEventListener?.("click", (e?: unknown) => {
@@ -407,7 +443,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   const eyedropBtn = doc.createElement("button") as HTMLButtonElement;
   eyedropBtn.type = "button";
-  eyedropBtn.textContent = ACTION_LABELS.eyedrop;
+  setActionButtonLabel(doc, eyedropBtn, ACTION_SPECS.eyedrop.label, ACTION_SPECS.eyedrop.hotkey);
   eyedropBtn.className = "palette-action-btn palette-eyedrop-btn";
   eyedropBtn.setAttribute?.("data-testid", "palette-eyedrop-btn");
   eyedropBtn.setAttribute?.("aria-pressed", "false");
@@ -419,7 +455,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   const xrayBtn = doc.createElement("button") as HTMLButtonElement;
   xrayBtn.type = "button";
-  xrayBtn.textContent = ACTION_LABELS.xray;
+  setActionButtonLabel(doc, xrayBtn, ACTION_SPECS.xray.label, ACTION_SPECS.xray.hotkey);
   xrayBtn.className = "palette-action-btn palette-xray-btn";
   xrayBtn.setAttribute?.("data-testid", "palette-xray-btn");
   xrayBtn.setAttribute?.("aria-pressed", "false");
@@ -453,6 +489,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
     for (const key of Object.keys(variantChipMap)) {
       delete variantChipMap[key];
     }
+    variantChipsEl.appendChild?.(createPreselectGroupLabel(doc, "仕様"));
     const variants = getBuildingVariants(buildingType);
     for (const def of variants) {
       const chip = doc.createElement("button") as HTMLButtonElement;
@@ -506,9 +543,10 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
     OutputSplitMode,
     HTMLButtonElement
   >;
+  outputSplitChipsEl.appendChild?.(createPreselectGroupLabel(doc, "出力分配"));
   for (const [mode, label] of [
-    ["balanced", "出力: 均等"],
-    ["slag_right", "出力: 右口スラグ"],
+    ["balanced", "均等"],
+    ["slag_right", "右口スラグ"],
   ] as const) {
     const chip = doc.createElement("button") as HTMLButtonElement;
     chip.type = "button";
@@ -540,6 +578,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
     for (const key of Object.keys(recipeChipMap)) {
       delete recipeChipMap[key];
     }
+    recipeChipsEl.appendChild?.(createPreselectGroupLabel(doc, "レシピ"));
     for (const [id, recipe] of Object.entries(RECIPE_CATALOG)) {
       if (recipe.building !== buildingType) continue;
       const chip = doc.createElement("button") as HTMLButtonElement;
@@ -566,7 +605,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
       const specEl = doc.createElement("span");
       specEl.className = "preselect-chip-spec";
-      specEl.textContent = spec.summaryText;
+      specEl.textContent = formatRecipeSummaryForUi(spec.summaryText);
       textWrap.appendChild?.(specEl);
 
       chip.appendChild?.(textWrap);
@@ -594,6 +633,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   const filterChipMap: Record<string, HTMLButtonElement> = {};
   {
+    filterChipsEl.appendChild?.(createPreselectGroupLabel(doc, "選別素材"));
     const noneChip = doc.createElement("button") as HTMLButtonElement;
     noneChip.type = "button";
     noneChip.className = "preselect-chip palette-filter-chip";
@@ -623,7 +663,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
     }
   }
 
-  // Underground mode chips (自動 / 入口 in / 出口 out)
+  // Underground mode chips (自動 / 入口 / 出口)
   const undergroundChipsEl = doc.createElement("div");
   undergroundChipsEl.className = "preselect-chip-row palette-underground-chips";
   undergroundChipsEl.setAttribute?.("data-testid", "palette-underground-chips");
@@ -632,10 +672,11 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   }
   preselectBar.appendChild?.(undergroundChipsEl);
 
+  undergroundChipsEl.appendChild?.(createPreselectGroupLabel(doc, "接続方向"));
   const undergroundModes: ReadonlyArray<{ value: UndergroundMode | null; attr: string; label: string }> = [
     { value: null, attr: "", label: "自動" },
-    { value: "in", attr: "in", label: "入口 in" },
-    { value: "out", attr: "out", label: "出口 out" },
+    { value: "in", attr: "in", label: "入口" },
+    { value: "out", attr: "out", label: "出口" },
   ];
   const undergroundChipMap: Record<string, HTMLButtonElement> = {};
   for (const modeOpt of undergroundModes) {
@@ -653,6 +694,8 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   // Feedback toast
   const feedbackElement = doc.createElement("span");
   feedbackElement.className = "palette-feedback";
+  feedbackElement.setAttribute?.("role", "status");
+  feedbackElement.setAttribute?.("aria-live", "polite");
   wrapper.appendChild?.(feedbackElement);
 
   // Mobile/coarse-pointer floating thumb quick pill (shown in place / demolish modes)
@@ -731,7 +774,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
     demolishBtn.setAttribute?.("aria-pressed", isDemolish ? "true" : "false");
 
     cornerBtn.setAttribute?.("data-corner", inputState.cornerFirst);
-    cornerBtn.title = `L字経路優先: ${inputState.cornerFirst === "x" ? "X→Y" : "Y→X"}`;
+    cornerBtn.title = `L字経路優先: ${inputState.cornerFirst === "x" ? "横方向先 (X→Y)" : "縦方向先 (Y→X)"}`;
 
     const isEyedrop = Boolean(inputState.eyedropPending);
     eyedropBtn.classList?.toggle?.("selected", isEyedrop);
@@ -859,7 +902,8 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
         chip.setAttribute?.("aria-pressed", isActive ? "true" : "false");
         if (recipe) {
           const spec = formatRecipeSpec(recipe);
-          chip.title = unlocked ? `${recipe.nameJa}: ${spec.summaryText}` : `要研究 (${spec.summaryText})`;
+          const uiSummary = formatRecipeSummaryForUi(spec.summaryText);
+          chip.title = unlocked ? `${recipe.nameJa}: ${uiSummary}` : `要研究 (${uiSummary})`;
         } else {
           chip.title = unlocked ? id : "要研究";
         }

@@ -709,7 +709,9 @@ describe("mountHud", () => {
     const recipeSpecs = advCard.querySelector(".tech-card-recipes")!;
     expect(recipeSpecs.textContent).toContain("鋼板製造");
     expect(recipeSpecs.textContent).toContain("30/分");
-    expect(recipeSpecs.textContent).toContain("鉱滓 25%");
+    expect(recipeSpecs.textContent).toContain("スラグ 25%");
+    expect(recipeSpecs.textContent).not.toContain("鉱滓");
+    expect(recipeSpecs.textContent).not.toContain("->");
 
     handle.destroy();
   });

@@ -791,7 +791,7 @@ describe("formatActionErrorJa", () => {
   });
 
   it("should return correct Japanese message for OCCUPIED", () => {
-    expect(formatActionErrorJa("OCCUPIED")).toBe("既に建物が配置されています");
+    expect(formatActionErrorJa("OCCUPIED")).toBe("既に施設が配置されています");
   });
 
   it("should return correct Japanese message for INVALID_TERRAIN", () => {
@@ -842,8 +842,8 @@ describe("formatActionErrorJa", () => {
     expect(formatActionErrorJa("INSUFFICIENT_RESOURCES")).toBe("資材備蓄が不足しています");
     expect(formatActionErrorJa("DELIVERY_GATE_NOT_MET")).toBe("必要な納品条件を満たしていません");
     expect(formatActionErrorJa("INVALID_STATE")).toBe("現在の状態では操作できません");
-    expect(formatActionErrorJa("TOOL_LOCKED")).toBe("AIツールノードが未解放です");
-    expect(formatActionErrorJa("VARIANT_LOCKED")).toBe("この設備バリアントは未解放です");
+    expect(formatActionErrorJa("TOOL_LOCKED")).toBe("AIツール拡張が未解放です");
+    expect(formatActionErrorJa("VARIANT_LOCKED")).toBe("この施設仕様は未解放です");
     expect(formatActionErrorJa("INSUFFICIENT_AP")).toBe("AIの行動ポイント(AP)が不足しています");
   });
 });

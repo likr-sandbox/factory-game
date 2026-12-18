@@ -214,7 +214,7 @@ function drawBuilding(
 
   // Fault indicator
   if (building.faulted) {
-    ctx.strokeStyle = "#D9303E";
+    ctx.strokeStyle = "#F46B75";
     ctx.lineWidth = 1;
     ctx.strokeRect(center.x - 1.5, center.y - 1.5, 3, 3);
   }
@@ -270,7 +270,7 @@ function drawCompassLabels(ctx: CanvasRenderingContext2D): void {
   ctx.font = "bold 9px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
-  ctx.fillStyle = "#9EA6B4";
+  ctx.fillStyle = "#A4AEBD";
   ctx.fillText("N", 98, 30); // NE edge
   ctx.fillText("E", 98, 98); // SE edge
   ctx.fillText("S", 30, 98); // SW edge
@@ -521,6 +521,7 @@ export function mountMinimap(
   const toggleButton = doc.createElement("button") as HTMLButtonElement;
   toggleButton.className = "minimap-toggle-btn";
   toggleButton.setAttribute?.("type", "button");
+  toggleButton.setAttribute?.("aria-label", "ミニマップの表示を切替");
   toggleButton.textContent = "ミニマップ";
   
   // Assemble container

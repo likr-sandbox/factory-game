@@ -347,7 +347,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "filter_splitter": {
     id: "filter_splitter",
     nameJa: "フィルター分配機",
-    description: "指定物質を自動選別する分配機をアンロック",
+    description: "指定した物質を正面へ自動選別する分配機を解放",
     cost: 80,
     prerequisites: [],
     unlocks: ["filter_splitter"],
@@ -355,7 +355,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "underground_belt": {
     id: "underground_belt",
     nameJa: "交差ブリッジ",
-    description: "ラインを跨ぐ長距離搬送ブリッジをアンロック",
+    description: "他のラインを跨いで搬送できる地中ブリッジを解放",
     cost: 80,
     prerequisites: [],
     unlocks: ["underground_belt"],
@@ -363,7 +363,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "sensor": {
     id: "sensor",
     nameJa: "流量・異常センサー",
-    description: "流量・異常センサーをアンロック",
+    description: "周囲3×3の熱負荷を抑え異常を監視するセンサーを解放",
     cost: 100,
     prerequisites: [],
     unlocks: ["sensor"],
@@ -371,7 +371,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "recycler": {
     id: "recycler",
     nameJa: "不純物処理炉",
-    description: "不純物処理炉（リサイクラー）をアンロック",
+    description: "副産物スラグを珪砂へ再資源化する処理炉を解放",
     cost: 140,
     prerequisites: ["filter_splitter"],
     unlocks: ["recycler"],
@@ -379,7 +379,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "high_efficiency": {
     id: "high_efficiency",
     nameJa: "高効率製錬",
-    description: "高効率鉄板・銅板レシピをアンロック",
+    description: "鉄板・銅板の高効率製錬レシピを解放",
     cost: 200,
     prerequisites: ["filter_splitter", "recycler"],
     unlocks: ["iron_plate_high", "copper_plate_high"],
@@ -387,7 +387,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "advanced_smelting": {
     id: "advanced_smelting",
     nameJa: "高度精錬技術",
-    description: "鋼板・シリコンウェハレシピをアンロック",
+    description: "鋼板・シリコンウェハの製錬レシピを解放",
     cost: 240,
     prerequisites: ["filter_splitter"],
     requiredDeliveries: { iron_gear: 20 },
@@ -396,7 +396,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "electronics": {
     id: "electronics",
     nameJa: "電子工業",
-    description: "電子基板・マイクロチップレシピをアンロック",
+    description: "電子基板・マイクロチップの組立レシピを解放",
     cost: 460,
     prerequisites: ["advanced_smelting"],
     requiredDeliveries: { steel_plate: 10, silicon_wafer: 10 },
@@ -405,7 +405,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "automation": {
     id: "automation",
     nameJa: "自動化研究",
-    description: "自動化モジュールレシピをアンロック",
+    description: "最終製品「自動化モジュール」の組立レシピを解放",
     cost: 900,
     prerequisites: ["electronics"],
     requiredDeliveries: { microchip: 10 },
@@ -414,7 +414,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "heavy_industry": {
     id: "heavy_industry",
     nameJa: "重工業機械化",
-    description: "2×2大型設備（露天掘削機・アーク電気炉・重圧プレス・蒸気タービン）をアンロック",
+    description: "2×2大型施設（露天掘削機・アーク電気炉・重圧プレス・蒸気タービン）を解放",
     cost: 180,
     prerequisites: ["sensor"],
     requiredDeliveries: { iron_gear: 15 },
@@ -423,7 +423,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "precision_engineering": {
     id: "precision_engineering",
     nameJa: "精密省エネ工学",
-    description: "精密省エネ設備（深層ボーリング・蓄熱炉・クリーンルーム・太陽光・精製分離炉）をアンロック",
+    description: "省エネ・高歩留まりの精密施設（深層ボーリング・蓄熱炉・クリーンルーム・太陽光・精製分離炉）を解放",
     cost: 180,
     prerequisites: ["filter_splitter"],
     requiredDeliveries: { copper_wire: 24 },
@@ -432,7 +432,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "express_logistics": {
     id: "express_logistics",
     nameJa: "高速物流ネットワーク",
-    description: "高速エクスプレスベルト・大容量バッファベルト・長距離ブリッジをアンロック",
+    description: "高速エクスプレスベルト・大容量バッファベルト・長距離ブリッジを解放",
     cost: 160,
     prerequisites: ["underground_belt"],
     unlocks: ["express_belt", "buffer_belt", "long_bridge"],
@@ -440,7 +440,7 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
   "wide_telemetry": {
     id: "wide_telemetry",
     nameJa: "広域テレメトリ",
-    description: "広域レーダー（5×5監視）と全域一括修理シナジーをアンロック",
+    description: "広域テレメトリレーダー（5×5監視）を解放。設置中はAIの一括修理が工場全域に対応",
     cost: 170,
     prerequisites: ["sensor", "advanced_smelting"],
     unlocks: ["wide_radar"],

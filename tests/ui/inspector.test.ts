@@ -412,12 +412,13 @@ describe("createInspector", () => {
     const loadLabelTextUnprotected = panel.querySelector(".inspector-load-bar")!.parentNode!.querySelector(".inspector-meter-label")!.children[0]!.textContent;
     expect(loadLabelTextUnprotected).toContain("センサー未保護");
 
-    // Placing a nearby sensor within 3x3 shows "センサー保護上限 55%: 3960" and displays 55% marker
+    // Placing a nearby sensor within 3x3 shows "センサー保護上限 55%" (without raw tick constant 3960) and displays 55% marker
     addBuilding(world, 8, 8, "sensor", { faulted: false });
     handle.update(world, { x: 7, y: 8 });
     expect(panel.querySelector('[data-testid="inspector-threshold-55"]')!.style.display).toBe("block");
     const loadLabelTextProtected = panel.querySelector(".inspector-load-bar")!.parentNode!.querySelector(".inspector-meter-label")!.children[0]!.textContent;
-    expect(loadLabelTextProtected).toContain("センサー保護上限 55%: 3960");
+    expect(loadLabelTextProtected).toContain("センサー保護上限 55%");
+    expect(loadLabelTextProtected).not.toContain("3960");
 
     addBuilding(world, 7, 9, "smelter", { faulted: false, load: 100 });
     handle.update(world, { x: 7, y: 9 });
@@ -435,12 +436,12 @@ describe("createInspector", () => {
     const infoDiv = panel.querySelector(".inspector-info")!;
     expect(infoDiv.textContent).toContain("custom_machine");
 
-    // coal_generator displays remaining fuel ticks, seconds, and fuel bar
+    // coal_generator displays remaining fuel in seconds (without raw internal ticks) and fuel bar
     addBuilding(world, 9, 9, "coal_generator", { fuelTicksRemaining: 120 });
     handle.update(world, { x: 9, y: 9 });
     expect(infoDiv.textContent).toContain("石炭火力");
-    expect(infoDiv.textContent).toContain("120t");
-    expect(infoDiv.textContent).toContain("2.0秒");
+    expect(infoDiv.textContent).toContain("残り燃料: 2.0秒");
+    expect(infoDiv.textContent).not.toMatch(/\b\d+t\b/);
     expect(panel.querySelector(".inspector-fuel-fill")!.style.width).toBe("50%");
 
     // sensor displays 3x3 alerts, clean status, low power pause, and sensor fault status
@@ -644,10 +645,11 @@ describe("createInspector", () => {
     expect(infoDiv.textContent).toContain("5×5 監視 / 熱負荷 -20%");
     expect(panel.querySelector('[data-testid="inspector-sensor-alert"]')!.textContent).toContain("高負荷");
 
-    // 2. long_bridge: max 8 tiles / 10/s
+    // 2. long_bridge: max 8 tiles / 600/分 (unified /分 rate, no /s mix)
     addBuilding(world, 14, 10, "underground_belt", { variantId: "long_bridge", undergroundMode: "in" });
     handle.update(world, { x: 14, y: 10 });
-    expect(infoDiv.textContent).toContain("最大 8 マス / 10/s");
+    expect(infoDiv.textContent).toContain("最大 8 マス / 600/分");
+    expect(infoDiv.textContent).not.toContain("/s");
 
     // 3. refining_separator: 60/分 + recycleExtractCounter extracted plates info
     addBuilding(world, 16, 10, "recycler", {

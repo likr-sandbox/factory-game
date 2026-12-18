@@ -243,7 +243,7 @@ const P2: TutorialStep[] = [
 
 // Phase 3: Electronics and logistics verification (200 RP total)
 const P3: TutorialStep[] = [
-  { id: "p3_electronics_unlock", titleJa: "電子工業アンロック", descriptionJa: "高度精錬技術と電子工業を研究しましょう", phase: 3, rewardPoints: 70, check: w => w.unlockedTechs.includes("advanced_smelting") && w.unlockedTechs.includes("electronics") },
+  { id: "p3_electronics_unlock", titleJa: "電子工業の解放", descriptionJa: "高度精錬技術と電子工業を研究しましょう", phase: 3, rewardPoints: 70, check: w => w.unlockedTechs.includes("advanced_smelting") && w.unlockedTechs.includes("electronics") },
   { id: "p3_circuit_board_line", titleJa: "選別・交差物流", descriptionJa: "交差ブリッジを通過させるかフィルター分配機に選別物質を設定しましょう", phase: 3, rewardPoints: 60,
     check: w => (w.undergroundMovedTotal ?? 0) > 0 || Object.values(w.buildings).some(b => b.type === "filter_splitter" && b.filterMaterial !== undefined) },
   { id: "p3_delivery_target", titleJa: "電子部品納品", descriptionJa: "銅線 20 個と電子基板 5 個を納品しましょう", phase: 3, rewardPoints: 70, check: w => (w.delivered?.copper_wire ?? 0) >= 20 && (w.delivered?.circuit_board ?? 0) >= 5 },
@@ -251,7 +251,7 @@ const P3: TutorialStep[] = [
 
 // Phase 4: Advanced tech, slag recycling, sensor protection, final delivery (300 RP total)
 const P4: TutorialStep[] = [
-  { id: "p4_advanced_technology", titleJa: "自動化研究", descriptionJa: "自動化研究をアンロックしましょう", phase: 4, rewardPoints: 75, check: w => w.unlockedTechs.includes("automation") },
+  { id: "p4_advanced_technology", titleJa: "自動化研究", descriptionJa: "自動化研究を解放しましょう", phase: 4, rewardPoints: 75, check: w => w.unlockedTechs.includes("automation") },
   { id: "p4_slag_handling", titleJa: "スラグ処理", descriptionJa: "不純物処理炉でスラグを 10 個処理しましょう", phase: 4, rewardPoints: 75, check: w => (w.recycledSlagTotal ?? 0) >= 10 },
   { id: "p4_sensor_deploy", titleJa: "センサー設置", descriptionJa: "稼働施設の周囲 3×3 に正常なセンサーを配置しましょう", phase: 4, rewardPoints: 75,
     check: w => {

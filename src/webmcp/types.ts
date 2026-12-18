@@ -79,6 +79,7 @@ export interface ToolCallLogEntry {
   durationMs: number;
   resultSummary: string;
   error?: string;
+  errorCode?: string;
 }
 
 export type ToolCallLogListener = (entry: ToolCallLogEntry) => void;

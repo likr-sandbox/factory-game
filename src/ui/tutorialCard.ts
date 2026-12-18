@@ -131,7 +131,7 @@ export function mountTutorialCard(
 
   const questsEmptyEl = doc.createElement("div");
   questsEmptyEl.className = "tutorial-quests-empty";
-  questsEmptyEl.textContent = "アクティブなリクエストなし";
+  questsEmptyEl.textContent = "現在、納品リクエストはありません";
 
   const questsListEl = doc.createElement("div");
   questsListEl.className = "tutorial-quests-list";

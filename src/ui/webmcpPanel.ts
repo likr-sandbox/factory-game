@@ -8,6 +8,150 @@ export interface WebMcpPanelOptions {
 
 const MAX_LOG_DOM_ENTRIES = 50;
 
+const TOOL_SUCCESS_FALLBACK_JA: Record<string, string> = {
+  get_factory_summary: "工場サマリーを取得",
+  inspect_region: "指定エリアを調査",
+  find_resources: "鉱脈を探索",
+  list_recipes: "レシピ一覧を取得",
+  get_metrics: "稼働計測データを取得",
+  place_building: "施設を配置",
+  place_belt_line: "ベルトラインを敷設",
+  remove_area: "施設を撤去",
+  set_recipe: "施設設定を更新",
+  rotate_building: "施設の向きを変更",
+  repair_all: "故障施設を一括修理",
+  batch_actions: "一括操作を実行",
+  unlock_tech: "技術を研究解放",
+};
+
+const ERROR_CODE_SUMMARY_JA: ReadonlyArray<readonly [string, string]> = [
+  ["INSUFFICIENT_AP", "AI 行動ポイント(AP)不足"],
+  ["TOOL_LOCKED", "未解放のツール機能"],
+  ["VARIANT_LOCKED", "未解放の施設仕様"],
+  ["TECH_LOCKED", "未解放の技術が必要"],
+  ["PREREQUISITE_NOT_MET", "前提技術が未解放"],
+  ["DELIVERY_GATE_NOT_MET", "納品条件が未達成"],
+  ["INSUFFICIENT_RESOURCES", "資材備蓄が不足"],
+  ["INSUFFICIENT_POINTS", "研究ポイントが不足"],
+  ["SIZE_MISMATCH_ON_REPLACE", "サイズが異なり置換不可"],
+  ["OCCUPIED", "配置先に既存施設あり"],
+  ["COLLISION", "他の施設と干渉"],
+  ["HUB_PROTECTED", "中枢納品ハブは保護対象"],
+  ["NO_DEPOSIT", "対象タイルに鉱脈なし"],
+  ["INVALID_TERRAIN", "配置できない地形"],
+  ["OUT_OF_BOUNDS", "マップ範囲外"],
+  ["ALREADY_UNLOCKED", "既に解放済み"],
+  ["NO_BUILDING", "対象位置に施設なし"],
+  ["BUILDING_NOT_FOUND", "施設が見つかりません"],
+  ["INVALID_RECIPE", "無効なレシピ指定"],
+  ["MISSING_RECIPE", "レシピが未指定"],
+  ["INCOMPATIBLE_BUILDING", "この施設には設定不可"],
+  ["ROTATE_FAILED", "回転できない施設"],
+  ["INVALID_TECH", "無効な研究指定"],
+  ["INVALID_STATE", "現在の状態では操作不可"],
+  ["BATCH_FAILED", "一括操作の一部が失敗"],
+  ["UNKNOWN_ACTION", "未対応の操作"],
+  ["INVALID_INPUT", "入力パラメータが不正"],
+];
+
+const ERROR_MESSAGE_FALLBACK_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  [/insufficient ap/i, "AI 行動ポイント(AP)不足"],
+  [/out of bounds/i, "マップ範囲外"],
+  [/already has building|occupied/i, "配置先に既存施設あり"],
+  [/collision|overlaps/i, "他の施設と干渉"],
+  [/\bhub\b/i, "中枢納品ハブは保護対象"],
+  [/no deposit|requires .*deposit/i, "対象タイルに鉱脈なし"],
+  [/invalid terrain|water|cannot place .*terrain/i, "配置できない地形"],
+  [/insufficient (research )?points/i, "研究ポイントが不足"],
+  [/insufficient (resources?|stockpile)/i, "資材備蓄が不足"],
+  [/already unlocked/i, "既に解放済み"],
+  [/no building at/i, "対象位置に施設なし"],
+  [/not unlocked|requires unlock|requires technology/i, "未解放の機能が必要"],
+];
+
+const HAS_JAPANESE_RE = /[\u3040-\u30ff\u3400-\u9fff]/;
+const LEAKED_INTERNAL_RE = /[{}\[\]]|\bticks?\b|\b[a-z]+_[a-z]+\b/i;
+
+function isSafeJapaneseSummary(text: string): boolean {
+  return text.length > 0 && HAS_JAPANESE_RE.test(text) && !LEAKED_INTERNAL_RE.test(text);
+}
+
+/**
+ * Convert raw tool log resultSummary (often serialized JSON from bridge) into
+ * concise player-facing Japanese text so internal JSON or raw English errors never leak into the UI.
+ */
+export function formatWebMcpLogSummary(entry: ToolCallLogEntry): string {
+  const raw = (entry.resultSummary ?? "").trim();
+  if (!entry.success) {
+    const codeHint = (entry.errorCode ?? "").trim();
+    const errorText = (entry.error ?? "").trim();
+    if (codeHint) {
+      for (const [code, labelJa] of ERROR_CODE_SUMMARY_JA) {
+        if (codeHint === code || codeHint.includes(code)) return labelJa;
+      }
+    }
+    for (const [code, labelJa] of ERROR_CODE_SUMMARY_JA) {
+      if (raw.includes(code) || errorText.includes(code)) return labelJa;
+    }
+    const combinedRaw = `${raw} ${errorText}`;
+    for (const [pattern, labelJa] of ERROR_MESSAGE_FALLBACK_PATTERNS) {
+      if (pattern.test(combinedRaw)) return labelJa;
+    }
+    return isSafeJapaneseSummary(raw) ? raw : "操作に失敗しました";
+  }
+
+  if (!raw.startsWith("{") && !raw.startsWith("[")) {
+    if (!isSafeJapaneseSummary(raw)) {
+      return TOOL_SUCCESS_FALLBACK_JA[entry.toolName] ?? "実行完了";
+    }
+    return raw;
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const changes =
+      parsed && typeof parsed.changes === "object" && parsed.changes !== null
+        ? (parsed.changes as Record<string, unknown>)
+        : undefined;
+    if (changes) {
+      if (typeof changes.placedCount === "number") {
+        return `ベルト ${changes.placedCount}マス敷設`;
+      }
+      if (typeof changes.removedCount === "number") {
+        return `施設 ${changes.removedCount}棟を撤去`;
+      }
+      if (typeof changes.repairedCount === "number") {
+        return `故障施設 ${changes.repairedCount}棟を修理`;
+      }
+      if (changes.repaired === true) {
+        return "施設を修理";
+      }
+      if (Array.isArray(changes.results)) {
+        return `一括操作 ${changes.results.length}件を完了`;
+      }
+      if (typeof changes.unlockedTech === "string") {
+        return "技術研究を解放";
+      }
+      if (typeof changes.buildingId === "string") {
+        return "施設を配置";
+      }
+    }
+    if (Array.isArray(parsed.resources)) {
+      return `鉱脈 ${parsed.resources.length}件を検出`;
+    }
+    if (Array.isArray(parsed.clusters)) {
+      return `鉱脈群 ${parsed.clusters.length}件を検出`;
+    }
+    if (Array.isArray(parsed.recipes)) {
+      return `レシピ ${parsed.recipes.length}件を取得`;
+    }
+  } catch {
+    // Truncated JSON from 200-char log summary slice: fall through to tool fallback
+  }
+
+  return TOOL_SUCCESS_FALLBACK_JA[entry.toolName] ?? "実行完了";
+}
+
 /**
  * Extract target tile coordinates (x, y) from a tool call's input payload.
  * Supports x/y, startX/startY, or nested batch_actions entries.
@@ -105,12 +249,22 @@ export function mountWebMcpPanel(
   copySummaryBtn.className = "webmcp-copy-summary-btn";
   copySummaryBtn.setAttribute?.("type", "button");
   copySummaryBtn.textContent = "工場状況サマリーをコピー";
+  let copyResetTimer: ReturnType<typeof setTimeout> | null = null;
   copySummaryBtn.addEventListener?.("click", () => {
     const summaryText = options.onCopySummary?.();
     if (typeof summaryText !== "string") {
       return;
     }
     copySummaryBtn.setAttribute?.("data-copied", "true");
+    copySummaryBtn.textContent = "サマリーをコピーしました";
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+    }
+    copyResetTimer = setTimeout(() => {
+      copyResetTimer = null;
+      copySummaryBtn.setAttribute?.("data-copied", "false");
+      copySummaryBtn.textContent = "工場状況サマリーをコピー";
+    }, 1800);
     try {
       const nav =
         typeof navigator !== "undefined"
@@ -229,7 +383,7 @@ export function mountWebMcpPanel(
 
     const summary = doc.createElement("span");
     summary.className = "webmcp-log-summary";
-    summary.textContent = entry.resultSummary;
+    summary.textContent = formatWebMcpLogSummary(entry);
 
     li.appendChild(time);
     li.appendChild(tool);
@@ -241,10 +395,16 @@ export function mountWebMcpPanel(
       li.setAttribute?.("data-coord-x", String(coord.x));
       li.setAttribute?.("data-coord-y", String(coord.y));
       li.title = `(${coord.x}, ${coord.y}) にカメラを移動`;
-      const coordSpan = doc.createElement("span");
-      coordSpan.className = "webmcp-log-coord";
-      coordSpan.textContent = `(${coord.x},${coord.y})`;
-      li.appendChild(coordSpan);
+      const coordBtn = doc.createElement("button") as HTMLButtonElement;
+      coordBtn.className = "webmcp-log-coord";
+      coordBtn.setAttribute?.("type", "button");
+      coordBtn.setAttribute?.("aria-label", `(${coord.x}, ${coord.y}) にカメラを移動`);
+      coordBtn.textContent = `(${coord.x},${coord.y})`;
+      coordBtn.addEventListener?.("click", (e?: unknown) => {
+        (e as { stopPropagation?: () => void } | undefined)?.stopPropagation?.();
+        options.onJumpToCoord?.(coord.x, coord.y);
+      });
+      li.appendChild(coordBtn);
 
       li.addEventListener?.("click", () => {
         options.onJumpToCoord?.(coord.x, coord.y);
@@ -265,6 +425,10 @@ export function mountWebMcpPanel(
   }
 
   return () => {
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
     unsubscribe();
     if (panel.parentNode === container) {
       container.removeChild(panel);

@@ -287,6 +287,7 @@ export interface TileHoverInfo {
   };
   building?: {
     type: BuildingType;
+    variantId?: string;
     direction: Direction;
     recipeId: RecipeId | null;
     faulted: boolean;
