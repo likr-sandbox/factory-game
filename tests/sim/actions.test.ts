@@ -1,12 +1,12 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { createWorld } from "../../src/sim/world";
-import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, batchActions, unlockTechAction, repairAllBuildings } from "../../src/sim/actions";
+import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, batchActions, unlockTechAction, repairAllBuildings, resolveTerminalBeltDirection } from "../../src/sim/actions";
+import { getRepairCost, formatRecipeSpec, RECIPE_CATALOG } from "../../src/sim/catalog";
 import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, type TechId } from "../../src/sim/progression";
 import { grantTestStockpile } from "../helpers";
-import type { WorldState, Direction, BatchActionItem, ActionResult, ActionResultSuccess, ActionResultFailure, BuildingState } from "../../src/sim/types";
+import type { WorldState, Direction, BatchActionItem, ActionResult, ActionResultSuccess, ActionResultFailure, BuildingState, RepairAllChanges } from "../../src/sim/types";
 
 interface RemoveAreaChanges { removedCount: number; }
-interface RepairAllChanges { repairedCount: number; }
 interface BatchFailedDetails { failedIndex: number; cause: unknown; }
 
 function getSuccessResult(result: ActionResult): ActionResultSuccess {
@@ -1031,5 +1031,167 @@ describe("smart replacement in placeBuilding & placeBeltLine", () => {
     expect(allExisting.buildingId).toBeDefined();
     expect(allExisting.changes).toEqual({ placedCount: 0, updatedCount: 3 });
     expect(b10Obj.direction).toBe("W");
+  });
+});
+
+describe("QA 2.4 repair cost & salvage refund parity", () => {
+  let world: WorldState;
+  beforeEach(() => {
+    world = createWorld(42);
+    for (let y = 8; y <= 20; y++) {
+      for (let x = 8; x <= 20; x++) {
+        world.tiles[y]![x]!.terrain = "grass";
+      }
+    }
+  });
+
+  it("computes getRepairCost as max(1, floor(amount * 0.25)) and formats recipe specs cleanly", () => {
+    expect(getRepairCost("smelter")).toEqual({ iron_plate: 2 });
+    expect(getRepairCost("miner")).toEqual({ iron_plate: 1, iron_gear: 1 });
+    expect(getRepairCost("belt")).toEqual({ iron_plate: 1 });
+    expect(getRepairCost("hub")).toEqual({});
+
+    const ironSpec = formatRecipeSpec(RECIPE_CATALOG.iron_plate);
+    expect(ironSpec.inputsText).toBe("鉄鉱石×2");
+    expect(ironSpec.outputsText).toBe("鉄板×1");
+    expect(ironSpec.craftSecondsText).toBe("1.0秒");
+    expect(ironSpec.ratePerMinText).toBe("60/分");
+    expect(ironSpec.slagText).toBeNull();
+    expect(ironSpec.summaryText).toContain("鉄鉱石×2 -> 鉄板×1");
+
+    const steelSpec = formatRecipeSpec(RECIPE_CATALOG.steel_plate);
+    expect(steelSpec.slagText).toBe("鉱滓 25%");
+    expect(steelSpec.ratePerMinText).toBe("30/分");
+  });
+
+  it("setRecipe({ repair: true }) deducts repair cost on faulted buildings and returns INSUFFICIENT_RESOURCES when unaffordable", () => {
+    const p = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" }));
+    const smelter = world.buildings[p.buildingId!]!;
+    smelter.faulted = true;
+    smelter.load = 7200;
+
+    // Empty stockpile -> INSUFFICIENT_RESOURCES without mutating building or recipe
+    world.stockpile = { iron_plate: 1 }; // smelter needs 2
+    const failRes = setRecipe(world, { x: 10, y: 10, repair: true, recipeId: "copper_plate" });
+    expect(failRes.success).toBe(false);
+    expect(getFailureResult(failRes).error.code).toBe("INSUFFICIENT_RESOURCES");
+    expect(smelter.faulted).toBe(true);
+    expect(smelter.recipeId).toBe("iron_plate");
+    expect(world.stockpile.iron_plate).toBe(1);
+
+    // Affordable -> deducts 2 iron_plate and repairs
+    world.stockpile = { iron_plate: 5 };
+    const okRes = getSuccessResult(setRecipe(world, { x: 10, y: 10, repair: true }));
+    expect(smelter.faulted).toBe(false);
+    expect(smelter.load).toBe(0);
+    expect(world.stockpile.iron_plate).toBe(3);
+    expect((okRes.changes as { repaired?: boolean; costSpent?: Record<string, number> }).repaired).toBe(true);
+
+    // Healthy building with repair: true -> 0-cost no-op even with empty stockpile
+    world.stockpile = {};
+    const noopRes = setRecipe(world, { x: 10, y: 10, repair: true });
+    expect(noopRes.success).toBe(true);
+  });
+
+  it("repairAllBuildings repairs in deterministic (y, x, id) order, skips unaffordable ones, and reports skippedCount & costSpent", () => {
+    world.stockpile = { iron_plate: 50 };
+    const s1 = getSuccessResult(placeBuilding(world, { x: 12, y: 12, type: "smelter", direction: "N", recipeId: "iron_plate" })).buildingId!;
+    const s2 = getSuccessResult(placeBuilding(world, { x: 14, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" })).buildingId!;
+    const s3 = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" })).buildingId!;
+
+    world.buildings[s1]!.faulted = true;
+    world.buildings[s2]!.faulted = true;
+    world.buildings[s3]!.faulted = true;
+
+    // Only enough for 2 smelters (2 * 2 = 4 iron_plate): (10,10) then (14,10) repaired; (12,12) skipped
+    world.stockpile = { iron_plate: 5 };
+    const res = getSuccessResult(repairAllBuildings(world));
+    const changes = res.changes as RepairAllChanges;
+    expect(changes).toEqual({
+      repairedCount: 2,
+      skippedCount: 1,
+      costSpent: { iron_plate: 4 },
+    });
+    expect(world.buildings[s3]!.faulted).toBe(false); // y=10, x=10
+    expect(world.buildings[s2]!.faulted).toBe(false); // y=10, x=14
+    expect(world.buildings[s1]!.faulted).toBe(true);  // y=12, x=12 skipped
+    expect(world.stockpile.iron_plate).toBe(1);
+  });
+
+  it("removeArea deducts getRepairCost from salvage refund on faulted buildings (closing free rebuild exploit)", () => {
+    world.stockpile = { iron_plate: 20, iron_gear: 10 };
+    const smRes = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" }));
+    // smelter costs 8 -> stockpile.iron_plate = 12
+    expect(world.stockpile.iron_plate).toBe(12);
+    world.buildings[smRes.buildingId!]!.faulted = true;
+
+    // Removing faulted smelter refunds 8 - 2 = 6 iron_plate (total 18, net loss = 2 == repair cost)
+    removeArea(world, { x: 10, y: 10, width: 1, height: 1 });
+    expect(world.stockpile.iron_plate).toBe(18);
+  });
+});
+
+describe("QA 2.7.4 placeBeltLine multi-tile terminal auto-rotation", () => {
+  let world: WorldState;
+  beforeEach(() => {
+    world = createWorld(42);
+    grantTestStockpile(world, 200);
+    for (let y = 8; y <= 20; y++) {
+      for (let x = 8; x <= 20; x++) {
+        world.tiles[y]![x]!.terrain = "grass";
+      }
+    }
+  });
+
+  it("auto-rotates final belt tile toward adjacent accepting consumer when no building is directly ahead", () => {
+    // Smelter at (13, 13) facing E (so N/S/W sides accept, E output side does NOT accept)
+    placeBuilding(world, { x: 13, y: 13, type: "smelter", direction: "E", recipeId: "iron_plate" });
+
+    // Drag belt line (10, 12) -> (13, 12) moving E; (13, 12) is north of smelter(13, 13), nothing ahead at (14, 12)
+    const res = getSuccessResult(placeBeltLine(world, { startX: 10, startY: 12, endX: 13, endY: 12 }));
+    expect(res.success).toBe(true);
+    const lastBelt = world.buildings[world.tiles[12]![13]!.buildingId!]!;
+    expect(lastBelt.direction).toBe("S"); // auto-rotated South into smelter!
+  });
+
+  it("respects deterministic priority (hub > machine > coal_generator > splitter) and clockwise N,E,S,W tie-break", () => {
+    // Place smelter to the N (12, 11) and hub/coal_generator? Let's test machine vs coal_generator at (12, 12)
+    placeBuilding(world, { x: 12, y: 11, type: "coal_generator", direction: "N" });
+    placeBuilding(world, { x: 12, y: 13, type: "smelter", direction: "S", recipeId: "iron_plate" });
+
+    // Drag (10, 12) -> (12, 12) E; N has coal_generator (prio 3), S has smelter (prio 2) -> chooses S
+    placeBeltLine(world, { startX: 10, startY: 12, endX: 12, endY: 12 });
+    expect(world.buildings[world.tiles[12]![12]!.buildingId!]!.direction).toBe("S");
+
+    // Hub priority beats smelter: drag (28, 30) -> (31, 30) E; (31, 30) is N of hub(31,31) and S of smelter(31,29)
+    world.tiles[29]![31]!.terrain = "grass";
+    world.tiles[30]![31]!.terrain = "grass";
+    world.tiles[30]![30]!.terrain = "grass";
+    world.tiles[30]![29]!.terrain = "grass";
+    placeBuilding(world, { x: 31, y: 29, type: "smelter", direction: "N", recipeId: "iron_plate" });
+    placeBeltLine(world, { startX: 29, startY: 30, endX: 31, endY: 30 });
+    expect(world.buildings[world.tiles[30]![31]!.buildingId!]!.direction).toBe("S"); // Hub beats smelter
+  });
+
+  it("does NOT rotate when a building is already ahead, toward output port, toward plain belts, or on 1-tile placement", () => {
+    // 1) Building ahead in segment direction keeps segment direction
+    placeBuilding(world, { x: 14, y: 12, type: "belt", direction: "E" });
+    placeBuilding(world, { x: 13, y: 13, type: "smelter", direction: "E", recipeId: "iron_plate" });
+    placeBeltLine(world, { startX: 10, startY: 12, endX: 13, endY: 12 });
+    expect(world.buildings[world.tiles[12]![13]!.buildingId!]!.direction).toBe("E");
+
+    // 2) Does NOT rotate into output side (oppositeDirection) or plain belt
+    placeBuilding(world, { x: 13, y: 17, type: "smelter", direction: "N", recipeId: "iron_plate" }); // N output faces (13, 16)
+    placeBuilding(world, { x: 14, y: 16, type: "belt", direction: "E" }); // plain belt ignored
+    placeBeltLine(world, { startX: 10, startY: 16, endX: 13, endY: 16 });
+    expect(world.buildings[world.tiles[16]![13]!.buildingId!]!.direction).toBe("E");
+
+    // 3) 1-tile explicit direction is preserved even adjacent to a smelter
+    placeBuilding(world, { x: 16, y: 17, type: "smelter", direction: "S", recipeId: "iron_plate" });
+    const single = getSuccessResult(placeBeltLine(world, { startX: 16, startY: 16, endX: 16, endY: 16, direction: "W" }));
+    expect(world.buildings[single.buildingId!]!.direction).toBe("W");
+
+    // Helper directly excludes prev tile
+    expect(resolveTerminalBeltDirection(world, 16, 16, 16, 17, "N")).toBe("N");
   });
 });

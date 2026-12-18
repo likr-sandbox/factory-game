@@ -371,11 +371,23 @@ describe("createInspector", () => {
     expect(thresholdMarker.getAttribute("data-threshold")).toBe("3960");
     expect(thresholdMarker.getAttribute("data-max")).toBe("7200");
 
-    // Repair button & action footer buttons
+    // Repair button uses SVG wrench icon (no emoji tofu) + repair cost, and action footer buttons
     const repairBtn = panel.querySelector('[data-testid="inspector-repair-btn"]')!;
     expect(repairBtn.style.display).toBe("block");
+    expect(repairBtn.querySelector("svg")).toBeTruthy();
+    const repairLabel = repairBtn.querySelector(".inspector-repair-label")!;
+    expect(repairLabel.textContent).not.toContain("🔧");
+    expect(repairLabel.textContent).toContain("修理");
+    expect(repairLabel.textContent).toContain("鉄板×2");
     repairBtn.dispatchEvent("click");
     expect(onRepair).toHaveBeenCalledWith(7, 7);
+
+    // Active recipe spec readout & recipe chip spec details
+    const recipeSpecEl = panel.querySelector('[data-testid="inspector-recipe-spec"]')!;
+    expect(recipeSpecEl.style.display).toBe("block");
+    expect(recipeSpecEl.textContent).toContain("鉄歯車製造");
+    expect(recipeSpecEl.textContent).toContain("60/分");
+    expect(recipeSpecEl.textContent).toContain("20kW");
 
     const rotateBtn = panel.querySelector('[data-testid="inspector-rotate-btn"]')!;
     const eyedropBtn = panel.querySelector('[data-testid="inspector-eyedrop-btn"]')!;
@@ -391,10 +403,20 @@ describe("createInspector", () => {
     closeBtn.dispatchEvent("click");
     expect(onClose).toHaveBeenCalledTimes(1);
 
-    // Non-faulted building at 55% load sets LED to "warn", and below 55% sets LED to "ok"
+    // Non-faulted building without sensor shows "センサー未保護" and hides 55% threshold marker
     addBuilding(world, 7, 8, "smelter", { faulted: false, load: 3960 });
     handle.update(world, { x: 7, y: 8 });
     expect(led.getAttribute("data-status")).toBe("warn");
+    expect(panel.querySelector('[data-testid="inspector-threshold-55"]')!.style.display).toBe("none");
+    const loadLabelTextUnprotected = panel.querySelector(".inspector-load-bar")!.parentNode!.querySelector(".inspector-meter-label")!.children[0]!.textContent;
+    expect(loadLabelTextUnprotected).toContain("センサー未保護");
+
+    // Placing a nearby sensor within 3x3 shows "センサー保護上限 55%: 3960" and displays 55% marker
+    addBuilding(world, 8, 8, "sensor", { faulted: false });
+    handle.update(world, { x: 7, y: 8 });
+    expect(panel.querySelector('[data-testid="inspector-threshold-55"]')!.style.display).toBe("block");
+    const loadLabelTextProtected = panel.querySelector(".inspector-load-bar")!.parentNode!.querySelector(".inspector-meter-label")!.children[0]!.textContent;
+    expect(loadLabelTextProtected).toContain("センサー保護上限 55%: 3960");
 
     addBuilding(world, 7, 9, "smelter", { faulted: false, load: 100 });
     handle.update(world, { x: 7, y: 9 });

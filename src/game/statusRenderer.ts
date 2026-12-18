@@ -686,7 +686,10 @@ export function computeUndergroundExitItemPosition(
 /**
  * Determine if a status overlay should be shown for a building.
  */
-export function shouldShowStatusOverlay(building: BuildingState): boolean {
+export function shouldShowStatusOverlay(
+  building: BuildingState,
+  isUnpairedUnderground: boolean = false
+): boolean {
   if (building.recipeId !== undefined) {
     return true;
   }
@@ -696,10 +699,13 @@ export function shouldShowStatusOverlay(building: BuildingState): boolean {
   if (building.craftProgress > 0) {
     return true;
   }
-  if (building.blockedTicks >= BLOCKED_TICKS_THRESHOLD) {
+  if (!building.faulted && building.blockedTicks >= BLOCKED_TICKS_THRESHOLD) {
     return true;
   }
   if (!building.faulted && building.load >= OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO) {
+    return true;
+  }
+  if (building.type === "underground_belt" && !building.faulted && isUnpairedUnderground) {
     return true;
   }
   return false;
@@ -708,6 +714,11 @@ export function shouldShowStatusOverlay(building: BuildingState): boolean {
 // ============================================================================
 // Differential Overlay Helpers (STATUS_DEPTH = 2500+)
 // ============================================================================
+
+export const FAULT_BADGE_COLOR = 0xef4444;
+export const DEPLETED_BADGE_BG = 0x1e242e;
+export const DEPLETED_BADGE_STROKE = 0x94a3b8;
+export const JAM_BADGE_COLOR = 0xf59e0b;
 
 /**
  * Sync fault overlay for a building. Only draws if building.faulted is true.
@@ -743,38 +754,36 @@ export function syncFaultOverlay(
   overlay.y = posY;
   overlay.setDepth(STATUS_DEPTH + 2);
 
-  const blinkPhase = (worldTick % 60) < 30;
-  if (!blinkPhase) {
-    overlay.clear();
-    return;
-  }
-
   overlay.clear();
 
   const localY = isHub ? -48 : -28;
   const localX = 0;
 
-  const amberColor = parseInt(SHADING_PALETTE.alertAmber.hex.substring(1), 16);
+  // Smooth pulse animation while staying visibly distinct red/crimson (#EF4444)
+  const pulse =
+    0.65 + 0.35 * (0.5 + 0.5 * Math.sin(((worldTick % 60) / 60) * Math.PI * 2));
   const outlineColor = parseInt(SHADING_PALETTE.outline.hex.substring(1), 16);
-  const whiteColor = 0xFFFFFF;
+  const whiteColor = 0xffffff;
 
-  overlay.fillStyle(amberColor, 1);
-  overlay.lineStyle(2, outlineColor, 1);
+  overlay.fillStyle(FAULT_BADGE_COLOR, pulse);
+  overlay.lineStyle(2, outlineColor, pulse);
 
   overlay.beginPath();
-  overlay.moveTo(localX - 8, localY + 8);
-  overlay.lineTo(localX + 8, localY + 8);
-  overlay.lineTo(localX, localY - 8);
+  overlay.moveTo(localX - 9, localY + 7);
+  overlay.lineTo(localX + 9, localY + 7);
+  overlay.lineTo(localX, localY - 9);
   overlay.closePath();
   overlay.fillPath();
   overlay.strokePath();
 
-  overlay.fillStyle(whiteColor, 1);
-  overlay.fillRect(localX - 2, localY - 2, 4, 6);
+  overlay.fillStyle(whiteColor, pulse);
+  overlay.fillRect(localX - 1.5, localY - 4, 3, 6);
+  overlay.fillRect(localX - 1.5, localY + 3.5, 3, 2);
 }
 
 /**
  * Sync depleted overlay for a tile using isometric tileToScreen projection.
+ * Elevated neutral gray/slate empty-ore badge above the miner/deposit sprite.
  */
 export function syncDepletedOverlay(
   createGraphics: () => Graphics,
@@ -807,14 +816,22 @@ export function syncDepletedOverlay(
 
   overlay.clear();
 
-  const redColor = parseInt(SHADING_PALETTE.alertRed.hex.substring(1), 16);
+  const localY = -26;
 
-  overlay.lineStyle(3, redColor, 1);
+  // Neutral dark badge (#1E242E) with slate (#94A3B8) outline & hollow diamond/empty-ore mark
+  overlay.fillStyle(DEPLETED_BADGE_BG, 0.94);
+  overlay.fillCircle(0, localY, 9);
+  overlay.lineStyle(1.5, DEPLETED_BADGE_STROKE, 1);
+  overlay.strokeCircle(0, localY, 9);
+
   overlay.beginPath();
-  overlay.moveTo(-10, -5);
-  overlay.lineTo(10, 5);
-  overlay.moveTo(10, -5);
-  overlay.lineTo(-10, 5);
+  overlay.moveTo(0, localY - 5);
+  overlay.lineTo(5, localY);
+  overlay.lineTo(0, localY + 5);
+  overlay.lineTo(-5, localY);
+  overlay.closePath();
+  overlay.moveTo(-4, localY + 4);
+  overlay.lineTo(4, localY - 4);
   overlay.strokePath();
 }
 
@@ -826,9 +843,11 @@ export function syncBuildingStatusOverlay(
   statusOverlays: StatusOverlayMap,
   building: BuildingState,
   posX: number,
-  posY: number
+  posY: number,
+  options?: { isUnpairedUnderground?: boolean }
 ): void {
-  const shouldShow = shouldShowStatusOverlay(building);
+  const isUnpairedUnderground = Boolean(options?.isUnpairedUnderground);
+  const shouldShow = shouldShowStatusOverlay(building, isUnpairedUnderground);
 
   if (!shouldShow) {
     const overlay = statusOverlays.get(building.id);
@@ -901,11 +920,32 @@ export function syncBuildingStatusOverlay(
     overlay.strokeCircle(9, -10, 3);
   }
 
-  if (building.blockedTicks >= BLOCKED_TICKS_THRESHOLD) {
-    overlay.fillStyle(amberColor, 1);
-    overlay.fillCircle(-9, -10, 3);
-    overlay.lineStyle(1, outlineColor, 1);
-    overlay.strokeCircle(-9, -10, 3);
+  if (!building.faulted && building.blockedTicks >= BLOCKED_TICKS_THRESHOLD) {
+    // Elevated amber/orange (#F59E0B) pause/backlog badge with || bars above sprite
+    const jamY = -26;
+    overlay.fillStyle(JAM_BADGE_COLOR, 0.96);
+    overlay.fillCircle(0, jamY, 8);
+    overlay.lineStyle(1.5, outlineColor, 1);
+    overlay.strokeCircle(0, jamY, 8);
+
+    overlay.fillStyle(DEPLETED_BADGE_BG, 1);
+    overlay.fillRect(-3.5, jamY - 4, 2.5, 8);
+    overlay.fillRect(1, jamY - 4, 2.5, 8);
+  }
+
+  if (
+    building.type === "underground_belt" &&
+    isUnpairedUnderground &&
+    !building.faulted
+  ) {
+    const ugY = building.blockedTicks >= BLOCKED_TICKS_THRESHOLD ? -40 : -20;
+    overlay.fillStyle(DEPLETED_BADGE_BG, 0.88);
+    overlay.fillCircle(0, ugY, 6);
+    overlay.lineStyle(1.5, JAM_BADGE_COLOR, 0.95);
+    overlay.strokeCircle(0, ugY, 6);
+    overlay.fillStyle(JAM_BADGE_COLOR, 0.95);
+    overlay.fillRect(-1, ugY - 3, 2, 3.5);
+    overlay.fillRect(-1, ugY + 1.5, 2, 1.5);
   }
 
   if (!building.faulted && building.load >= OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO) {

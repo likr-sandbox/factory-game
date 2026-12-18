@@ -559,32 +559,21 @@ describe("Underground belt integration", () => {
 });
 
 describe("Overload and faulting integration", () => {
-  it("active buildings (miner, smelter, assembler, recycler) fault after continuous output blockage reaches OVERLOAD_THRESHOLD and recover via repair", () => {
+  it("unprotected high-load smelter faults under sustained crafting and recovers via repair", () => {
     const world = createWorld(12345);
     world.tick = 0;
 
-    // Test smelter becoming faulted after output blockage
-    const smelterId = placeBuilding(world, 10, 10, "smelter", "S", "iron_plate");
+    // Place smelter facing South directly into hub(31, 31) so output drains freely
+    world.tiles[30]![31]!.terrain = "grass";
+    const smelterId = placeBuilding(world, 31, 30, "smelter", "S", "steel_plate");
     const smelter = world.buildings[smelterId]!;
 
-    // Place a belt directly in front of the smelter (facing S -> tile (10, 11))
-    // and fill it with iron_plate so the smelter's output is connected but jammed.
-    placeBuilding(world, 10, 11, "belt", "S");
-    const forwardBelt = world.buildings[
-      world.tiles[11]![10]!.buildingId!
-    ]!;
-    forwardBelt.beltItems.push({ material: "iron_plate", movedAtTick: world.tick });
-    forwardBelt.beltItems.push({ material: "iron_plate", movedAtTick: world.tick });
-    forwardBelt.beltItems.push({ material: "iron_plate", movedAtTick: world.tick });
-
-    smelter.inputBuffer.iron_ore = 100;
-
-    // Craft and fill output buffer
-    stepTicks(world, 60);
-    smelter.outputBuffer.iron_plate = 10; // MAX_OUTPUT_BUFFER
-
-    // Run enough ticks to exceed OVERLOAD_THRESHOLD (1800)
-    stepTicks(world, OVERLOAD_THRESHOLD + 100);
+    // Run sustained high-load crafting until unprotected smelter faults in [80%, 100%] band
+    for (let t = 0; t < OVERLOAD_THRESHOLD * 4 && !smelter.faulted; t++) {
+      smelter.inputBuffer.iron_plate = 6;
+      smelter.inputBuffer.coal = 6;
+      stepTick(world);
+    }
 
     // Smelter should become faulted within [80%, 100%] of OVERLOAD_THRESHOLD
     expect(smelter.faulted).toBe(true);
@@ -597,15 +586,18 @@ describe("Overload and faulting integration", () => {
     smelter.blockedTicks = 0;
 
     // Clear output buffer to allow new crafting
-    smelter.outputBuffer.iron_plate = 0;
+    smelter.outputBuffer.steel_plate = 0;
+    smelter.outputBuffer.slag = 0;
 
     // Should be able to craft again
     expect(smelter.faulted).toBe(false);
     expect(smelter.load).toBe(0);
-    smelter.inputBuffer.iron_ore = 10;
-    stepTicks(world, 60);
-    // Should have produced at least one new item
-    expect(smelter.outputBuffer.iron_plate || 0).toBeGreaterThanOrEqual(1);
+    const deliveredBefore = world.delivered.steel_plate ?? 0;
+    smelter.inputBuffer.iron_plate = 6;
+    smelter.inputBuffer.coal = 6;
+    stepTicks(world, 120);
+    // Should have produced and delivered at least one steel_plate
+    expect((world.delivered.steel_plate ?? 0) - deliveredBefore).toBeGreaterThanOrEqual(1);
   });
 
   it("passive buildings (belt, splitter, filter_splitter, underground_belt, sensor) do NOT become faulted even after 1800+ ticks of backpressure", () => {
@@ -669,7 +661,7 @@ describe("Overload and faulting integration", () => {
     expect(splitter.inputBuffer.iron_plate).toBeGreaterThan(0);
   });
 
-  it("blockedTicks increments when output is full and triggers overload after OVERLOAD_THRESHOLD", () => {
+  it("blockedTicks increments when output is full on miner without thermal overload or faulting", () => {
     const world = createWorld(12345);
     world.tick = 0;
 
@@ -700,12 +692,12 @@ describe("Overload and faulting integration", () => {
     // Miner's output buffer should be full and blocked
     expect(miner.outputBuffer.iron_ore || 0).toBeGreaterThanOrEqual(10);
     
-    // Run enough ticks with continuous blocking to exceed OVERLOAD_THRESHOLD
+    // Run well past OVERLOAD_THRESHOLD while blocked: stalls cleanly with blockedTicks > 0 and zero thermal fault
     stepTicks(world, OVERLOAD_THRESHOLD + 100);
     
-    expect(miner.faulted).toBe(true);
-    expect(miner.load).toBeGreaterThanOrEqual(OVERLOAD_THRESHOLD * FAULT_PROB_START_RATIO);
-    expect(miner.load).toBeLessThanOrEqual(OVERLOAD_THRESHOLD);
+    expect(miner.blockedTicks).toBeGreaterThan(OVERLOAD_THRESHOLD);
+    expect(miner.load).toBe(0);
+    expect(miner.faulted).toBe(false);
   });
 });
 

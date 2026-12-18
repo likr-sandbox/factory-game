@@ -1,10 +1,11 @@
 // Symmetric action engine for manual UI and WebMCP
 // Pure headless TypeScript - ZERO imports of Phaser, window, document
 
-import type { WorldState, Tile, BuildingState, ActionResult, ActionError, Direction, MaterialId, RecipeId, UndergroundMode, AnyTechId, EndlessResearchState } from "./types";
+import type { WorldState, Tile, BuildingState, BuildingType, ActionResult, ActionError, Direction, MaterialId, RecipeId, UndergroundMode, AnyTechId, EndlessResearchState, RepairAllChanges } from "./types";
 import type { PlaceBuildingInput, PlaceBeltLineInput, RemoveAreaInput, SetRecipeInput, RotateBuildingInput, BatchActionsInput, BatchActionItem } from "./types";
-import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG, UNDERGROUND_RANGE } from "./catalog";
+import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG, UNDERGROUND_RANGE, getRepairCost } from "./catalog";
 import { inBounds, getTile, isHubTile, directionDelta } from "./world";
+import { canAcceptFromDirection } from "./buffers";
 import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, getMissingPrerequisites, getMissingDeliveries, isEndlessTechId, getEndlessResearchLevel, type TechId } from "./progression";
 
 function hasOwn<T extends object>(obj: T, key: unknown): key is keyof T {
@@ -283,6 +284,7 @@ export function placeBuilding(
 
   // Validate stockpile net costs before mutating any world state (Rules 1 & 2, or empty tile)
   const refund = existing ? BUILDING_CATALOG[existing.type].cost : {};
+  const repairDeduction = existing?.faulted ? getRepairCost(existing.type) : {};
   const newCost = BUILDING_CATALOG[type].cost;
   const allMats = new Set<MaterialId>([
     ...(Object.keys(refund) as MaterialId[]),
@@ -294,7 +296,7 @@ export function placeBuilding(
 
   for (const matId of allMats) {
     const newAmt = newCost[matId] ?? 0;
-    const refundAmt = refund[matId] ?? 0;
+    const refundAmt = Math.max(0, (refund[matId] ?? 0) - (repairDeduction[matId] ?? 0));
     const netDelta = newAmt - refundAmt;
     netDeltas[matId] = netDelta;
     if (netDelta > 0) {
@@ -378,6 +380,65 @@ export function placeBuilding(
 // ============================================================================
 // placeBeltLine
 // ============================================================================
+
+const TERMINAL_CONSUMER_PRIORITY: Partial<Record<BuildingType, number>> = {
+  hub: 1,
+  smelter: 2,
+  assembler: 2,
+  recycler: 2,
+  coal_generator: 3,
+  splitter: 4,
+  filter_splitter: 4,
+  underground_belt: 4,
+};
+
+export function resolveTerminalBeltDirection(
+  world: WorldState,
+  lastX: number,
+  lastY: number,
+  prevX: number,
+  prevY: number,
+  defaultDirection: Direction
+): Direction {
+  const { dx: fdx, dy: fdy } = directionDelta(defaultDirection);
+  const aheadX = lastX + fdx;
+  const aheadY = lastY + fdy;
+  if (inBounds(world, aheadX, aheadY)) {
+    const aheadTile = getTile(world, aheadX, aheadY);
+    if (aheadTile?.buildingId && world.buildings[aheadTile.buildingId]) {
+      return defaultDirection;
+    }
+  }
+
+  let bestDir: Direction | null = null;
+  let bestPriority = Infinity;
+
+  for (const dir of ["N", "E", "S", "W"] as const) {
+    const { dx, dy } = directionDelta(dir);
+    const nx = lastX + dx;
+    const ny = lastY + dy;
+    if (nx === prevX && ny === prevY) continue;
+    if (!inBounds(world, nx, ny)) continue;
+
+    const tile = getTile(world, nx, ny);
+    if (!tile?.buildingId) continue;
+
+    const neighbor = world.buildings[tile.buildingId];
+    if (!neighbor) continue;
+
+    const priority = TERMINAL_CONSUMER_PRIORITY[neighbor.type];
+    if (priority === undefined) continue;
+
+    if (!canAcceptFromDirection(neighbor, dir)) continue;
+
+    if (priority < bestPriority) {
+      bestPriority = priority;
+      bestDir = dir;
+    }
+  }
+
+  return bestDir ?? defaultDirection;
+}
 
 export function placeBeltLine(
   world: WorldState,
@@ -508,15 +569,17 @@ export function placeBeltLine(
       else if (dy === 1) direction = "S";
       else direction = "N";
     } else {
-      // Last tile keeps previous segment's direction or defaults to E
+      // Last tile auto-rotates toward an adjacent consumer if no building is ahead, or keeps segment direction
       if (i > 0) {
         const prev = path[i - 1]!;
         const dx = x - prev.x;
         const dy = y - prev.y;
-        if (dx === 1) direction = "E";
-        else if (dx === -1) direction = "W";
-        else if (dy === 1) direction = "S";
-        else direction = "N";
+        let segmentDir: Direction;
+        if (dx === 1) segmentDir = "E";
+        else if (dx === -1) segmentDir = "W";
+        else if (dy === 1) segmentDir = "S";
+        else segmentDir = "N";
+        direction = resolveTerminalBeltDirection(world, x, y, prev.x, prev.y, segmentDir);
       } else {
         direction = inputDirection ?? "E";
       }
@@ -597,14 +660,19 @@ export function removeArea(
       const building = world.buildings[tile.buildingId];
       if (!building || building.type === "hub") continue;
 
-      // Refund 100% of construction cost
+      // Refund 100% of construction cost, minus repair cost if faulted
       const cost = BUILDING_CATALOG[building.type]?.cost;
+      const repairDeduction = building.faulted ? getRepairCost(building.type) : {};
       world.stockpile ??= {};
       if (cost) {
         for (const [mat, amount] of Object.entries(cost)) {
           if (amount === undefined || amount <= 0) continue;
           const matId = mat as MaterialId;
-          world.stockpile[matId] = (world.stockpile[matId] ?? 0) + amount;
+          const deducted = repairDeduction[matId] ?? 0;
+          const refundAmount = Math.max(0, amount - deducted);
+          if (refundAmount > 0) {
+            world.stockpile[matId] = (world.stockpile[matId] ?? 0) + refundAmount;
+          }
         }
       }
 
@@ -691,17 +759,53 @@ export function setRecipe(
     }
   }
 
+  let repairCostToSpend: Partial<Record<MaterialId, number>> | null = null;
+  if (repair === true && building.faulted) {
+    const repairCost = getRepairCost(building.type);
+    const required: Partial<Record<MaterialId, number>> = {};
+    const missing: Partial<Record<MaterialId, number>> = {};
+    for (const [mat, amount] of Object.entries(repairCost)) {
+      if (amount === undefined || amount <= 0) continue;
+      const matId = mat as MaterialId;
+      required[matId] = amount;
+      const available = world.stockpile?.[matId] ?? 0;
+      if (available < amount) {
+        missing[matId] = amount - available;
+      }
+    }
+    if (Object.keys(missing).length > 0) {
+      return {
+        success: false,
+        error: {
+          code: "INSUFFICIENT_RESOURCES",
+          message: `Insufficient resources to repair ${building.type}`,
+          details: { type: building.type, required, missing },
+        },
+      };
+    }
+    repairCostToSpend = repairCost;
+  }
+
   // All validations passed - apply mutations
   const changes: Record<string, unknown> = {};
 
   if (repair === true) {
     const wasFaulted = building.faulted;
+    if (wasFaulted && repairCostToSpend) {
+      world.stockpile ??= {};
+      for (const [mat, amount] of Object.entries(repairCostToSpend)) {
+        if (amount === undefined || amount <= 0) continue;
+        const matId = mat as MaterialId;
+        world.stockpile[matId] = (world.stockpile[matId] ?? 0) - amount;
+      }
+    }
     building.faulted = false;
     building.load = 0;
     building.blockedTicks = 0;
     building.idleTicks = 0;
     if (wasFaulted) {
       changes.repaired = true;
+      changes.costSpent = repairCostToSpend ?? {};
     }
   }
 
@@ -745,10 +849,37 @@ export function setRecipe(
 // ============================================================================
 
 export function repairAllBuildings(world: WorldState): ActionResult {
-  let repairedCount = 0;
+  const faultedBuildings = Object.values(world.buildings)
+    .filter((b) => b.faulted)
+    .sort((a, b) => (a.y - b.y) || (a.x - b.x) || a.id.localeCompare(b.id));
 
-  for (const building of Object.values(world.buildings)) {
-    if (!building.faulted) continue;
+  let repairedCount = 0;
+  let skippedCount = 0;
+  const costSpent: Partial<Record<MaterialId, number>> = {};
+  world.stockpile ??= {};
+
+  for (const building of faultedBuildings) {
+    const repairCost = getRepairCost(building.type);
+    let canAfford = true;
+    for (const [mat, amount] of Object.entries(repairCost)) {
+      if (amount === undefined || amount <= 0) continue;
+      if ((world.stockpile[mat as MaterialId] ?? 0) < amount) {
+        canAfford = false;
+        break;
+      }
+    }
+
+    if (!canAfford) {
+      skippedCount++;
+      continue;
+    }
+
+    for (const [mat, amount] of Object.entries(repairCost)) {
+      if (amount === undefined || amount <= 0) continue;
+      const matId = mat as MaterialId;
+      world.stockpile[matId] = (world.stockpile[matId] ?? 0) - amount;
+      costSpent[matId] = (costSpent[matId] ?? 0) + amount;
+    }
 
     building.faulted = false;
     building.load = 0;
@@ -757,7 +888,8 @@ export function repairAllBuildings(world: WorldState): ActionResult {
     repairedCount++;
   }
 
-  return { success: true, worldTick: world.tick, changes: { repairedCount } };
+  const changes: RepairAllChanges = { repairedCount, skippedCount, costSpent };
+  return { success: true, worldTick: world.tick, changes };
 }
 
 // ============================================================================

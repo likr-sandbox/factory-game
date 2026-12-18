@@ -1298,4 +1298,31 @@ describe("Scaled Bounding Rect Coordinate Calculation", () => {
 
     api.destroy();
   });
+
+  it("passes { willReadFrequently: true } to 2D canvas contexts to avoid GPU ReadPixels stalls", () => {
+    const world = createTestWorld();
+    const doc = container.ownerDocument;
+    const origCreate = doc.createElement.bind(doc);
+    const getContextArgs: unknown[][] = [];
+    vi.spyOn(doc, "createElement").mockImplementation((tag: string) => {
+      const el = origCreate(tag);
+      if (tag === "canvas") {
+        const stubCanvas = el as unknown as StubCanvas;
+        const origGetCtx = stubCanvas.getContext.bind(stubCanvas);
+        stubCanvas.getContext = ((type: string, opts?: unknown) => {
+          getContextArgs.push([type, opts]);
+          return origGetCtx(type);
+        }) as StubCanvas["getContext"];
+      }
+      return el;
+    });
+
+    const api = mountMinimap(container as unknown as HTMLElement, { visible: true });
+    api.update(world);
+
+    expect(getContextArgs).toContainEqual(["2d", { willReadFrequently: true }]);
+    expect(getContextArgs.filter((a) => a[0] === "2d").every((a) => (a[1] as { willReadFrequently?: boolean })?.willReadFrequently === true)).toBe(true);
+
+    api.destroy();
+  });
 });

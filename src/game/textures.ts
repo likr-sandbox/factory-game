@@ -119,6 +119,36 @@ export function registerAllTextures(scene: Scene): void {
   registerItemTextures(textures);
 }
 
+/**
+ * Create a CanvasTexture backed by a software-readback-friendly 2D context
+ * (`willReadFrequently: true`) so Phaser's CanvasTexture constructor (`getImageData`)
+ * never triggers GPU->CPU `ReadPixels` stalls when `antialias: false` is set.
+ * Falls back to `textures.createCanvas` in unit-test mocks without `addCanvas`.
+ */
+function createPixelCanvasTexture(
+  textures: Phaser.Textures.TextureManager,
+  key: string,
+  width: number,
+  height: number
+): Phaser.Textures.CanvasTexture {
+  if (typeof document !== "undefined" && typeof textures.addCanvas === "function") {
+    const el = document.createElement("canvas");
+    el.width = width;
+    el.height = height;
+    const ctx2d = el.getContext("2d", { willReadFrequently: true });
+    if (ctx2d) {
+      ctx2d.imageSmoothingEnabled = false;
+    }
+    const canvas = textures.addCanvas(key, el);
+    if (!canvas) throw new Error(`Failed to create canvas: ${key}`);
+    return canvas;
+  }
+
+  const canvas = textures.createCanvas(key, width, height);
+  if (!canvas) throw new Error(`Failed to create canvas: ${key}`);
+  return canvas;
+}
+
 /** Register terrain base textures with all variants */
 function registerTerrainTextures(textures: Phaser.Textures.TextureManager): void {
   const terrains: TerrainType[] = ["grass", "rock", "water"];
@@ -130,8 +160,7 @@ function registerTerrainTextures(textures: Phaser.Textures.TextureManager): void
 
     for (let v = 0; v < variantCount; v++) {
       const key = getTerrainTextureKey(terrain, v);
-      const canvas = textures.createCanvas(key, width, height);
-      if (!canvas) throw new Error(`Failed to create canvas: ${key}`);
+      const canvas = createPixelCanvasTexture(textures, key, width, height);
       const ctx = canvas.getContext();
 
       if (terrain === "grass") {
@@ -152,8 +181,7 @@ function registerEdgeTextures(textures: Phaser.Textures.TextureManager): void {
   // Register water edge overlays for masks 1-15
   for (let mask = 1; mask <= 15; mask++) {
     const key = getWaterEdgeTextureKey(mask);
-    const canvas = textures.createCanvas(key, ISO_TILE_WIDTH, ELEVATED_TERRAIN_HEIGHT);
-    if (!canvas) throw new Error(`Failed to create canvas: ${key}`);
+    const canvas = createPixelCanvasTexture(textures, key, ISO_TILE_WIDTH, ELEVATED_TERRAIN_HEIGHT);
     const ctx = canvas.getContext();
     drawWaterEdgeOverlay(ctx, mask);
     canvas.refresh();
@@ -162,8 +190,7 @@ function registerEdgeTextures(textures: Phaser.Textures.TextureManager): void {
   // Register rock edge overlays for masks 1-15
   for (let mask = 1; mask <= 15; mask++) {
     const key = getRockEdgeTextureKey(mask);
-    const canvas = textures.createCanvas(key, ISO_TILE_WIDTH, ELEVATED_TERRAIN_HEIGHT);
-    if (!canvas) throw new Error(`Failed to create canvas: ${key}`);
+    const canvas = createPixelCanvasTexture(textures, key, ISO_TILE_WIDTH, ELEVATED_TERRAIN_HEIGHT);
     const ctx = canvas.getContext();
     drawRockEdgeOverlay(ctx, mask);
     canvas.refresh();
@@ -175,8 +202,7 @@ function registerDepositTextures(textures: Phaser.Textures.TextureManager): void
   for (const deposit of DEPOSIT_MATERIALS) {
     for (const stage of DEPOSIT_STAGES) {
       const key = getDepositTextureKey(deposit, 0, stage);
-      const canvas = textures.createCanvas(key, ISO_TILE_WIDTH, ISO_TILE_HEIGHT);
-      if (!canvas) throw new Error(`Failed to create canvas: ${key}`);
+      const canvas = createPixelCanvasTexture(textures, key, ISO_TILE_WIDTH, ISO_TILE_HEIGHT);
       const ctx = canvas.getContext();
 
       switch (deposit) {
@@ -215,8 +241,7 @@ function registerBuildingTextures(textures: Phaser.Textures.TextureManager): voi
           for (const faulted of faultStates) {
             const baseKey = getBuildingTextureKey(type, dir, frame, variant);
             const key = `${baseKey}_${faulted ? "faulted" : "ok"}`;
-            const canvas = textures.createCanvas(key, width, height);
-            if (!canvas) throw new Error(`Failed to create canvas: ${key}`);
+            const canvas = createPixelCanvasTexture(textures, key, width, height);
             const ctx = canvas.getContext();
             drawBuilding(ctx, type, dir, frame, faulted, variant);
             canvas.refresh();
@@ -231,8 +256,7 @@ function registerBuildingTextures(textures: Phaser.Textures.TextureManager): voi
 function registerItemTextures(textures: Phaser.Textures.TextureManager): void {
   for (const material of ALL_MATERIALS) {
     const key = getItemTextureKey(material);
-    const canvas = textures.createCanvas(key, ISO_ITEM_SIZE, ISO_ITEM_SIZE);
-    if (!canvas) throw new Error(`Failed to create canvas: ${key}`);
+    const canvas = createPixelCanvasTexture(textures, key, ISO_ITEM_SIZE, ISO_ITEM_SIZE);
     const ctx = canvas.getContext();
     drawItemSprite(ctx, material);
     canvas.refresh();

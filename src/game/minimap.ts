@@ -284,7 +284,7 @@ function drawCompassLabels(ctx: CanvasRenderingContext2D): void {
 
 /** Render the entire minimap */
 function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): void {
-  const ctx = state.canvas.getContext("2d");
+  const ctx = state.canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx || !state.world) return;
 
   const world = state.world;
@@ -361,7 +361,7 @@ function renderMinimap(state: MinimapState, cameraViewport?: CameraViewport): vo
       const offCanvas = (cache?.canvas ?? state.doc.createElement("canvas")) as HTMLCanvasElement;
       offCanvas.width = MINIMAP_SIZE;
       offCanvas.height = MINIMAP_SIZE;
-      const offCtx = typeof offCanvas.getContext === "function" ? offCanvas.getContext("2d") : null;
+      const offCtx = typeof offCanvas.getContext === "function" ? offCanvas.getContext("2d", { willReadFrequently: true }) : null;
       if (offCtx) {
         offCtx.clearRect(0, 0, MINIMAP_SIZE, MINIMAP_SIZE);
         drawTerrainLayer(offCtx);

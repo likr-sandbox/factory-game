@@ -209,6 +209,39 @@ export interface WorldState {
 // Action Types
 // ============================================================================
 
+export interface TileHoverInfo {
+  x: number;
+  y: number;
+  terrain: TerrainType;
+  deposit?: {
+    material: MaterialId;
+    remaining: number;
+    initialAmount: number;
+  };
+  building?: {
+    type: BuildingType;
+    direction: Direction;
+    recipeId: RecipeId | null;
+    faulted: boolean;
+    blockedTicks: number;
+  };
+}
+
+export interface RecipeSpecSummary {
+  inputsText: string;
+  outputsText: string;
+  craftSecondsText: string;
+  ratePerMinText: string;
+  slagText: string | null;
+  summaryText: string;
+}
+
+export interface RepairAllChanges {
+  repairedCount: number;
+  skippedCount: number;
+  costSpent: Partial<Record<MaterialId, number>>;
+}
+
 export interface ActionError {
   code: string;
   message: string;

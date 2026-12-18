@@ -3,8 +3,9 @@ import type { Scene, GameObjects } from "phaser";
 import type { Direction, BuildingType, WorldState, UndergroundMode, BuildingState } from "../sim/types";
 import type { DemolishRect, PlacementValidity } from "./input";
 import { inferUndergroundMode } from "../sim/actions";
+import { canAcceptFromDirection } from "../sim/buffers";
 import { UNDERGROUND_RANGE } from "../sim/catalog";
-import { directionDelta, getTile, inBounds } from "../sim/world";
+import { directionDelta, getTile, inBounds, oppositeDirection } from "../sim/world";
 import { getBuildingTextureKey } from "./sprites/buildings";
 import {
   tileToScreen,
@@ -70,13 +71,178 @@ function getPlacementStatusColor(status: PlacementValidity): number {
   }
 }
 
-function findUndergroundGhostPartner(
+const ALL_CARDINAL_DIRECTIONS: readonly Direction[] = ["N", "E", "S", "W"];
+const THERMAL_MACHINE_TYPES: ReadonlySet<BuildingType> = new Set([
+  "smelter",
+  "assembler",
+  "recycler",
+]);
+
+export interface BuildingPortSpec {
+  inputs: Direction[];
+  outputs: Direction[];
+}
+
+/**
+ * Compute input and output port sides for a building footprint, strictly aligned
+ * with simulation `canAcceptFromDirection` rules.
+ */
+export function getBuildingPortSpec(
+  type: BuildingType,
+  direction: Direction,
+  undergroundMode?: UndergroundMode | null
+): BuildingPortSpec {
+  const probe = {
+    type,
+    direction,
+    undergroundMode: undergroundMode ?? undefined,
+  } as BuildingState;
+
+  const inputs: Direction[] = [];
+  for (const side of ALL_CARDINAL_DIRECTIONS) {
+    if (canAcceptFromDirection(probe, oppositeDirection(side))) {
+      inputs.push(side);
+    }
+  }
+
+  let outputs: Direction[] = [];
+  if (
+    type === "miner" ||
+    type === "belt" ||
+    type === "smelter" ||
+    type === "assembler" ||
+    type === "recycler" ||
+    type === "splitter" ||
+    type === "filter_splitter" ||
+    (type === "underground_belt" && undergroundMode === "out")
+  ) {
+    outputs = [direction];
+  }
+
+  return { inputs, outputs };
+}
+
+function drawPortIndicators(
+  graphics: GameObjects.Graphics,
+  tileX: number,
+  tileY: number,
+  type: BuildingType,
+  direction: Direction,
+  undergroundMode?: UndergroundMode | null,
+  alphaScale: number = 1
+): void {
+  const { inputs, outputs } = getBuildingPortSpec(type, direction, undergroundMode);
+  if (inputs.length === 0 && outputs.length === 0) return;
+
+  const isHub = type === "hub";
+  const center = isHub
+    ? tileToScreen(tileX + 0.5, tileY + 0.5)
+    : tileToScreen(tileX, tileY);
+  const edgeMultiplier = isHub ? 1.0 : 0.5;
+
+  // Input chevrons (cyan #38BDF8 pointing INWARD toward building center)
+  if (inputs.length > 0) {
+    graphics.lineStyle(2, 0x38bdf8, 0.92 * alphaScale);
+    for (const side of inputs) {
+      const iso = directionToIsoDelta(side);
+      const len = Math.hypot(iso.dx, iso.dy) || 1;
+      const ux = iso.dx / len;
+      const uy = iso.dy / len;
+      const px = -uy;
+      const py = ux;
+
+      const edgeDist = edgeMultiplier * len;
+      const mx = center.x + ux * edgeDist;
+      const my = center.y + uy * edgeDist;
+
+      const tipX = mx - ux * 2;
+      const tipY = my - uy * 2;
+      const w1x = mx + ux * 5 + px * 4.5;
+      const w1y = my + uy * 5 + py * 4.5;
+      const w2x = mx + ux * 5 - px * 4.5;
+      const w2y = my + uy * 5 - py * 4.5;
+
+      graphics.beginPath();
+      graphics.moveTo(w1x, w1y);
+      graphics.lineTo(tipX, tipY);
+      graphics.lineTo(w2x, w2y);
+      graphics.strokePath();
+    }
+  }
+
+  // Output arrows (emerald/green #34D399 pointing OUTWARD from building edge)
+  if (outputs.length > 0) {
+    graphics.lineStyle(2, 0x34d399, 0.95 * alphaScale);
+    for (const side of outputs) {
+      const iso = directionToIsoDelta(side);
+      const len = Math.hypot(iso.dx, iso.dy) || 1;
+      const ux = iso.dx / len;
+      const uy = iso.dy / len;
+      const px = -uy;
+      const py = ux;
+
+      const edgeDist = edgeMultiplier * len;
+      const mx = center.x + ux * edgeDist;
+      const my = center.y + uy * edgeDist;
+
+      const stemX = mx - ux * 2;
+      const stemY = my - uy * 2;
+      const tipX = mx + ux * 8;
+      const tipY = my + uy * 8;
+      const w1x = tipX - ux * 4.5 + px * 4;
+      const w1y = tipY - uy * 4.5 + py * 4;
+      const w2x = tipX - ux * 4.5 - px * 4;
+      const w2y = tipY - uy * 4.5 - py * 4;
+
+      graphics.beginPath();
+      graphics.moveTo(stemX, stemY);
+      graphics.lineTo(tipX, tipY);
+      graphics.moveTo(tipX, tipY);
+      graphics.lineTo(w1x, w1y);
+      graphics.moveTo(tipX, tipY);
+      graphics.lineTo(w2x, w2y);
+      graphics.strokePath();
+    }
+  }
+}
+
+function drawSensorProtectionZone(
+  graphics: GameObjects.Graphics,
+  sensorX: number,
+  sensorY: number,
+  faulted: boolean = false,
+  alphaScale: number = 1
+): void {
+  const sensorRange = getRectDiamondPoints(sensorX - 1, sensorY - 1, 3, 3);
+  const strokeColor = faulted ? 0x64748b : 0x34b89a;
+  graphics.fillStyle(strokeColor, 0.08 * alphaScale);
+  tracePolygon(graphics, sensorRange);
+  graphics.fillPath?.();
+
+  graphics.lineStyle(1.5, strokeColor, 0.65 * alphaScale);
+  tracePolygon(graphics, sensorRange);
+  graphics.strokePath();
+}
+
+export interface UndergroundGhostAnalysis {
+  mode: UndergroundMode;
+  status: "paired" | "out_of_range" | "unpaired";
+  partner: BuildingState | null;
+  distance: number | null;
+  guideEndTile: { x: number; y: number } | null;
+}
+
+/**
+ * Analyze underground_belt ghost pairing within UNDERGROUND_RANGE (4 tiles) and
+ * out-of-range scan up to 8 tiles, following intervening chain-blocking rules.
+ */
+export function analyzeUndergroundGhostLink(
   world: WorldState,
   tileX: number,
   tileY: number,
   direction: Direction,
   undergroundMode?: UndergroundMode | null
-): BuildingState | null {
+): UndergroundGhostAnalysis | null {
   if (!Number.isInteger(tileX) || !Number.isInteger(tileY)) return null;
   if (!world.tiles || world.tiles.length === 0 || !inBounds(world, tileX, tileY)) return null;
 
@@ -90,42 +256,82 @@ function findUndergroundGhostPartner(
         : inferUndergroundMode(world, tileX, tileY, direction);
 
   const { dx, dy } = directionDelta(direction);
+  const stepSign = effectiveMode === "in" ? 1 : -1;
+  const partnerMode: UndergroundMode = effectiveMode === "in" ? "out" : "in";
 
-  if (effectiveMode === "in") {
-    for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
-      const nx = tileX + dx * step;
-      const ny = tileY + dy * step;
-      if (!inBounds(world, nx, ny)) break;
-      const targetTile = getTile(world, nx, ny);
-      if (!targetTile?.buildingId) continue;
-      const target = world.buildings[targetTile.buildingId];
-      if (!target || target.type !== "underground_belt" || target.direction !== direction) {
-        continue;
-      }
-      if (target.undergroundMode === "out") {
-        return target;
-      }
-      break;
-    }
-  } else {
-    for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
-      const px = tileX - dx * step;
-      const py = tileY - dy * step;
-      if (!inBounds(world, px, py)) break;
-      const targetTile = getTile(world, px, py);
-      if (!targetTile?.buildingId) continue;
-      const target = world.buildings[targetTile.buildingId];
-      if (!target || target.type !== "underground_belt" || target.direction !== direction) {
-        continue;
-      }
-      if ((target.undergroundMode ?? "in") === "in") {
-        return target;
-      }
-      break;
-    }
+  let guideEndTile: { x: number; y: number } | null = null;
+  for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
+    const gx = tileX + dx * step * stepSign;
+    const gy = tileY + dy * step * stepSign;
+    if (!inBounds(world, gx, gy)) break;
+    guideEndTile = { x: gx, y: gy };
   }
 
-  return null;
+  const maxScan = UNDERGROUND_RANGE * 2;
+  for (let step = 1; step <= maxScan; step++) {
+    const nx = tileX + dx * step * stepSign;
+    const ny = tileY + dy * step * stepSign;
+    if (!inBounds(world, nx, ny)) break;
+
+    const targetTile = getTile(world, nx, ny);
+    if (!targetTile?.buildingId) continue;
+
+    const target = world.buildings[targetTile.buildingId];
+    if (!target || target.type !== "underground_belt" || target.direction !== direction) {
+      continue;
+    }
+
+    const targetMode: UndergroundMode = target.undergroundMode ?? "in";
+    if (targetMode === partnerMode) {
+      return {
+        mode: effectiveMode,
+        status: step <= UNDERGROUND_RANGE ? "paired" : "out_of_range",
+        partner: target,
+        distance: step,
+        guideEndTile,
+      };
+    }
+
+    // Intervening same-direction, same-mode underground_belt blocks pairing/chaining
+    break;
+  }
+
+  return {
+    mode: effectiveMode,
+    status: "unpaired",
+    partner: null,
+    distance: null,
+    guideEndTile,
+  };
+}
+
+function drawDashedIsoLine(
+  graphics: GameObjects.Graphics,
+  x0: number,
+  y0: number,
+  x1: number,
+  y1: number,
+  color: number,
+  alpha: number,
+  lineWidth: number = 2
+): void {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= 0) return;
+
+  const dashLen = 6;
+  const gapLen = 4;
+  const stepLen = dashLen + gapLen;
+  graphics.lineStyle(lineWidth, color, alpha);
+  graphics.beginPath();
+  for (let d = 0; d < dist; d += stepLen) {
+    const t0 = d / dist;
+    const t1 = Math.min(1, (d + dashLen) / dist);
+    graphics.moveTo(x0 + dx * t0, y0 + dy * t0);
+    graphics.lineTo(x0 + dx * t1, y0 + dy * t1);
+  }
+  graphics.strokePath();
 }
 
 /**
@@ -155,7 +361,25 @@ export class PlacementGhost {
       typeof validOrStatus === "boolean"
         ? (validOrStatus ? "valid" : "invalid")
         : validOrStatus;
-    const textureKey = `${getBuildingTextureKey(building, direction, 0)}_ok`;
+
+    let ugAnalysis: UndergroundGhostAnalysis | null = null;
+    if (building === "underground_belt" && options?.world) {
+      ugAnalysis = analyzeUndergroundGhostLink(
+        options.world,
+        tileX,
+        tileY,
+        direction,
+        options.undergroundMode
+      );
+    }
+
+    const effectiveUgMode: UndergroundMode | null | undefined =
+      building === "underground_belt"
+        ? (ugAnalysis?.mode ?? options?.undergroundMode ?? "in")
+        : undefined;
+    const textureVariant =
+      building === "underground_belt" && effectiveUgMode === "out" ? "out" : undefined;
+    const textureKey = `${getBuildingTextureKey(building, direction, 0, textureVariant)}_ok`;
     if (!this.sprite) {
       this.sprite = this.scene.add.sprite(0, 0, textureKey);
       this.sprite.setOrigin?.(0.5, 0.75);
@@ -172,6 +396,11 @@ export class PlacementGhost {
       ? tileToScreen(tileX + 0.5, tileY + 0.5)
       : tileToScreen(tileX, tileY);
     this.sprite.setPosition(screenPos.x, screenPos.y);
+    if (ugAnalysis?.status === "out_of_range") {
+      this.sprite.setTint?.(0xf59e0b);
+    } else {
+      this.sprite.clearTint?.();
+    }
     this.sprite.setVisible(true);
 
     if (!this.graphics) {
@@ -196,7 +425,19 @@ export class PlacementGhost {
     tracePolygon(this.graphics, diamond);
     this.graphics.strokePath();
 
-    // Sensor 3x3 Chebyshev monitoring perimeter outline
+    // Render existing placed sensors' 3x3 protection zones when placing a sensor or thermal machine
+    if (
+      options?.world &&
+      (building === "sensor" || THERMAL_MACHINE_TYPES.has(building))
+    ) {
+      for (const placed of Object.values(options.world.buildings)) {
+        if (placed.type !== "sensor") continue;
+        if (building === "sensor" && placed.x === tileX && placed.y === tileY) continue;
+        drawSensorProtectionZone(this.graphics, placed.x, placed.y, placed.faulted, 0.7);
+      }
+    }
+
+    // Sensor 3x3 Chebyshev monitoring perimeter outline on placement ghost
     if (building === "sensor") {
       const sensorRange = getRectDiamondPoints(tileX - 1, tileY - 1, 3, 3);
       this.graphics.lineStyle(1.5, 0x34b89a, 0.65);
@@ -204,40 +445,86 @@ export class PlacementGhost {
       this.graphics.strokePath();
     }
 
-    // Underground belt partner dashed connection line within UNDERGROUND_RANGE
-    if (building === "underground_belt" && options?.world) {
-      const partner = findUndergroundGhostPartner(
-        options.world,
-        tileX,
-        tileY,
-        direction,
-        options.undergroundMode
-      );
-      if (partner) {
-        const partnerPos = tileToScreen(partner.x, partner.y);
-        const dx = partnerPos.x - screenPos.x;
-        const dy = partnerPos.y - screenPos.y;
-        const dist = Math.hypot(dx, dy);
-        if (dist > 0) {
-          const linkColor = status === "replace" ? 0xe8a838 : 0x34b89a;
-          const dashLen = 6;
-          const gapLen = 4;
-          const stepLen = dashLen + gapLen;
-          this.graphics.lineStyle(2, linkColor, 0.85);
-          this.graphics.beginPath();
-          for (let d = 0; d < dist; d += stepLen) {
-            const t0 = d / dist;
-            const t1 = Math.min(1, (d + dashLen) / dist);
-            this.graphics.moveTo(screenPos.x + dx * t0, screenPos.y + dy * t0);
-            this.graphics.lineTo(screenPos.x + dx * t1, screenPos.y + dy * t1);
-          }
-          this.graphics.strokePath();
-        }
+    // Underground belt 4-tile reach guide, partner dashed line, out-of-range warning, & unpaired indicator
+    if (building === "underground_belt" && ugAnalysis) {
+      if (ugAnalysis.guideEndTile) {
+        const endPos = tileToScreen(ugAnalysis.guideEndTile.x, ugAnalysis.guideEndTile.y);
+        drawDashedIsoLine(
+          this.graphics,
+          screenPos.x,
+          screenPos.y,
+          endPos.x,
+          endPos.y,
+          0x94a3b8,
+          0.45,
+          1.5
+        );
+        const reachDiamond = getTileDiamondPoints(
+          ugAnalysis.guideEndTile.x,
+          ugAnalysis.guideEndTile.y
+        );
+        this.graphics.lineStyle(1, 0x94a3b8, 0.45);
+        tracePolygon(this.graphics, reachDiamond);
+        this.graphics.strokePath();
+      }
+
+      if (ugAnalysis.status === "paired" && ugAnalysis.partner) {
+        const partnerPos = tileToScreen(ugAnalysis.partner.x, ugAnalysis.partner.y);
+        const linkColor = status === "replace" ? 0xe8a838 : 0x34b89a;
+        drawDashedIsoLine(
+          this.graphics,
+          screenPos.x,
+          screenPos.y,
+          partnerPos.x,
+          partnerPos.y,
+          linkColor,
+          0.85,
+          2
+        );
+      } else if (ugAnalysis.status === "out_of_range" && ugAnalysis.partner) {
+        const partnerPos = tileToScreen(ugAnalysis.partner.x, ugAnalysis.partner.y);
+        drawDashedIsoLine(
+          this.graphics,
+          screenPos.x,
+          screenPos.y,
+          partnerPos.x,
+          partnerPos.y,
+          0xef4444,
+          0.9,
+          2
+        );
+        // Out-of-range warning indicator above ghost
+        this.graphics.fillStyle(0x1e242e, 0.92);
+        this.graphics.fillCircle?.(screenPos.x, screenPos.y - 22, 7);
+        this.graphics.lineStyle(2, 0xef4444, 0.95);
+        this.graphics.strokeCircle?.(screenPos.x, screenPos.y - 22, 7);
+        this.graphics.fillStyle(0xef4444, 1);
+        this.graphics.fillRect(screenPos.x - 1, screenPos.y - 26, 2, 4);
+        this.graphics.fillRect(screenPos.x - 1, screenPos.y - 20.5, 2, 1.5);
+      } else {
+        // Subtle amber unpaired indicator on ghost
+        this.graphics.fillStyle(0x1e242e, 0.85);
+        this.graphics.fillCircle?.(screenPos.x, screenPos.y - 20, 6);
+        this.graphics.lineStyle(1.5, 0xf59e0b, 0.9);
+        this.graphics.strokeCircle?.(screenPos.x, screenPos.y - 20, 6);
       }
     }
 
-    // Draw isometric direction arrow from footprint center
-    this.drawDirectionArrow(direction, screenPos.x, screenPos.y, color);
+    // Draw directional IN/OUT port indicators aligned with canAcceptFromDirection
+    drawPortIndicators(
+      this.graphics,
+      tileX,
+      tileY,
+      building,
+      direction,
+      effectiveUgMode,
+      1
+    );
+
+    // Draw isometric direction arrow from footprint center (sensor uses 3x3 zone only)
+    if (building !== "sensor") {
+      this.drawDirectionArrow(direction, screenPos.x, screenPos.y, color);
+    }
 
     this.graphics.setVisible(true);
   }
@@ -288,6 +575,7 @@ export class PlacementGhost {
    */
   hide(): void {
     if (this.sprite) {
+      this.sprite.clearTint?.();
       this.sprite.setVisible(false);
     }
     if (this.graphics) {
@@ -332,6 +620,7 @@ export interface BeltPathTile {
   x: number;
   y: number;
   valid: boolean;
+  direction?: Direction;
 }
 
 /**
@@ -380,6 +669,35 @@ export class BeltDragPreview {
       g.lineStyle(2, color, 0.65);
       tracePolygon(g, diamond);
       g.strokePath();
+
+      if (tile.direction) {
+        const center = tileToScreen(tile.x, tile.y);
+        const delta = directionToIsoDelta(tile.direction);
+        const len = Math.hypot(delta.dx, delta.dy) || 1;
+        const ux = delta.dx / len;
+        const uy = delta.dy / len;
+        const px = -uy;
+        const py = ux;
+
+        const startX = center.x - ux * 6;
+        const startY = center.y - uy * 6;
+        const endX = center.x + ux * 10;
+        const endY = center.y + uy * 10;
+        const hx1 = endX - ux * 5 + px * 4;
+        const hy1 = endY - uy * 5 + py * 4;
+        const hx2 = endX - ux * 5 - px * 4;
+        const hy2 = endY - uy * 5 - py * 4;
+
+        g.lineStyle(2, tile.valid ? 0xd9f99d : 0xfca5a5, 0.92);
+        g.beginPath();
+        g.moveTo(startX, startY);
+        g.lineTo(endX, endY);
+        g.moveTo(endX, endY);
+        g.lineTo(hx1, hy1);
+        g.moveTo(endX, endY);
+        g.lineTo(hx2, hy2);
+        g.strokePath();
+      }
     }
 
     g.setVisible(true);
@@ -472,6 +790,7 @@ export interface WebMcpHighlightEntry {
 export class ModeOverlay {
   private graphics: GameObjects.Graphics | null = null;
   private highlightGraphics: GameObjects.Graphics | null = null;
+  private detailGraphics: GameObjects.Graphics | null = null;
   private scene: Scene;
   private mode: "place" | "pan" | "demolish" | "inspect" = "place";
   private hoveredTile: { x: number; y: number } | null = null;
@@ -874,12 +1193,98 @@ export class ModeOverlay {
   }
 
   /**
+   * Update port indicators and sensor 3x3 protection zones for inspected/hovered buildings.
+   */
+  setInspectionContext(
+    world: WorldState | null,
+    inspectedBuilding: BuildingState | null,
+    hoveredBuilding: BuildingState | null = null
+  ): void {
+    const showInspected = inspectedBuilding !== null;
+    const showHovered =
+      hoveredBuilding !== null &&
+      (!inspectedBuilding || hoveredBuilding.id !== inspectedBuilding.id);
+
+    if (!showInspected && !showHovered) {
+      if (this.detailGraphics) {
+        this.detailGraphics.clear();
+        this.detailGraphics.setVisible(false);
+      }
+      return;
+    }
+
+    if (!this.detailGraphics) {
+      this.detailGraphics = this.scene.add.graphics();
+    }
+    this.detailGraphics.setDepth(OVERLAY_DEPTH + 5);
+    this.detailGraphics.clear();
+
+    // Render all placed sensors' 3x3 zones when inspecting any sensor or thermal machine
+    const inspectedNeedsSensorZones =
+      inspectedBuilding !== null &&
+      (inspectedBuilding.type === "sensor" ||
+        THERMAL_MACHINE_TYPES.has(inspectedBuilding.type));
+    const hoveredIsSensor = hoveredBuilding?.type === "sensor";
+
+    if (world && inspectedNeedsSensorZones) {
+      for (const candidate of Object.values(world.buildings)) {
+        if (candidate.type !== "sensor") continue;
+        drawSensorProtectionZone(
+          this.detailGraphics,
+          candidate.x,
+          candidate.y,
+          candidate.faulted,
+          1
+        );
+      }
+    } else if (hoveredIsSensor && hoveredBuilding) {
+      drawSensorProtectionZone(
+        this.detailGraphics,
+        hoveredBuilding.x,
+        hoveredBuilding.y,
+        hoveredBuilding.faulted,
+        0.75
+      );
+    }
+
+    if (inspectedBuilding) {
+      drawPortIndicators(
+        this.detailGraphics,
+        inspectedBuilding.x,
+        inspectedBuilding.y,
+        inspectedBuilding.type,
+        inspectedBuilding.direction,
+        inspectedBuilding.undergroundMode,
+        1
+      );
+    }
+
+    if (showHovered && hoveredBuilding) {
+      drawPortIndicators(
+        this.detailGraphics,
+        hoveredBuilding.x,
+        hoveredBuilding.y,
+        hoveredBuilding.type,
+        hoveredBuilding.direction,
+        hoveredBuilding.undergroundMode,
+        0.75
+      );
+    }
+
+    this.detailGraphics.setVisible(true);
+  }
+
+  /**
    * Hide all overlays
    */
   hide(): void {
     if (this.graphics) {
       this.graphics.clear();
       this.graphics.setVisible(false);
+    }
+    if (this.detailGraphics) {
+      this.detailGraphics.clear();
+      this.detailGraphics.setVisible(false);
     }
     this.clearHighlight();
     this.isHidden = true;
@@ -897,6 +1302,10 @@ export class ModeOverlay {
     if (this.highlightGraphics) {
       this.highlightGraphics.destroy();
       this.highlightGraphics = null;
+    }
+    if (this.detailGraphics) {
+      this.detailGraphics.destroy();
+      this.detailGraphics = null;
     }
     this.activeHighlights = [];
     this.isHidden = false;

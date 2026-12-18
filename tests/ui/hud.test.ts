@@ -549,11 +549,61 @@ describe("mountHud", () => {
     expect(techDrawer.style.display).not.toBe("none");
 
     const seedInput = seedPopover.querySelector(".seed-input")!;
+    const seedCurrentValue = seedPopover.querySelector('[data-testid="seed-current-value"]')!;
+    const seedConfirmBox = seedPopover.querySelector('[data-testid="seed-confirm-box"]')!;
+    const seedConfirmBtn = seedPopover.querySelector('[data-testid="seed-confirm-btn"]')!;
+    const seedCancelBtn = seedPopover.querySelector('[data-testid="seed-cancel-btn"]')!;
+
+    expect(seedCurrentValue.textContent).toBe("現在のシード: 42");
+    expect(seedConfirmBox.style.display).toBe("none");
+
+    // Open seedPopover, then test confirmation & cancel
+    seedToggleBtn.dispatchEvent("click");
+    expect(seedPopover.style.display).not.toBe("none");
+
     seedInput.value = "123";
+    seedInput.dispatchEvent("input");
     seedPopover.querySelector(".reset-btn")!.dispatchEvent("click");
+    expect(onResetWorld).not.toHaveBeenCalled();
+    expect(seedConfirmBox.style.display).not.toBe("none");
+
+    // Editing seedInput while confirmation is open clears stale pending confirmation
+    seedInput.value = "456";
+    seedInput.dispatchEvent("input");
+    expect(seedConfirmBox.style.display).toBe("none");
+    seedConfirmBtn.dispatchEvent("click");
+    expect(onResetWorld).not.toHaveBeenCalled();
+
+    // Cancel aborts reset, clears seedInputDirty, and restores current seed
+    seedPopover.querySelector(".random-btn")!.dispatchEvent("click");
+    expect(seedConfirmBox.style.display).not.toBe("none");
+    seedCancelBtn.dispatchEvent("click");
+    expect(seedConfirmBox.style.display).toBe("none");
+    expect(seedInput.value).toBe("42");
+    expect(onResetWorld).not.toHaveBeenCalled();
+
+    // Closing popover after dirty input resets seedInputDirty so reopening prefills world.seed
+    seedInput.value = "999";
+    seedInput.dispatchEvent("input");
+    seedToggleBtn.dispatchEvent("click"); // close
+    expect(seedPopover.style.display).toBe("none");
+    seedToggleBtn.dispatchEvent("click"); // reopen
+    expect(seedPopover.style.display).not.toBe("none");
+    expect(seedInput.value).toBe("42");
+
+    // Confirm invokes onResetWorld(123)
+    seedInput.value = "123";
+    seedInput.dispatchEvent("input");
+    seedPopover.querySelector(".reset-btn")!.dispatchEvent("click");
+    seedConfirmBtn.dispatchEvent("click");
     expect(onResetWorld).toHaveBeenCalledWith(123);
 
+    // Random seed also requires confirmation
+    seedToggleBtn.dispatchEvent("click");
     seedPopover.querySelector(".random-btn")!.dispatchEvent("click");
+    expect(onResetWorld).toHaveBeenCalledTimes(1);
+    expect(seedConfirmBox.style.display).not.toBe("none");
+    seedConfirmBtn.dispatchEvent("click");
     expect(onResetWorld).toHaveBeenCalledTimes(2);
 
     handle.destroy();
@@ -617,8 +667,32 @@ describe("mountHud", () => {
 
     expect(repairAllBtn.style.display).toBe("");
     expect(repairAllBtn.textContent).toBe("一括修理 (2)");
+    expect(repairAllBtn.title).toContain("鉄板×3");
     repairAllBtn.dispatchEvent("click");
     expect(onRepairAll).toHaveBeenCalledTimes(1);
+
+    handle.destroy();
+  });
+
+  it("renders SVG pause icon (no emoji tofu), tech recipe specs, and mobile info-drawer IPM/SPM", () => {
+    const handle = mountHud(container as unknown as HTMLElement);
+    const world = makeWorld();
+    world.deliveryHistory = [{ tick: 50, material: "automation_module", amount: 12 }];
+    handle.update(world);
+
+    const pauseBtn = container.querySelector('[data-speed="0"]')!;
+    expect(pauseBtn.querySelector("svg")).toBeTruthy();
+    expect(pauseBtn.textContent).not.toContain("⏸");
+    expect(pauseBtn.getAttribute("aria-label")).toBe("一時停止");
+
+    const infoSpm = container.querySelector(".info-content-spm")!;
+    expect(infoSpm.textContent).toBe("IPM:12 SPM:12");
+
+    const advCard = container.querySelector('[data-tech-id="advanced_smelting"]')!;
+    const recipeSpecs = advCard.querySelector(".tech-card-recipes")!;
+    expect(recipeSpecs.textContent).toContain("鋼板製造");
+    expect(recipeSpecs.textContent).toContain("30/分");
+    expect(recipeSpecs.textContent).toContain("鉱滓 25%");
 
     handle.destroy();
   });

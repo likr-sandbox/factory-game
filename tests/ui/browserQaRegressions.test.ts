@@ -168,6 +168,7 @@ describe("Phase 5 Browser QA regressions", () => {
       /\.touch-quick-pill\b/,
       /\.palette-preselect-bar\b/,
       /\.ai-action-banner\b/,
+      /\.tile-hover-readout\b/,
     ];
     for (const selRe of overlaySelectors) {
       const overlayZs = extractMaxZIndexForSelector(cssSource, selRe);
@@ -177,13 +178,14 @@ describe("Phase 5 Browser QA regressions", () => {
     }
   });
 
-  it("eliminates inline style.cssText and legacy palette hex colors from hud.ts, paletteBar.ts, and main.ts", async () => {
+  it("eliminates inline style.cssText, legacy palette hex colors, and tofu emoji characters from UI files and main.ts", async () => {
     const files = [
       "../../src/ui/hud.ts",
       "../../src/ui/paletteBar.ts",
+      "../../src/ui/inspector.ts",
       "../../src/main.ts",
     ];
-    const forbiddenRe = /cssText|#1a1a2e|#16213e|#0f3460|#e94560|#4a4a6a/i;
+    const forbiddenRe = /cssText|#1a1a2e|#16213e|#0f3460|#e94560|#4a4a6a|⏸|🔧/i;
     for (const relPath of files) {
       const src = await readRepoFile(relPath);
       expect(src).not.toMatch(forbiddenRe);
@@ -202,6 +204,17 @@ describe("Phase 5 Browser QA regressions", () => {
 
     expect(btnCssShrinkZero || inlineShrinkZero).toBe(true);
     expect(actionCssShrinkZero || inlineShrinkZero).toBe(true);
+  });
+
+  it("ensures desktop inspector clears camera controls and expanded tutorial card, and mobile expanded tutorial clears camera/webmcp", async () => {
+    const cssSource = await readRepoFile("../../src/style.css");
+    // Desktop inspector sits below camera controls (+60px) and shifts left of expanded tutorial card (right: 344px)
+    expect(cssSource).toMatch(/#inspector-container\s*\{[^}]*top:\s*calc\(var\(--hud-height,\s*44px\)\s*\+\s*60px\)/);
+    expect(cssSource).toMatch(/#app:has\(\.tutorial-card:not\(\.collapsed\)\)\s+#inspector-container\.inspector-side-right\s*\{[^}]*right:\s*344px/);
+    // Mobile/tablet shifts minimap above visible touch-quick-pill and mobile expanded tutorial clears camera/webmcp
+    expect(cssSource).toMatch(/#app:has\(\.touch-quick-pill\.visible\)\s+\.minimap-container\s*\{[^}]*bottom:\s*62px/);
+    expect(cssSource).toMatch(/@media\s*\(max-width:\s*600px\)[\s\S]*#tutorial-card-container:has\(\.tutorial-card:not\(\.collapsed\)\)\s*\{[^}]*top:\s*124px/);
+    expect(cssSource).toMatch(/@media\s*\(max-width:\s*600px\)[\s\S]*#app:has\(\.tutorial-card:not\(\.collapsed\)\)\s+\.minimap-container\s*\{[^}]*display:\s*none\s*!important/);
   });
 
   describe("delayed Phaser scene boot event subscription", () => {

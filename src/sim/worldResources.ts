@@ -29,22 +29,22 @@ const BFS_MAX_STEPS = 4096;
 
 const CLUSTER_SPECS: readonly ClusterSpec[] = [
   // Tier 1 (5.5..10.0): 2 clusters
-  { id: 0, tier: 1, material: "iron_ore", minDist: 5.5, maxDist: 10.0, minTiles: 6, maxTiles: 7, minAmount: 450, maxAmount: 750 },
-  { id: 1, tier: 1, material: "copper_ore", minDist: 5.5, maxDist: 10.0, minTiles: 5, maxTiles: 6, minAmount: 450, maxAmount: 750 },
+  { id: 0, tier: 1, material: "iron_ore", minDist: 5.5, maxDist: 10.0, minTiles: 6, maxTiles: 7, minAmount: 2000, maxAmount: 3000 },
+  { id: 1, tier: 1, material: "copper_ore", minDist: 5.5, maxDist: 10.0, minTiles: 5, maxTiles: 6, minAmount: 2000, maxAmount: 3000 },
   // Tier 2 (11.0..18.5): 5 clusters
-  { id: 2, tier: 2, material: "iron_ore", minDist: 11.0, maxDist: 18.5, minTiles: 6, maxTiles: 8, minAmount: 1000, maxAmount: 1500 },
-  { id: 3, tier: 2, material: "iron_ore", minDist: 11.0, maxDist: 18.5, minTiles: 6, maxTiles: 8, minAmount: 1000, maxAmount: 1500 },
-  { id: 4, tier: 2, material: "copper_ore", minDist: 11.0, maxDist: 18.5, minTiles: 6, maxTiles: 8, minAmount: 800, maxAmount: 1300 },
-  { id: 5, tier: 2, material: "coal", minDist: 11.0, maxDist: 18.5, minTiles: 6, maxTiles: 8, minAmount: 900, maxAmount: 1400 },
-  { id: 6, tier: 2, material: "silica_sand", minDist: 11.0, maxDist: 18.5, minTiles: 6, maxTiles: 8, minAmount: 800, maxAmount: 1300 },
+  { id: 2, tier: 2, material: "iron_ore", minDist: 11.0, maxDist: 18.5, minTiles: 6, maxTiles: 8, minAmount: 3500, maxAmount: 5500 },
+  { id: 3, tier: 2, material: "iron_ore", minDist: 11.0, maxDist: 18.5, minTiles: 6, maxTiles: 8, minAmount: 3500, maxAmount: 5500 },
+  { id: 4, tier: 2, material: "copper_ore", minDist: 11.0, maxDist: 18.5, minTiles: 6, maxTiles: 8, minAmount: 3000, maxAmount: 5000 },
+  { id: 5, tier: 2, material: "coal", minDist: 11.0, maxDist: 18.5, minTiles: 6, maxTiles: 8, minAmount: 3000, maxAmount: 5000 },
+  { id: 6, tier: 2, material: "silica_sand", minDist: 11.0, maxDist: 18.5, minTiles: 6, maxTiles: 8, minAmount: 3000, maxAmount: 5000 },
   // Tier 3 (19.5..29.0): 7 clusters
-  { id: 7, tier: 3, material: "iron_ore", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 2000, maxAmount: 3500 },
-  { id: 8, tier: 3, material: "iron_ore", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 2000, maxAmount: 3500 },
-  { id: 9, tier: 3, material: "copper_ore", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 2000, maxAmount: 3500 },
-  { id: 10, tier: 3, material: "copper_ore", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 2000, maxAmount: 3500 },
-  { id: 11, tier: 3, material: "coal", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 2000, maxAmount: 3500 },
-  { id: 12, tier: 3, material: "coal", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 2000, maxAmount: 3500 },
-  { id: 13, tier: 3, material: "silica_sand", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 2000, maxAmount: 3500 },
+  { id: 7, tier: 3, material: "iron_ore", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 6000, maxAmount: 9500 },
+  { id: 8, tier: 3, material: "iron_ore", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 6000, maxAmount: 9500 },
+  { id: 9, tier: 3, material: "copper_ore", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 6000, maxAmount: 9500 },
+  { id: 10, tier: 3, material: "copper_ore", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 6000, maxAmount: 9500 },
+  { id: 11, tier: 3, material: "coal", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 6000, maxAmount: 9500 },
+  { id: 12, tier: 3, material: "coal", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 6000, maxAmount: 9500 },
+  { id: 13, tier: 3, material: "silica_sand", minDist: 19.5, maxDist: 29.0, minTiles: 8, maxTiles: 12, minAmount: 6000, maxAmount: 9500 },
 ];
 
 function isHubCoord(world: WorldState, x: number, y: number): boolean {

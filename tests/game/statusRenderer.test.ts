@@ -460,22 +460,27 @@ describe("syncFaultOverlay", () => {
     expect(getGraphicsCallCount()).toBe(initialCount); // No new graphics created
   });
 
-  it("should set overlay.x/y and draw at local (0, -TILE_SIZE/2) for non-hub when faulted=true", () => {
+  it("should set overlay.x/y and draw elevated red (#EF4444) fault triangle at local (0, -28) for non-hub when faulted=true", () => {
     const createG = () => createMockGraphics();
     const map: FaultOverlayMap = new Map();
     syncFaultOverlay(createG, map, createBuilding({ id: "f1", faulted: true }), 100, 200, false, 25);
     const o = map.get("f1"); expect(o).toBeDefined();
     expect(o?.setDepth).toHaveBeenCalledWith(STATUS_DEPTH + 2);
-    expect(o?.clear).toHaveBeenCalled(); expect(o?.fillStyle).toHaveBeenCalled(); expect(o?.beginPath).toHaveBeenCalled();
+    expect(o?.clear).toHaveBeenCalled();
+    expect(o?.fillStyle).toHaveBeenCalledWith(0xef4444, expect.any(Number));
+    expect(o?.moveTo).toHaveBeenCalledWith(-9, -21);
+    expect(o?.fillRect).toHaveBeenCalledWith(-1.5, -32, 3, 6);
   });
 
-  it("should draw at local (0, -TILE_SIZE) for hub and clear during blink off", () => {
+  it("should draw elevated red fault badge at local (0, -48) for hub and pulse across ticks", () => {
     const createG = () => createMockGraphics();
     const map: FaultOverlayMap = new Map();
-    syncFaultOverlay(createG, map, createBuilding({ id: "fh", type: "hub", faulted: true }), 160, 160, true, 25);
+    syncFaultOverlay(createG, map, createBuilding({ id: "fh", type: "hub", faulted: true }), 160, 160, true, 15);
     expect(map.get("fh")?.clear).toHaveBeenCalled();
-    syncFaultOverlay(createG, map, createBuilding({ id: "fb", faulted: true }), 160, 160, false, 90);
+    expect(map.get("fh")?.moveTo).toHaveBeenCalledWith(-9, -41);
+    syncFaultOverlay(createG, map, createBuilding({ id: "fb", faulted: true }), 160, 160, false, 45);
     expect(map.get("fb")?.clear).toHaveBeenCalled();
+    expect(map.get("fb")?.fillStyle).toHaveBeenCalledWith(0xef4444, expect.any(Number));
   });
 
   it("should reuse existing overlay", () => {
@@ -491,13 +496,17 @@ describe("syncFaultOverlay", () => {
 });
 
 describe("syncDepletedOverlay", () => {
-  it("should set overlay.x/y to tile center and draw red X at local (0, 0)", () => {
+  it("should set overlay.x/y to tile center and draw elevated neutral slate (#94A3B8) badge at local (0, -26)", () => {
     const createG = () => createMockGraphics();
     const map: DepletedOverlayMap = new Map();
     syncDepletedOverlay(createG, map, "d1", 5, 7, true);
     const o = map.get("d1"); expect(o).toBeDefined();
     expect(o?.setDepth).toHaveBeenCalledWith(STATUS_DEPTH);
-    expect(o?.lineStyle).toHaveBeenCalled(); expect(o?.moveTo).toHaveBeenCalled();
+    expect(o?.fillStyle).toHaveBeenCalledWith(0x1e242e, 0.94);
+    expect(o?.fillCircle).toHaveBeenCalledWith(0, -26, 9);
+    expect(o?.lineStyle).toHaveBeenCalledWith(1.5, 0x94a3b8, 1);
+    expect(o?.strokeCircle).toHaveBeenCalledWith(0, -26, 9);
+    expect(o?.moveTo).toHaveBeenCalledWith(0, -31);
   });
 
   it("should remove overlay and call destroy when isDepleted=false", () => {
@@ -522,14 +531,30 @@ describe("syncBuildingStatusOverlay", () => {
     expect(map.has("s1")).toBe(false);
   });
 
-  it("should draw progress bar, material indicator, and amber blocked indicator", () => {
+  it("should draw progress bar, material indicator, and elevated amber (#F59E0B) jam || badge", () => {
     const createG = () => createMockGraphics();
     const map: StatusOverlayMap = new Map();
     syncBuildingStatusOverlay(createG, map, createBuilding({ id: "sd", recipeId: "iron_plate", craftProgress: 30 }), 160, 160);
     expect(map.get("sd")?.setDepth).toHaveBeenCalledWith(STATUS_DEPTH + 1);
     expect(map.get("sd")?.fillRect).toHaveBeenCalled(); expect(map.get("sd")?.fillCircle).toHaveBeenCalled();
     syncBuildingStatusOverlay(createG, map, createBuilding({ id: "sb", blockedTicks: BLOCKED_TICKS_THRESHOLD }), 160, 160);
-    expect(map.get("sb")?.fillCircle).toHaveBeenCalled();
+    const jamOverlay = map.get("sb")!;
+    expect(jamOverlay.fillStyle).toHaveBeenCalledWith(0xf59e0b, 0.96);
+    expect(jamOverlay.fillCircle).toHaveBeenCalledWith(0, -26, 8);
+    expect(jamOverlay.fillRect).toHaveBeenCalledWith(-3.5, -30, 2.5, 8);
+    expect(jamOverlay.fillRect).toHaveBeenCalledWith(1, -30, 2.5, 8);
+  });
+
+  it("should render unpaired underground_belt indicator when isUnpairedUnderground=true", () => {
+    const createG = () => createMockGraphics();
+    const map: StatusOverlayMap = new Map();
+    const ug = createBuilding({ id: "ug1", type: "underground_belt", undergroundMode: "in" });
+    expect(shouldShowStatusOverlay(ug, false)).toBe(false);
+    expect(shouldShowStatusOverlay(ug, true)).toBe(true);
+    syncBuildingStatusOverlay(createG, map, ug, 160, 160, { isUnpairedUnderground: true });
+    const o = map.get("ug1");
+    expect(o).toBeDefined();
+    expect(o?.strokeCircle).toHaveBeenCalledWith(0, -20, 6);
   });
 
   it("should draw compact amber high-load warning bar at y=8 for non-faulted building at warning load", () => {

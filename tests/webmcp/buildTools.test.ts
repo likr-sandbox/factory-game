@@ -585,4 +585,51 @@ describe("createBuildToolHandlers", () => {
     }
     expect(world.buildings[world.tiles[10]![15]!.buildingId!]!.direction).toBe("E");
   });
+
+  it("repair_all returns INSUFFICIENT_RESOURCES when all faulted buildings are unaffordable, and reports partial repair counts", () => {
+    const world = createWorld(42);
+    world.stockpile = { iron_plate: 50 };
+    let mutatedCount = 0;
+    const handlers = createBuildToolHandlers(() => world, () => { mutatedCount++; });
+
+    handlers.place_building({ x: 10, y: 10, type: "smelter", direction: "E", recipeId: "iron_plate" });
+    handlers.place_building({ x: 12, y: 10, type: "smelter", direction: "E", recipeId: "iron_plate" });
+    const b1 = world.buildings[world.tiles[10]![10]!.buildingId!]!;
+    const b2 = world.buildings[world.tiles[10]![12]!.buildingId!]!;
+    b1.faulted = true;
+    b2.faulted = true;
+
+    // 0 affordable -> failure with INSUFFICIENT_RESOURCES, no mutation callback or webmcpActionCount bump
+    world.stockpile = { iron_plate: 1 };
+    const countBeforeFail = world.webmcpActionCount ?? 0;
+    const mutatedBeforeFail = mutatedCount;
+    const failRes = handlers.repair_all({});
+    expect(failRes.success).toBe(false);
+    if (!failRes.success) {
+      expect(failRes.error.code).toBe("INSUFFICIENT_RESOURCES");
+      expect(failRes.error.details).toEqual({
+        repairedCount: 0,
+        skippedCount: 2,
+        costSpent: {},
+      });
+    }
+    expect(world.webmcpActionCount ?? 0).toBe(countBeforeFail);
+    expect(mutatedCount).toBe(mutatedBeforeFail);
+
+    // 1 affordable (2 iron_plate) -> succeeds with repairedCount=1, skippedCount=1, increments webmcpActionCount
+    world.stockpile = { iron_plate: 2 };
+    const partialRes = handlers.repair_all({});
+    expect(partialRes.success).toBe(true);
+    if (partialRes.success) {
+      expect(partialRes.changes).toEqual({
+        repairedCount: 1,
+        skippedCount: 1,
+        costSpent: { iron_plate: 2 },
+      });
+    }
+    expect(b1.faulted).toBe(false);
+    expect(b2.faulted).toBe(true);
+    expect(world.webmcpActionCount).toBe(countBeforeFail + 1);
+    expect(mutatedCount).toBe(mutatedBeforeFail + 1);
+  });
 });

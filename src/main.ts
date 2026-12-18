@@ -4,7 +4,7 @@ import * as Phaser from "phaser";
 import { createWorld, isHubTile } from "./sim/world";
 import { unlockTechAction, repairAllBuildings, setRecipe, rotateBuilding, removeArea } from "./sim/actions";
 import { isBuildingUnlocked } from "./sim/progression";
-import type { WorldState, ActionResult, AnyTechId } from "./sim/types";
+import type { WorldState, AnyTechId, RepairAllChanges, TileHoverInfo } from "./sim/types";
 import { stepTick } from "./sim/engine";
 import { createPhaserConfig } from "./game/config";
 import { FactoryScene } from "./game/FactoryScene";
@@ -17,7 +17,7 @@ import {
   flipCornerFirst,
   eyedropAt,
 } from "./game/input";
-import { RECIPE_CATALOG } from "./sim/catalog";
+import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG } from "./sim/catalog";
 import { isRecipeUnlocked } from "./sim/progression";
 import { getFactorySummary } from "./sim/query";
 import { isMuted, toggleMute, playSfx } from "./game/audio";
@@ -173,6 +173,17 @@ export function updateBestSpmForSeed(
 
   return nextBest;
 }
+
+const TERRAIN_NAMES_JA: Record<TileHoverInfo["terrain"], string> = {
+  grass: "草地",
+  rock: "岩地",
+  water: "水辺",
+};
+
+type FactorySceneViewportHooks = FactoryScene & {
+  setOnTileHoverCallback?: (callback: ((info: TileHoverInfo | null) => void) | null) => void;
+  getTileViewportPosition?: (tx: number, ty: number) => { x: number; y: number } | null;
+};
 
 // Track lifecycle unload listener across repeated initGame() calls
 let registeredUnloadWindow: { removeEventListener?: (type: string, fn: () => void) => void } | null = null;
@@ -363,6 +374,41 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     hud?.setBestSpm?.(bestSpm);
   };
 
+  const syncLayoutCssVars = (): void => {
+    const rootStyle = (doc as unknown as { documentElement?: { style?: { setProperty?: (k: string, v: string) => void } } }).documentElement?.style;
+    if (!rootStyle || typeof rootStyle.setProperty !== "function") return;
+    const hudHeight = (hudContainer as unknown as { offsetHeight?: number }).offsetHeight;
+    const paletteHeight = (paletteContainer as unknown as { offsetHeight?: number }).offsetHeight;
+    if (typeof hudHeight === "number" && hudHeight > 0) {
+      rootStyle.setProperty("--hud-height", `${hudHeight}px`);
+    }
+    if (typeof paletteHeight === "number" && paletteHeight > 0) {
+      rootStyle.setProperty("--palette-height", `${paletteHeight}px`);
+    }
+  };
+
+  const updateInspectorSide = (): void => {
+    const coord = inputState.inspectedCoord;
+    if (!coord) {
+      inspectorContainer.classList?.remove?.("inspector-side-right");
+      return;
+    }
+    const viewportPos = (scene as FactorySceneViewportHooks | null)?.getTileViewportPosition?.(
+      coord.x,
+      coord.y
+    );
+    const containerWidth =
+      gameContainer.clientWidth ||
+      (typeof globalThis.window !== "undefined" && typeof globalThis.window.innerWidth === "number"
+        ? globalThis.window.innerWidth
+        : 1280);
+    const isLeftHalf =
+      viewportPos && Number.isFinite(viewportPos.x)
+        ? viewportPos.x < containerWidth / 2
+        : coord.x < activeWorld.width / 2;
+    inspectorContainer.classList?.toggle?.("inspector-side-right", isLeftHalf);
+  };
+
   const syncUi = (syncOptions?: { syncScene?: boolean; syncMinimap?: boolean }): void => {
     if (syncOptions?.syncScene) {
       scene?.syncWorld(activeWorld);
@@ -370,7 +416,9 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     hud?.update(activeWorld);
     paletteBar?.sync(activeWorld, inputState);
     inspector?.update(activeWorld, inputState.inspectedCoord);
+    updateInspectorSide();
     tutorialCard?.update(activeWorld);
+    syncLayoutCssVars();
     if (syncOptions?.syncMinimap) {
       minimapHandle?.update(activeWorld, scene?.getCameraViewport());
     }
@@ -413,9 +461,20 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       scene?.centerCameraOnHub();
     },
     onRepairAll: () => {
-      repairAllBuildings(activeWorld);
+      const res = repairAllBuildings(activeWorld);
       syncUi({ syncScene: true });
-      paletteBar?.setFeedback(null);
+      const changes = (res.success && res.changes ? res.changes : {}) as Partial<RepairAllChanges>;
+      const repairedCount = changes.repairedCount ?? 0;
+      const skippedCount = changes.skippedCount ?? 0;
+      if (skippedCount > 0 && repairedCount === 0) {
+        paletteBar?.setFeedback("修理資材が不足しています", "error");
+      } else if (skippedCount > 0) {
+        paletteBar?.setFeedback(`${repairedCount}棟修理（資材不足で${skippedCount}棟保留）`, "info");
+      } else if (repairedCount > 0) {
+        paletteBar?.setFeedback(`${repairedCount}棟を修理しました`, "success");
+      } else {
+        paletteBar?.setFeedback(null);
+      }
     },
     onToggleXRay: () => {
       const enabled = scene?.toggleXRay?.();
@@ -508,6 +567,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         paletteBar?.sync(activeWorld, inputState);
         inspector?.update(activeWorld, null);
         paletteBar?.setFeedback(null);
+        syncLayoutCssVars();
         return;
       }
       inputState.selectedBuilding = building;
@@ -529,6 +589,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       }
       // Immediately sync and check if building is unlocked using read-only check
       paletteBar?.sync(activeWorld, inputState);
+      syncLayoutCssVars();
       if (!isBuildingUnlocked(activeWorld, building)) {
         paletteBar?.setFeedback("テック未解放のため配置できません");
       } else {
@@ -545,23 +606,33 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       inputState.mode = "demolish";
       paletteBar?.sync(activeWorld, inputState);
       paletteBar?.setFeedback(null);
+      syncLayoutCssVars();
     },
     onInspectToggle: () => {
       inputState.eyedropPending = false;
       inputState.touchDragEnabled = false;
-      inputState.mode = inputState.mode === "inspect" ? "place" : "inspect";
+      inputState.isDraggingBelt = false;
+      inputState.dragStartX = null;
+      inputState.dragStartY = null;
+      inputState.isDraggingDemolish = false;
+      inputState.demolishStartX = null;
+      inputState.demolishStartY = null;
+      inputState.mode = "inspect";
+      scene?.getModeOverlay?.()?.setMode("inspect");
       paletteBar?.sync(activeWorld, inputState);
       paletteBar?.setFeedback(null);
-      // Also update inspector when entering inspect mode
-      if (inputState.mode === "inspect" && inputState.inspectedCoord) {
+      if (inputState.inspectedCoord) {
         inspector?.update(activeWorld, inputState.inspectedCoord);
+        updateInspectorSide();
       }
+      syncLayoutCssVars();
     },
     onPanMode: () => {
       inputState.eyedropPending = false;
       inputState.touchDragEnabled = false;
       inputState.mode = "pan";
       paletteBar?.sync(activeWorld, inputState);
+      syncLayoutCssVars();
     },
     onSelectRecipe: (recipeId) => {
       inputState.selectedRecipe = recipeId;
@@ -624,6 +695,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       paletteBar?.sync(activeWorld, inputState);
       inspector?.update(activeWorld, null);
       paletteBar?.setFeedback(null);
+      syncLayoutCssVars();
     },
   });
 
@@ -720,18 +792,62 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     tutorialCardContainer.id = "tutorial-card-container";
     (gameContainer ?? doc.body)?.appendChild?.(tutorialCardContainer);
   }
-  const isNarrowViewport =
+  const isCompactInitialViewport =
     typeof globalThis.window !== "undefined" &&
-    (typeof globalThis.window.matchMedia === "function"
-      ? globalThis.window.matchMedia("(max-width: 768px)").matches
-      : typeof globalThis.window.innerWidth === "number" &&
+    ((typeof globalThis.window.matchMedia === "function" &&
+      (globalThis.window.matchMedia("(max-width: 900px)").matches ||
+        globalThis.window.matchMedia("(max-height: 540px)").matches)) ||
+      (typeof globalThis.window.innerWidth === "number" &&
         globalThis.window.innerWidth > 0 &&
-        globalThis.window.innerWidth <= 768);
+        globalThis.window.innerWidth <= 900) ||
+      (typeof globalThis.window.innerHeight === "number" &&
+        globalThis.window.innerHeight > 0 &&
+        globalThis.window.innerHeight <= 540));
   if (tutorialCardContainer) {
     tutorialCard = mountTutorialCard(tutorialCardContainer, {
-      initialCollapsed: isNarrowViewport,
+      initialCollapsed: isCompactInitialViewport,
     });
   }
+
+  // Non-blocking tile hover readout chip (hidden on coarse pointers via CSS)
+  const hoverReadoutEl = doc.createElement("div");
+  hoverReadoutEl.className = "tile-hover-readout";
+  hoverReadoutEl.setAttribute?.("data-testid", "tile-hover-readout");
+  hoverReadoutEl.setAttribute?.("aria-hidden", "true");
+  if (hoverReadoutEl.style) {
+    hoverReadoutEl.style.display = "none";
+  }
+  gameContainer?.appendChild?.(hoverReadoutEl);
+
+  const updateTileHoverReadout = (info: TileHoverInfo | null): void => {
+    if (!info) {
+      hoverReadoutEl.textContent = "";
+      if (hoverReadoutEl.style) {
+        hoverReadoutEl.style.display = "none";
+      }
+      return;
+    }
+    const terrainJa = TERRAIN_NAMES_JA[info.terrain] ?? info.terrain;
+    const parts = [`(${info.x}, ${info.y}) ${terrainJa}`];
+    if (info.deposit) {
+      const matJa = MATERIAL_CATALOG[info.deposit.material]?.nameJa ?? info.deposit.material;
+      parts.push(`${matJa} ${info.deposit.remaining}/${info.deposit.initialAmount}`);
+    }
+    if (info.building) {
+      const bldJa = BUILDING_CATALOG[info.building.type]?.nameJa ?? info.building.type;
+      const statusJa = info.building.faulted
+        ? "故障"
+        : info.building.blockedTicks >= 10
+          ? "詰まり"
+          : "稼働";
+      parts.push(`${bldJa} [${statusJa}]`);
+    }
+    hoverReadoutEl.textContent = parts.join(" | ");
+    if (hoverReadoutEl.style) {
+      hoverReadoutEl.style.display = "";
+    }
+  };
+  (scene as FactorySceneViewportHooks).setOnTileHoverCallback?.(updateTileHoverReadout);
 
   // AI action cyan jump banner (created lazily inside #game-container on WebMCP mutations)
   let aiBannerEl: HTMLElement | null = null;
@@ -899,8 +1015,12 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         phaserGame.scale?.resize(rw, rh);
         scene?.cameras?.main?.setSize?.(rw, rh);
       }
+      syncLayoutCssVars();
+      updateInspectorSide();
     });
     resizeObserver.observe(gameContainer);
+    resizeObserver.observe(hudContainer);
+    resizeObserver.observe(paletteContainer);
 
     globalThis.window.addEventListener("resize", () => {
       const rw = gameContainer.clientWidth;
@@ -909,6 +1029,8 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         phaserGame.scale?.resize(rw, rh);
         scene?.cameras?.main?.setSize?.(rw, rh);
       }
+      syncLayoutCssVars();
+      updateInspectorSide();
     });
   }
 

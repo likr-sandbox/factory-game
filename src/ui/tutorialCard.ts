@@ -28,6 +28,28 @@ interface StepNodeEntry {
   step: TutorialStep;
   li: HTMLElement;
   checkEl: HTMLElement;
+  descEl: HTMLElement;
+}
+
+const MANUAL_P2_BATCH_DESC = "採掘ドリル 4・溶鉱炉 2・分配機 1 を設置しましょう";
+
+function isWebMcpAvailableOrUsed(world: WorldState, doc?: Document | null): boolean {
+  if ((world.webmcpActionCount ?? 0) > 0) return true;
+  const nav = (globalThis as { navigator?: { modelContext?: unknown } }).navigator;
+  if (nav?.modelContext) return true;
+  const docCtx = (doc as unknown as { modelContext?: unknown } | null | undefined)?.modelContext;
+  return Boolean(docCtx);
+}
+
+function getStepDisplayDescription(
+  step: TutorialStep,
+  world: WorldState,
+  doc?: Document | null
+): string {
+  if (step.id === "p2_batch_building" && !isWebMcpAvailableOrUsed(world, doc)) {
+    return MANUAL_P2_BATCH_DESC;
+  }
+  return step.descriptionJa;
 }
 
 export function mountTutorialCard(
@@ -193,7 +215,7 @@ export function mountTutorialCard(
       li.appendChild(rewardEl);
 
       checklistEl.appendChild(li);
-      stepNodes.push({ step, li, checkEl });
+      stepNodes.push({ step, li, checkEl, descEl: stepDescEl });
     }
   }
 
@@ -397,11 +419,12 @@ export function mountTutorialCard(
         }
         cardEl.classList?.remove?.("is-complete");
         descriptionEl.textContent = progress.currentStep
-          ? progress.currentStep.descriptionJa
+          ? getStepDisplayDescription(progress.currentStep, world, doc)
           : `Phase ${progress.phase} 進行中`;
       }
 
       for (const entry of stepNodes) {
+        entry.descEl.textContent = getStepDisplayDescription(entry.step, world, doc);
         const isDone = completedSet.has(entry.step.id);
         const isActive = !isDone && progress.currentStep?.id === entry.step.id;
 

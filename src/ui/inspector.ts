@@ -15,6 +15,8 @@ import {
   MATERIAL_CATALOG,
   MINING_INTERVAL,
   COAL_FUEL_TICKS,
+  formatRecipeSpec,
+  getRepairCost,
 } from "../sim/catalog";
 import { TICKS_PER_SECOND } from "../sim/constants";
 import { isRecipeUnlocked } from "../sim/progression";
@@ -26,10 +28,12 @@ import {
   SENSOR_LOW_DEPOSIT_RATIO,
   JAM_ALERT_THRESHOLD,
   RECYCLER_CRAFT_TICKS,
+  isSensorProtected,
 } from "../sim/reliability";
 import {
   createBuildingIconCanvas,
   createMaterialIconCanvas,
+  createWrenchSvg,
   getBuildingDisplayName,
 } from "./iconHelpers";
 
@@ -50,7 +54,7 @@ export interface InspectorHandle {
 }
 
 const LABELS = {
-  repair: "🔧 修理",
+  repair: "修理",
   recipe: "レシピ選択",
   filter: "フィルター素材:",
   underground: "交差ブリッジモード:",
@@ -59,6 +63,42 @@ const LABELS = {
   faulted: "(故障)",
   noneChip: "なし",
 };
+
+function getRecipePowerKw(recipeId: RecipeId, buildingType: "smelter" | "assembler"): number {
+  if (buildingType === "smelter") {
+    switch (recipeId) {
+      case "iron_plate":
+      case "copper_plate":
+        return 20;
+      case "iron_plate_high":
+      case "copper_plate_high":
+      case "steel_plate":
+      case "silicon_wafer":
+        return 30;
+      default:
+        return 20;
+    }
+  }
+  switch (recipeId) {
+    case "iron_gear":
+    case "copper_wire":
+      return 20;
+    case "circuit_board":
+    case "microchip":
+    case "automation_module":
+      return 35;
+    default:
+      return 20;
+  }
+}
+
+function formatRepairCostText(type: BuildingState["type"]): string {
+  const cost = getRepairCost(type);
+  const parts = Object.entries(cost)
+    .filter(([, amt]) => typeof amt === "number" && amt > 0)
+    .map(([mat, amt]) => `${MATERIAL_CATALOG[mat as MaterialId]?.nameJa ?? mat}×${amt}`);
+  return parts.length > 0 ? parts.join(" ") : "資材不要";
+}
 
 const ACTIVE_MACHINE_TYPES = new Set(["miner", "smelter", "assembler", "recycler"]);
 
@@ -296,6 +336,11 @@ export function createInspector(
   recipeLabel.className = "inspector-section-label";
   recipeLabel.textContent = LABELS.recipe;
   recipeSection.appendChild(recipeLabel);
+  const recipeSpecEl = doc.createElement("div");
+  recipeSpecEl.className = "inspector-recipe-spec";
+  recipeSpecEl.setAttribute?.("data-testid", "inspector-recipe-spec");
+  setDisplay(recipeSpecEl, "none");
+  recipeSection.appendChild(recipeSpecEl);
   const recipeChipGroup = doc.createElement("div");
   recipeChipGroup.className = "inspector-chip-group";
   recipeChipGroup.setAttribute?.("data-testid", "inspector-recipe-chips");
@@ -392,7 +437,12 @@ export function createInspector(
   repairBtn.type = "button";
   repairBtn.className = "inspector-repair-btn";
   repairBtn.setAttribute?.("data-testid", "inspector-repair-btn");
-  repairBtn.textContent = LABELS.repair;
+  const repairIcon = createWrenchSvg(doc);
+  const repairLabelSpan = doc.createElement("span");
+  repairLabelSpan.className = "inspector-repair-label";
+  repairLabelSpan.textContent = LABELS.repair;
+  repairBtn.appendChild(repairIcon);
+  repairBtn.appendChild(repairLabelSpan);
   setDisplay(repairBtn, "none");
   repairBtn.addEventListener?.("click", () => {
     if (currentCoord) {
@@ -449,9 +499,24 @@ export function createInspector(
         btn.appendChild(icon);
       }
 
+      const spec = formatRecipeSpec(recipe);
+      const powerKw = getRecipePowerKw(id as RecipeId, buildingType);
+
+      const textWrap = doc.createElement("span");
+      textWrap.className = "inspector-chip-text";
+
       const nameSpan = doc.createElement("span");
+      nameSpan.className = "inspector-chip-name";
       nameSpan.textContent = recipe.nameJa;
-      btn.appendChild(nameSpan);
+      textWrap.appendChild(nameSpan);
+
+      const specSpan = doc.createElement("span");
+      specSpan.className = "inspector-chip-spec";
+      specSpan.textContent = `${spec.summaryText} · ${powerKw}kW`;
+      textWrap.appendChild(specSpan);
+
+      btn.appendChild(textWrap);
+      btn.title = `${recipe.nameJa}: ${spec.summaryText} / 消費 ${powerKw}kW`;
 
       const recipeId = id as RecipeId;
       btn.disabled = worldStateForRecipeCheck
@@ -696,6 +761,7 @@ export function createInspector(
   }
 
   function updateBuildingInfo(
+    world: WorldState,
     building: BuildingState | null,
     coord: { x: number; y: number } | null,
     deposit: ResourceDeposit | null
@@ -797,10 +863,18 @@ export function createInspector(
       setDisplay(craftMeter, "none");
     }
 
-    // Thermal load bar with 55% threshold marker
+    // Thermal load bar with sensor-gated 55% threshold marker
     if (ACTIVE_MACHINE_TYPES.has(building.type) || building.load > 0) {
       const loadVal = Math.max(0, Math.round(building.load));
       const pct = Math.max(0, Math.min(100, Math.round((loadVal / OVERLOAD_THRESHOLD) * 100)));
+      const protectedBySensor = isSensorProtected(world, building);
+      if (protectedBySensor) {
+        loadTitle.textContent = `熱負荷 (センサー保護上限 55%: ${threshold55Value})`;
+        setDisplay(loadThresholdMarker, "block");
+      } else {
+        loadTitle.textContent = "熱負荷 (センサー未保護)";
+        setDisplay(loadThresholdMarker, "none");
+      }
       loadValue.textContent = `${loadVal} / ${OVERLOAD_THRESHOLD} (${pct}%)`;
       if (loadFill.style) loadFill.style.width = `${pct}%`;
       loadBar.setAttribute?.("aria-valuemax", String(OVERLOAD_THRESHOLD));
@@ -834,6 +908,19 @@ export function createInspector(
 
       if (building.type !== lastPopulatedRecipeType) {
         populateRecipeChips(building.type);
+      }
+      const activeRecipe =
+        building.recipeId && Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, building.recipeId)
+          ? RECIPE_CATALOG[building.recipeId]
+          : undefined;
+      if (activeRecipe && activeRecipe.building === building.type) {
+        const activeSpec = formatRecipeSpec(activeRecipe);
+        const powerKw = getRecipePowerKw(activeRecipe.id, building.type);
+        recipeSpecEl.textContent = `${activeRecipe.nameJa}: ${activeSpec.summaryText} · ${powerKw}kW`;
+        setDisplay(recipeSpecEl, "block");
+      } else {
+        recipeSpecEl.textContent = "";
+        setDisplay(recipeSpecEl, "none");
       }
       for (const entry of recipeChipEntries) {
         entry.btn.disabled = worldStateForRecipeCheck
@@ -887,7 +974,15 @@ export function createInspector(
     demolishBtn.disabled = isHub;
     setDisplay(actionsBar, "flex");
 
-    // Repair button (shown when faulted)
+    // Repair button (shown when faulted) with repair cost
+    if (building.faulted) {
+      const repairCostText = formatRepairCostText(building.type);
+      repairLabelSpan.textContent = `${LABELS.repair} (${repairCostText})`;
+      repairBtn.title = `修理に必要: ${repairCostText}`;
+    } else {
+      repairLabelSpan.textContent = LABELS.repair;
+      repairBtn.title = "";
+    }
     setDisplay(repairBtn, building.faulted ? "block" : "none");
   }
 
@@ -908,7 +1003,7 @@ export function createInspector(
       if (tile?.deposit) deposit = tile.deposit;
     }
 
-    updateBuildingInfo(building, coord, deposit);
+    updateBuildingInfo(world, building, coord, deposit);
 
     if (!coord || (!building && !deposit)) {
       setDisplay(panel, "none");

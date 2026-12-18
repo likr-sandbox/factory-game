@@ -1,6 +1,6 @@
 // FactoryScene: Main Phaser scene for 2:1 isometric SC2K-style factory rendering and interaction
 import { Scene, GameObjects } from "phaser";
-import type { WorldState, BuildingType, BuildingState, MaterialId } from "../sim/types";
+import type { WorldState, BuildingType, BuildingState, MaterialId, TileHoverInfo } from "../sim/types";
 import type { InputState } from "./input";
 import { removeArea, rotateBuilding } from "../sim/actions";
 import { BELT_MOVE_INTERVAL, RECIPE_CATALOG } from "../sim/catalog";
@@ -157,6 +157,8 @@ export class FactoryScene extends Scene {
   private inputState: InputState | null = null;
   private xRayEnabled = false;
   private onWorldMutatedCallback: (() => void) | null = null;
+  private onTileHoverCallback: ((info: TileHoverInfo | null) => void) | null = null;
+  private activePointerLeaveHandler: (() => void) | null = null;
 
   // Explicit sprite tracking to prevent leaks
   private buildingSprites: Map<string, GameObjects.Sprite> = new Map();
@@ -308,6 +310,127 @@ export class FactoryScene extends Scene {
     this.onWorldMutatedCallback = callback;
   }
 
+  /**
+   * Register an optional callback invoked whenever pointer moves across tiles or leaves canvas.
+   */
+  setOnTileHoverCallback(callback: ((info: TileHoverInfo | null) => void) | null): void {
+    this.onTileHoverCallback = callback;
+  }
+
+  /**
+   * Project a tile coordinate (tx, ty) through the main camera into #game-container CSS pixels.
+   */
+  getTileViewportPosition(tx: number, ty: number): { x: number; y: number } | null {
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) return null;
+    const camera = this.cameras?.main as
+      | {
+          scrollX: number;
+          scrollY: number;
+          width?: number;
+          height?: number;
+          zoom?: number;
+        }
+      | undefined;
+    if (!camera) return null;
+
+    const worldPos = tileToScreen(tx, ty);
+    const zoom = camera.zoom || 1;
+    const camW = camera.width ?? 0;
+    const camH = camera.height ?? 0;
+    const midX = camera.scrollX + camW * 0.5;
+    const midY = camera.scrollY + camH * 0.5;
+
+    let vx = (worldPos.x - midX) * zoom + camW * 0.5;
+    let vy = (worldPos.y - midY) * zoom + camH * 0.5;
+
+    const canvas = this.game?.canvas as
+      | { getBoundingClientRect?: () => { width: number; height: number } }
+      | undefined;
+    if (canvas && typeof canvas.getBoundingClientRect === "function" && camW > 0 && camH > 0) {
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        vx *= rect.width / camW;
+        vy *= rect.height / camH;
+      }
+    }
+
+    return { x: vx, y: vy };
+  }
+
+  private buildTileHoverInfo(tx: number, ty: number): TileHoverInfo | null {
+    if (!this.world || !Number.isInteger(tx) || !Number.isInteger(ty) || !inBounds(this.world, tx, ty)) {
+      return null;
+    }
+    const tile = getTile(this.world, tx, ty);
+    if (!tile) return null;
+
+    const info: TileHoverInfo = {
+      x: tx,
+      y: ty,
+      terrain: tile.terrain,
+    };
+
+    if (tile.deposit) {
+      info.deposit = {
+        material: tile.deposit.material,
+        remaining: tile.deposit.remaining,
+        initialAmount: tile.deposit.initialAmount,
+      };
+    }
+
+    if (tile.buildingId) {
+      const building = this.world.buildings[tile.buildingId];
+      if (building) {
+        info.building = {
+          type: building.type,
+          direction: building.direction,
+          recipeId: building.recipeId ?? null,
+          faulted: building.faulted,
+          blockedTicks: building.blockedTicks,
+        };
+      }
+    }
+
+    return info;
+  }
+
+  private emitTileHover(info: TileHoverInfo | null): void {
+    this.events?.emit?.("tileHover", info);
+    this.onTileHoverCallback?.(info);
+  }
+
+  private refreshModeOverlayDetails(): void {
+    if (!this.modeOverlay) return;
+    if (!this.world) {
+      this.modeOverlay.setInspectionContext(null, null, null);
+      return;
+    }
+
+    let inspectedBuilding: BuildingState | null = null;
+    if (
+      (this.inputState?.mode === "inspect" || this.inputState?.mode === "pan") &&
+      this.inputState.inspectedCoord
+    ) {
+      const { x, y } = this.inputState.inspectedCoord;
+      if (inBounds(this.world, x, y)) {
+        const tile = getTile(this.world, x, y);
+        if (tile?.buildingId) {
+          inspectedBuilding = this.world.buildings[tile.buildingId] ?? null;
+        }
+      }
+    }
+
+    let hoveredBuilding: BuildingState | null = null;
+    if (this.lastHoveredTile && inBounds(this.world, this.lastHoveredTile.x, this.lastHoveredTile.y)) {
+      const tile = getTile(this.world, this.lastHoveredTile.x, this.lastHoveredTile.y);
+      if (tile?.buildingId) {
+        hoveredBuilding = this.world.buildings[tile.buildingId] ?? null;
+      }
+    }
+
+    this.modeOverlay.setInspectionContext(this.world, inspectedBuilding, hoveredBuilding);
+  }
+
   private emitWorldMutated(): void {
     this.events?.emit?.("worldMutated");
     this.onWorldMutatedCallback?.();
@@ -420,10 +543,18 @@ export class FactoryScene extends Scene {
    * Check if keyboard shortcuts should be blocked due to input focus.
    */
   private isInputFocused(): boolean {
-    const activeEl = globalThis.document?.activeElement;
+    const activeEl = globalThis.document?.activeElement as
+      | { tagName?: string; isContentEditable?: boolean }
+      | null
+      | undefined;
     if (!activeEl) return false;
     const tagName = activeEl.tagName?.toUpperCase();
-    return tagName === "INPUT" || tagName === "TEXTAREA" || tagName === "SELECT";
+    return (
+      tagName === "INPUT" ||
+      tagName === "TEXTAREA" ||
+      tagName === "SELECT" ||
+      Boolean(activeEl.isContentEditable)
+    );
   }
 
   create(): void {
@@ -911,12 +1042,18 @@ export class FactoryScene extends Scene {
         isHub,
         world.tick
       );
+      const isUnpairedUnderground =
+        building.type === "underground_belt" &&
+        ((building.undergroundMode ?? "in") === "in"
+          ? !undergroundPairs.has(building.id)
+          : !exitToInPair.has(building.id));
       syncBuildingStatusOverlay(
         createGraphics,
         this.statusOverlays,
         building,
         posX,
-        posY
+        posY,
+        { isUnpairedUnderground }
       );
 
       // Sync belt items and shadows
@@ -1143,6 +1280,7 @@ export class FactoryScene extends Scene {
     this.placementEffects.renderHolograms(this.hologramGraphics, nowMs);
     this.particlePool.emitForWorld(world);
     this.modeOverlay?.updateHighlight(nowMs);
+    this.refreshModeOverlayDetails();
   }
 
   private attachRightDragSuppression(): void {
@@ -1245,6 +1383,7 @@ export class FactoryScene extends Scene {
     this.modeOverlay?.setMode("inspect");
     this.modeOverlay?.setHoveredTile(null, null);
     this.modeOverlay?.setSelectedTile(null, null);
+    this.refreshModeOverlayDetails();
     this.emitWorldMutated();
   }
 
@@ -1306,6 +1445,7 @@ export class FactoryScene extends Scene {
 
     this.modeOverlay?.setMode("place");
     this.refreshPlacementGhost();
+    this.refreshModeOverlayDetails();
     this.emitWorldMutated();
   }
 
@@ -1380,6 +1520,7 @@ export class FactoryScene extends Scene {
             this.placementGhost?.hide();
           }
         }
+        this.refreshModeOverlayDetails();
         this.emitWorldMutated();
       } else {
         this.events.emit("actionFailed", result.error);
@@ -1634,6 +1775,11 @@ export class FactoryScene extends Scene {
         pointer.worldY
       );
       this.lastHoveredTile = { x: tileX, y: tileY };
+      if (!touchInput && Number.isFinite(pointer.worldX) && Number.isFinite(pointer.worldY)) {
+        this.emitTileHover(this.buildTileHoverInfo(tileX, tileY));
+      } else if (touchInput) {
+        this.emitTileHover(null);
+      }
 
       // Update placement ghost preview when in place mode (mouse only)
       if (touchInput) {
@@ -1661,6 +1807,7 @@ export class FactoryScene extends Scene {
           this.modeOverlay.setHoveredTile(null, null);
           this.modeOverlay.setSelectedTile(null, null);
         }
+        this.refreshModeOverlayDetails();
       }
 
       if (multiLocked || this.touchPhase === "MULTI_TOUCH_PINCH") {
@@ -2067,6 +2214,24 @@ export class FactoryScene extends Scene {
       this.detachRightDragSuppression();
     });
 
+    const handlePointerLeaveCanvas = () => {
+      this.lastHoveredTile = null;
+      this.placementGhost?.hide();
+      this.refreshModeOverlayDetails();
+      this.emitTileHover(null);
+    };
+    this.input.on("gameout", handlePointerLeaveCanvas);
+    const canvasEl = this.game?.canvas as
+      | {
+          addEventListener?: (type: string, fn: () => void) => void;
+          removeEventListener?: (type: string, fn: () => void) => void;
+        }
+      | undefined;
+    if (canvasEl && typeof canvasEl.addEventListener === "function") {
+      this.activePointerLeaveHandler = handlePointerLeaveCanvas;
+      canvasEl.addEventListener("pointerleave", handlePointerLeaveCanvas);
+    }
+
     const cleanupSceneListeners = () => {
       this.cameraPanStart = null;
       this.lastMousePos = null;
@@ -2075,6 +2240,13 @@ export class FactoryScene extends Scene {
       this.activeTouchPointerId = null;
       this.touchPendingStart = null;
       this.detachRightDragSuppression();
+      if (this.activePointerLeaveHandler) {
+        const el = this.game?.canvas as
+          | { removeEventListener?: (type: string, fn: () => void) => void }
+          | undefined;
+        el?.removeEventListener?.("pointerleave", this.activePointerLeaveHandler);
+        this.activePointerLeaveHandler = null;
+      }
     };
     this.events?.once?.("shutdown", cleanupSceneListeners);
     this.events?.once?.("destroy", cleanupSceneListeners);
@@ -2145,6 +2317,7 @@ export class FactoryScene extends Scene {
           });
           if (res.success) {
             playSfx("rotate");
+            this.refreshModeOverlayDetails();
             this.emitWorldMutated();
           }
         }
@@ -2162,6 +2335,7 @@ export class FactoryScene extends Scene {
         this.inputState.touchDragEnabled = false;
         this.placementGhost?.hide();
         this.modeOverlay?.setMode("demolish");
+        this.refreshModeOverlayDetails();
         this.emitWorldMutated();
       });
 
@@ -2198,6 +2372,7 @@ export class FactoryScene extends Scene {
           this.modeOverlay?.setHoveredTile(null, null);
           this.modeOverlay?.setSelectedTile(null, null);
           this.refreshPlacementGhost();
+          this.refreshModeOverlayDetails();
           this.emitWorldMutated();
         } else {
           this.resetToNeutralInspect();
@@ -2245,13 +2420,18 @@ export class FactoryScene extends Scene {
         this.dragStartTile = null;
         this.beltDragPreview?.hide();
 
-        this.inputState.mode =
-          this.inputState.mode === "inspect" ? "place" : "inspect";
-        if (this.inputState.mode !== "place" || this.inputState.selectedBuilding !== "belt") {
-          this.inputState.touchDragEnabled = false;
-        }
+        this.inputState.mode = "inspect";
+        this.inputState.eyedropPending = false;
+        this.inputState.touchDragEnabled = false;
         this.placementGhost?.hide();
-        this.modeOverlay?.setMode(this.inputState.mode);
+        this.modeOverlay?.setMode("inspect");
+        if (this.inputState.inspectedCoord) {
+          this.modeOverlay?.setSelectedTile(
+            this.inputState.inspectedCoord.x,
+            this.inputState.inspectedCoord.y
+          );
+        }
+        this.refreshModeOverlayDetails();
         this.emitWorldMutated();
       });
 
@@ -2296,6 +2476,7 @@ export class FactoryScene extends Scene {
           this.inputState.inspectedCoord = null;
           this.modeOverlay?.setSelectedTile(null, null);
           this.refreshPlacementGhost();
+          this.refreshModeOverlayDetails();
           this.emitWorldMutated();
         }
       };

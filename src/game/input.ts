@@ -1,8 +1,8 @@
 // Manual input controller for gameplay tool state and action dispatchers
 import type { WorldState, Direction, BuildingState, RecipeId, MaterialId, ActionResult, ActionError, BuildingType, UndergroundMode } from "../sim/types";
-import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, inferUndergroundMode } from "../sim/actions";
+import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, inferUndergroundMode, resolveTerminalBeltDirection } from "../sim/actions";
 import { isHubTile, getTile, inBounds } from "../sim/world";
-import { RECIPE_CATALOG, BUILDING_CATALOG, MATERIAL_CATALOG } from "../sim/catalog";
+import { RECIPE_CATALOG, BUILDING_CATALOG, MATERIAL_CATALOG, getRepairCost } from "../sim/catalog";
 import { isRecipeUnlocked, isBuildingUnlocked } from "../sim/progression";
 
 export type InputMode = "place" | "pan" | "demolish" | "inspect";
@@ -453,14 +453,16 @@ export function getPlacementStatus(
       };
     }
 
-    // Rules 1 & 2: net cost validation against stockpile
+    // Rules 1 & 2: net cost validation against stockpile (deduct repair cost if faulted)
     const refund = BUILDING_CATALOG[existing.type].cost;
+    const repairDeduction = existing.faulted ? getRepairCost(existing.type) : {};
     const newCost = BUILDING_CATALOG[buildingType].cost;
     const missing: Partial<Record<MaterialId, number>> = {};
     const mats = new Set([...Object.keys(refund), ...Object.keys(newCost)]);
     for (const mat of mats) {
       const matId = mat as MaterialId;
-      const netDelta = (newCost[matId] ?? 0) - (refund[matId] ?? 0);
+      const refundAmt = Math.max(0, (refund[matId] ?? 0) - (repairDeduction[matId] ?? 0));
+      const netDelta = (newCost[matId] ?? 0) - refundAmt;
       if (netDelta > 0) {
         const available = world.stockpile?.[matId] ?? 0;
         if (available < netDelta) {
@@ -533,12 +535,14 @@ export interface BeltPathTile {
   x: number;
   y: number;
   valid: boolean;
+  direction?: Direction;
   error?: { code: string; message: string };
 }
 
 /**
  * Compute L-shaped belt path preview from start to end coordinates.
- * Returns the same Manhattan L-shape path as placeBeltLine with per-tile validation.
+ * Returns the same Manhattan L-shape path as placeBeltLine with per-tile validation
+ * and corner/terminal belt directions matching placeBeltLine.
  * cornerFirst determines which axis to traverse first ("x" or "y").
  */
 export function computeBeltPreviewPath(
@@ -553,6 +557,10 @@ export function computeBeltPreviewPath(
     typeof cornerFirstOrState === "string"
       ? cornerFirstOrState
       : cornerFirstOrState.cornerFirst;
+  const inputDirection: Direction =
+    typeof cornerFirstOrState === "string"
+      ? "E"
+      : cornerFirstOrState.direction;
 
   // Validate all coordinates are integers
   if (typeof startX !== "number" || typeof startY !== "number" || typeof endX !== "number" || typeof endY !== "number" ||
@@ -593,35 +601,58 @@ export function computeBeltPreviewPath(
   // Add final tile
   path.push({ x: endX, y: endY });
 
-  // Validate each tile in the path
-  const tiledPath: BeltPathTile[] = path.map(({ x, y }) => {
+  // Validate each tile in the path and compute corner/terminal directions
+  const tiledPath: BeltPathTile[] = path.map(({ x, y }, i) => {
+    let direction: Direction;
+    if (i < path.length - 1) {
+      const next = path[i + 1]!;
+      const dx = next.x - x;
+      const dy = next.y - y;
+      if (dx === 1) direction = "E";
+      else if (dx === -1) direction = "W";
+      else if (dy === 1) direction = "S";
+      else direction = "N";
+    } else if (i > 0) {
+      const prev = path[i - 1]!;
+      const dx = x - prev.x;
+      const dy = y - prev.y;
+      let segmentDir: Direction;
+      if (dx === 1) segmentDir = "E";
+      else if (dx === -1) segmentDir = "W";
+      else if (dy === 1) segmentDir = "S";
+      else segmentDir = "N";
+      direction = resolveTerminalBeltDirection(world, x, y, prev.x, prev.y, segmentDir);
+    } else {
+      direction = inputDirection;
+    }
+
     // Check bounds
     if (!inBounds(world, x, y)) {
-      return { x, y, valid: false, error: { code: "OUT_OF_BOUNDS", message: `Position (${x},${y}) is out of bounds` } };
+      return { x, y, valid: false, direction, error: { code: "OUT_OF_BOUNDS", message: `Position (${x},${y}) is out of bounds` } };
     }
 
     const tile = getTile(world, x, y)!;
 
     // Check hub type - check BEFORE occupied check
     if (isHubTile(world, x, y)) {
-      return { x, y, valid: false, error: { code: "HUB_PROTECTED", message: `Cannot place on hub tile` } };
+      return { x, y, valid: false, direction, error: { code: "HUB_PROTECTED", message: `Cannot place on hub tile` } };
     }
 
     // Check terrain
     if (tile.terrain === "water" || tile.terrain === "rock") {
-      return { x, y, valid: false, error: { code: "INVALID_TERRAIN", message: `Cannot place on ${tile.terrain}` } };
+      return { x, y, valid: false, direction, error: { code: "INVALID_TERRAIN", message: `Cannot place on ${tile.terrain}` } };
     }
 
     // Check if occupied by existing building (existing belts allow in-place direction update)
     if (tile.buildingId !== null) {
       const existing = world.buildings[tile.buildingId];
       if (existing?.type === "belt") {
-        return { x, y, valid: true };
+        return { x, y, valid: true, direction };
       }
-      return { x, y, valid: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) is occupied by building ${tile.buildingId}` } };
+      return { x, y, valid: false, direction, error: { code: "OCCUPIED", message: `Tile (${x},${y}) is occupied by building ${tile.buildingId}` } };
     }
 
-    return { x, y, valid: true };
+    return { x, y, valid: true, direction };
   });
 
   const allValid = tiledPath.every(tile => tile.valid);

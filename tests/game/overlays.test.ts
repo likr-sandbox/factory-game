@@ -65,7 +65,14 @@ vi.mock("phaser", () => {
 import type { Direction, BuildingType } from "../../src/sim/types";
 import { createWorld } from "../../src/sim/world";
 import { placeBuilding } from "../../src/sim/actions";
-import { PlacementGhost, BeltDragPreview, ModeOverlay, type BeltPathTile } from "../../src/game/overlays";
+import {
+  PlacementGhost,
+  BeltDragPreview,
+  ModeOverlay,
+  getBuildingPortSpec,
+  analyzeUndergroundGhostLink,
+  type BeltPathTile,
+} from "../../src/game/overlays";
 import { getTileDiamondPoints, GHOST_DEPTH, OVERLAY_DEPTH, WEBMCP_HIGHLIGHT_DEPTH } from "../../src/game/iso";
 
 // Import the mocked Scene class
@@ -468,5 +475,158 @@ describe("ModeOverlay", () => {
     overlay.updateHighlight(2000);
     expect(overlay.getActiveHighlightCount()).toBe(0);
     expect(mockGraphics.setVisible).toHaveBeenCalledWith(false);
+  });
+});
+
+describe("QA 2.7.2, 2.7.3, 2.7.4 Overlays Port Indicators, Underground Reach & Belt Arrows", () => {
+  it("getBuildingPortSpec aligns strictly with canAcceptFromDirection rules", () => {
+    expect(getBuildingPortSpec("miner", "E")).toEqual({ inputs: [], outputs: ["E"] });
+    expect(getBuildingPortSpec("sensor", "E")).toEqual({ inputs: [], outputs: [] });
+    expect(getBuildingPortSpec("hub", "S")).toEqual({
+      inputs: ["N", "E", "S", "W"],
+      outputs: [],
+    });
+    expect(getBuildingPortSpec("coal_generator", "N")).toEqual({
+      inputs: ["N", "E", "S", "W"],
+      outputs: [],
+    });
+    expect(getBuildingPortSpec("underground_belt", "E", "in")).toEqual({
+      inputs: ["N", "S", "W"],
+      outputs: [],
+    });
+    expect(getBuildingPortSpec("underground_belt", "E", "out")).toEqual({
+      inputs: [],
+      outputs: ["E"],
+    });
+    expect(getBuildingPortSpec("smelter", "E")).toEqual({
+      inputs: ["N", "S", "W"],
+      outputs: ["E"],
+    });
+    expect(getBuildingPortSpec("assembler", "S")).toEqual({
+      inputs: ["N", "E", "W"],
+      outputs: ["S"],
+    });
+  });
+
+  it("analyzeUndergroundGhostLink detects paired (1..4), out_of_range (5..8), and chain-blocked/unpaired states", () => {
+    const world = createWorld(42);
+    world.unlockedTechs.push("underground_belt");
+    world.stockpile = { iron_plate: 100, iron_gear: 100 };
+    for (let x = 10; x <= 20; x++) {
+      world.tiles[10]![x]!.terrain = "grass";
+      world.tiles[10]![x]!.deposit = null;
+    }
+    expect(
+      placeBuilding(world, {
+        x: 10,
+        y: 10,
+        type: "underground_belt",
+        direction: "E",
+        undergroundMode: "in",
+      }).success
+    ).toBe(true);
+
+    // Distance 4 -> paired
+    const paired = analyzeUndergroundGhostLink(world, 14, 10, "E", "out");
+    expect(paired?.status).toBe("paired");
+    expect(paired?.distance).toBe(4);
+    expect(paired?.guideEndTile).toEqual({ x: 10, y: 10 });
+
+    // Distance 6 -> out_of_range
+    const outOfRange = analyzeUndergroundGhostLink(world, 16, 10, "E", "out");
+    expect(outOfRange?.status).toBe("out_of_range");
+    expect(outOfRange?.distance).toBe(6);
+
+    // Intervening same-mode "out" at (13, 10) blocks pairing from (16, 10) -> unpaired
+    expect(
+      placeBuilding(world, {
+        x: 13,
+        y: 10,
+        type: "underground_belt",
+        direction: "E",
+        undergroundMode: "out",
+      }).success
+    ).toBe(true);
+    const blocked = analyzeUndergroundGhostLink(world, 16, 10, "E", "out");
+    expect(blocked?.status).toBe("unpaired");
+    expect(blocked?.partner).toBeNull();
+  });
+
+  it("PlacementGhost draws existing sensors' 3x3 zones when placing a thermal machine and red dashed line when underground partner is out of range", () => {
+    const scene: any = new Scene();
+    const ghost = new PlacementGhost(scene);
+    const world = createWorld(42);
+    world.unlockedTechs.push("sensor", "underground_belt");
+    world.stockpile = { iron_plate: 100, iron_gear: 100, copper_wire: 100 };
+    for (let x = 8; x <= 18; x++) {
+      world.tiles[10]![x]!.terrain = "grass";
+      world.tiles[10]![x]!.deposit = null;
+    }
+    expect(placeBuilding(world, { x: 8, y: 10, type: "sensor", direction: "E" }).success).toBe(true);
+    expect(
+      placeBuilding(world, {
+        x: 10,
+        y: 10,
+        type: "underground_belt",
+        direction: "E",
+        undergroundMode: "in",
+      }).success
+    ).toBe(true);
+
+    vi.clearAllMocks();
+    ghost.show(12, 10, "smelter", "E", "valid", { world });
+    // Existing sensor 3x3 zone drawn + cyan IN chevrons + emerald OUT arrow
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(1.5, 0x34b89a, expect.any(Number));
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x38bdf8, expect.any(Number));
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x34d399, expect.any(Number));
+
+    vi.clearAllMocks();
+    ghost.show(16, 10, "underground_belt", "E", "valid", { world, undergroundMode: "out" });
+    // Out-of-range (6 tiles) red dashed line + 4-tile reach guide
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xef4444, 0.9);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(1.5, 0x94a3b8, 0.45);
+    ghost.destroy();
+  });
+
+  it("BeltDragPreview renders directional arrows when BeltPathTile.direction is provided", () => {
+    const scene: any = new Scene();
+    const preview = new BeltDragPreview(scene);
+    const path: BeltPathTile[] = [
+      { x: 5, y: 5, valid: true, direction: "E" },
+      { x: 6, y: 5, valid: true, direction: "S" },
+    ];
+    vi.clearAllMocks();
+    preview.show(5, 5, 6, 5, path);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xd9f99d, 0.92);
+    expect(mockGraphics.strokePath).toHaveBeenCalledTimes(4); // 2 diamonds + 2 arrows
+    preview.destroy();
+  });
+
+  it("ModeOverlay.setInspectionContext draws port markers and sensor 3x3 protection zones for inspected thermal/sensor buildings", () => {
+    const scene: any = new Scene();
+    const overlay = new ModeOverlay(scene);
+    const world = createWorld(42);
+    world.unlockedTechs.push("sensor");
+    world.stockpile = { iron_plate: 100, iron_gear: 100, copper_wire: 100 };
+    world.tiles[10]![10]!.terrain = "grass";
+    world.tiles[10]![11]!.terrain = "grass";
+    expect(placeBuilding(world, { x: 10, y: 10, type: "sensor", direction: "E" }).success).toBe(true);
+    const smRes = placeBuilding(world, {
+      x: 11,
+      y: 10,
+      type: "smelter",
+      direction: "E",
+      recipeId: "iron_plate",
+    });
+    expect(smRes.success).toBe(true);
+    if (!smRes.success) throw new Error("Expected smelter placement to succeed");
+    const smelter = world.buildings[smRes.buildingId!]!;
+
+    vi.clearAllMocks();
+    overlay.setInspectionContext(world, smelter, null);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(1.5, 0x34b89a, 0.65);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x38bdf8, 0.92);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x34d399, 0.95);
+    overlay.destroy();
   });
 });

@@ -1459,15 +1459,124 @@ describe("Phase 0 main.ts P0 regressions", () => {
     expect(getSimulationSpeed()).toBe(2);
     expect(speedBtns[2]!.classList.contains("active")).toBe(true);
 
-    // Trigger random-btn in HUD seed popover -> invokes onResetWorld
+    // Trigger random-btn -> confirm-btn in HUD seed popover -> invokes onResetWorld
     const randomBtn = hudEl.querySelector(".random-btn")!;
     randomBtn.dispatchEvent("click");
+    hudEl.querySelector(".seed-confirm-btn")!.dispatchEvent("click");
     expect(getSimulationSpeed()).toBe(1);
     expect(speedBtns[1]!.classList.contains("active")).toBe(true);
     expect(speedBtns[2]!.classList.contains("active")).toBe(false);
     expect(capturedInputState!.inspectedCoord).toBeNull();
     expect(capturedInputState!.isDraggingBelt).toBe(false);
     expect(inspectorPanel.style.display).toBe("none");
+
+    // 3) Verify onInspectToggle unconditionally enters inspect mode (preserves selectedBuilding, cancels drag)
+    const minerBtn = paletteEl.querySelector('[data-building="miner"]')!;
+    minerBtn.dispatchEvent("click");
+    expect(capturedInputState!.mode).toBe("place");
+    expect(capturedInputState!.selectedBuilding).toBe("miner");
+    capturedInputState!.isDraggingBelt = true;
+    const inspectBtn = paletteEl.querySelector(".palette-inspect-btn")!;
+    inspectBtn.dispatchEvent("click");
+    expect(capturedInputState!.mode).toBe("inspect");
+    expect(capturedInputState!.selectedBuilding).toBe("miner");
+    expect(capturedInputState!.isDraggingBelt).toBe(false);
+    // Clicking inspectBtn again stays in inspect mode (no toggle back to place)
+    inspectBtn.dispatchEvent("click");
+    expect(capturedInputState!.mode).toBe("inspect");
+  });
+
+  it("toggles .inspector-side-right adaptively, handles onRepairAll feedback, and updates .tile-hover-readout", () => {
+    globalThis.requestAnimationFrame = vi.fn(() => 1) as unknown as typeof globalThis.requestAnimationFrame;
+    globalThis.performance = { now: vi.fn().mockReturnValue(0) } as unknown as typeof globalThis.performance;
+
+    let capturedWorld: WorldState | null = null;
+    let capturedInputState: InputState | null = null;
+    const hoverRef: {
+      current: ((info: { x: number; y: number; terrain: "grass" | "rock" | "water"; deposit?: { material: "iron_ore"; remaining: number; initialAmount: number }; building?: { type: "miner"; direction: "E"; recipeId: null; faulted: boolean; blockedTicks: number } } | null) => void) | null;
+    } = { current: null };
+    const origSetContext = FactoryScene.prototype.setContext;
+    vi.spyOn(FactoryScene.prototype, "setContext").mockImplementation(function (
+      this: FactoryScene,
+      world: WorldState,
+      inputState: InputState
+    ) {
+      capturedWorld = world;
+      capturedInputState = inputState;
+      const hookSelf = this as unknown as {
+        setOnTileHoverCallback?: (cb: typeof hoverRef.current) => void;
+        getTileViewportPosition?: (tx: number, ty: number) => { x: number; y: number } | null;
+      };
+      hookSelf.setOnTileHoverCallback = (cb) => {
+        hoverRef.current = cb;
+      };
+      hookSelf.getTileViewportPosition = (tx: number) => ({ x: tx < 32 ? 120 : 680, y: 240 });
+      return origSetContext.call(this, world, inputState);
+    });
+    vi.spyOn(FactoryScene.prototype, "syncWorld").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "renderTerrainTilemap").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "centerCameraOnHub").mockImplementation(() => {});
+
+    const doc = new RichMockDocument();
+    initGame(doc as unknown as Document);
+
+    const gameEl = doc.containers["game-container"]!;
+    const hudEl = doc.containers["hud-container"]!;
+    const paletteEl = doc.containers["palette-container"]!;
+    const inspectorContainer = paletteEl.querySelector("#inspector-container") ?? paletteEl.children.find((c) => c.id === "inspector-container")!;
+
+    // Adaptive inspector side based on tile viewport x vs containerWidth (800)
+    capturedInputState!.inspectedCoord = { x: 10, y: 10 };
+    hudEl.querySelector(".speed-btn")!.dispatchEvent("click");
+    // Trigger syncUi via inspect button
+    paletteEl.querySelector(".palette-inspect-btn")!.dispatchEvent("click");
+    expect(inspectorContainer.classList.contains("inspector-side-right")).toBe(true);
+
+    capturedInputState!.inspectedCoord = { x: 45, y: 10 };
+    paletteEl.querySelector(".palette-inspect-btn")!.dispatchEvent("click");
+    expect(inspectorContainer.classList.contains("inspector-side-right")).toBe(false);
+
+    // Repair-all feedback when stockpile is empty
+    capturedWorld!.stockpile = {};
+    capturedWorld!.buildings["faulted_smelter"] = {
+      id: "faulted_smelter",
+      type: "smelter",
+      x: 12,
+      y: 12,
+      direction: "E",
+      inputBuffer: {},
+      outputBuffer: {},
+      beltItems: [],
+      craftProgress: 0,
+      roundRobinIndex: 0,
+      faulted: true,
+      load: 0,
+      idleTicks: 0,
+      blockedTicks: 0,
+    };
+    const repairAllBtn = hudEl.querySelector(".repair-all-btn")!;
+    repairAllBtn.dispatchEvent("click");
+    expect(paletteEl.querySelector(".palette-feedback")!.textContent).toBe("修理資材が不足しています");
+
+    // Hover tile readout updates & hides on null
+    const hoverReadout = gameEl.querySelector(".tile-hover-readout")!;
+    expect(hoverReadout).toBeTruthy();
+    expect(hoverReadout.style.display).toBe("none");
+    hoverRef.current?.({
+      x: 12,
+      y: 14,
+      terrain: "grass",
+      deposit: { material: "iron_ore", remaining: 2400, initialAmount: 2500 },
+      building: { type: "miner", direction: "E", recipeId: null, faulted: false, blockedTicks: 0 },
+    });
+    expect(hoverReadout.style.display).toBe("");
+    expect(hoverReadout.textContent).toContain("(12, 14)");
+    expect(hoverReadout.textContent).toContain("草地");
+    expect(hoverReadout.textContent).toContain("鉄鉱石 2400/2500");
+    expect(hoverReadout.textContent).toContain("採掘ドリル");
+
+    hoverRef.current?.(null);
+    expect(hoverReadout.style.display).toBe("none");
   });
 
   it("wires tutorialCard, X-Ray/Mute sync, recipe preservation, pre-selection, and WebMCP onToolExecuted highlights", async () => {
@@ -2012,8 +2121,9 @@ describe("Phase 5 persistence, autosave, import/export, and best SPM", () => {
     );
     expect(loadWorldFromStorage(storage)!.seed).toBe(888);
 
-    // Resetting world via random-btn saves the fresh world to AUTOSAVE_STORAGE_KEY
+    // Resetting world via random-btn + seed-confirm-btn saves the fresh world to AUTOSAVE_STORAGE_KEY
     hudEl.querySelector(".random-btn")!.dispatchEvent("click");
+    hudEl.querySelector(".seed-confirm-btn")!.dispatchEvent("click");
     const afterResetStored = loadWorldFromStorage(storage);
     expect(afterResetStored).not.toBeNull();
     expect(afterResetStored!.seed).toBe(capturedWorld!.seed);

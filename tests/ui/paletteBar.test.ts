@@ -187,9 +187,13 @@ describe("mountPaletteBar", () => {
 
     expect(container.querySelector('[data-building="miner"]')!.querySelector(".palette-label")!.textContent).toBe("採掘ドリル");
     expect(container.querySelector('[data-building="miner"]')!.querySelector(".palette-hotkey")!.textContent).toBe("1");
+    expect(container.querySelector('[data-building="miner"]')!.querySelector(".palette-meta")!.textContent).toContain("10kW");
     expect(container.querySelector('[data-building="filter_splitter"]')!.querySelector(".palette-label")!.textContent).toBe("フィルター分配機");
     expect(container.querySelector('[data-building="coal_generator"]')!.querySelector(".palette-label")!.textContent).toBe("石炭火力発電所");
+    expect(container.querySelector('[data-building="coal_generator"]')!.querySelector(".palette-meta")!.textContent).toContain("+150kW");
+    expect(container.querySelector('[data-building="recycler"]')!.querySelector(".palette-meta")!.textContent).toContain("25kW");
     expect(container.querySelector('[data-building="coal_generator"]')!.querySelector(".palette-hotkey")!.textContent).toBe("0");
+    expect(container.querySelector(".palette-inspect-btn")!.textContent).toBe("調査 [I]");
 
     container.querySelector('[data-building="coal_generator"]')!.dispatchEvent("click");
     expect(onBuildingSelect).toHaveBeenCalledWith("coal_generator");
@@ -226,6 +230,7 @@ describe("mountPaletteBar", () => {
 
     const copperChip = recipeChipsEl.querySelector('[data-recipe-id="copper_plate"]')!;
     expect(copperChip.querySelector("canvas")).toBeTruthy();
+    expect(copperChip.querySelector(".preselect-chip-spec")!.textContent).toContain("60/分");
     copperChip.dispatchEvent("click");
     expect(onSelectRecipe).toHaveBeenCalledWith("copper_plate");
 
@@ -433,6 +438,20 @@ describe("mountPaletteBar", () => {
 
     minerBtn.dispatchEvent("mouseleave");
     expect(tooltip.className).not.toContain("visible");
+
+    // Reposition tooltip above preselectBar when sync() runs with preselectBar visible
+    const smelterBtn = container.querySelector('[data-building="smelter"]')!;
+    const preselectBar = container.querySelector(".palette-preselect-bar")!;
+    (smelterBtn as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+      ({ left: 300, top: 650, right: 380, bottom: 710, width: 80, height: 60 } as DOMRect);
+    (preselectBar as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+      ({ left: 200, top: 560, right: 700, bottom: 630, width: 500, height: 70 } as DOMRect);
+    smelterBtn.dispatchEvent("mouseenter");
+    const s = createInputState();
+    s.mode = "place";
+    s.selectedBuilding = "smelter";
+    handle.sync(world, s);
+    expect(parseInt(tooltip.style.top!, 10)).toBeLessThan(560);
 
     handle.destroy();
   });

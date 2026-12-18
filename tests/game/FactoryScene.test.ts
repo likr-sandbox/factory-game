@@ -1076,8 +1076,9 @@ describe("FactoryScene syncWorld ID-based differential updates", () => {
       expect(overlay?.x).toBe(expected.x);
       expect(overlay?.y).toBe(expected.y);
 
-      // For non-hub: localY = -28, so localY + 8 = -20
-      expect(mockGraphics.moveTo).toHaveBeenCalledWith(-8, -20);
+      // For non-hub: localY = -28, elevated red warning triangle vertex (-9, localY + 7 = -21)
+      expect(mockGraphics.fillStyle).toHaveBeenCalledWith(0xef4444, expect.any(Number));
+      expect(mockGraphics.moveTo).toHaveBeenCalledWith(-9, -21);
     });
 
     it("should NOT create fault overlay when building.faulted is false", () => {
@@ -1143,8 +1144,10 @@ describe("FactoryScene syncWorld ID-based differential updates", () => {
       expect(overlay?.x).toBe(expected.x);
       expect(overlay?.y).toBe(expected.y);
 
-      // Graphics should draw at local isometric X coordinates (-10, -5) to (10, 5)
-      expect(mockGraphics.moveTo).toHaveBeenCalledWith(-10, -5);
+      // Graphics should draw elevated neutral slate empty-ore badge at localY = -26
+      expect(mockGraphics.fillStyle).toHaveBeenCalledWith(0x1e242e, 0.94);
+      expect(mockGraphics.strokeCircle).toHaveBeenCalledWith(0, -26, 9);
+      expect(mockGraphics.moveTo).toHaveBeenCalledWith(0, -31);
     });
 
     it("should NOT create depleted overlay when deposit.remaining > 0", () => {
@@ -2548,5 +2551,133 @@ describe("Phase 4 PlacementEffects integration, wall-clock update, and AI audio"
     expect(scene.getPlacementEffects().isInitialized()).toBe(false);
     expect(scene.getPlacementEffects().getActiveAnimationCount()).toBe(0);
     nowSpy.mockRestore();
+  });
+});
+
+describe("QA 1.8 & 2.7.1 FactoryScene keydown-I, tileHover, and getTileViewportPosition", () => {
+  function getInputHandler(scene: FactoryScene, eventName: string): ((p: any) => void) {
+    const call = (scene.input.on as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c: unknown[]) => c[0] === eventName
+    );
+    expect(call).toBeDefined();
+    return call![1] as (p: any) => void;
+  }
+
+  function getKeyboardHandler(scene: FactoryScene, eventName: string): ((e?: any) => void) {
+    const call = (scene.input.keyboard?.on as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c: unknown[]) => c[0] === eventName
+    );
+    expect(call).toBeDefined();
+    return call![1] as (e?: any) => void;
+  }
+
+  it("keydown-I unconditionally activates inspect mode while preserving selectedBuilding", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld();
+    const input = createInputState();
+    input.mode = "place";
+    input.selectedBuilding = "smelter";
+    input.isDraggingBelt = true;
+    input.dragStartX = 2;
+    input.dragStartY = 2;
+    scene.setContext(world, input);
+    scene.create();
+    (scene as any).isInputFocused = () => false;
+
+    const iKey = getKeyboardHandler(scene, "keydown-I");
+    iKey();
+    expect(input.mode).toBe("inspect");
+    expect(input.selectedBuilding).toBe("smelter");
+    expect(input.isDraggingBelt).toBe(false);
+    expect(scene.events.emit).toHaveBeenCalledWith("worldMutated");
+
+    // Pressing I again stays in inspect mode (not a toggle)
+    iKey();
+    expect(input.mode).toBe("inspect");
+    expect(input.selectedBuilding).toBe("smelter");
+  });
+
+  it("emits TileHoverInfo via setOnTileHoverCallback and tileHover event on pointermove and null on gameout", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({
+      width: 10,
+      height: 10,
+      tiles: Array.from({ length: 10 }, (_, y) =>
+        Array.from({ length: 10 }, (_, x) => ({
+          x,
+          y,
+          terrain: (x === 3 && y === 4 ? "rock" : "grass") as "grass" | "rock",
+          deposit: x === 2 && y === 2 ? { material: "iron_ore" as const, remaining: 500, initialAmount: 2000 } : null,
+          buildingId: x === 5 && y === 5 ? "b1" : null,
+        }))
+      ),
+      buildings: {
+        b1: createMockBuilding({ id: "b1", type: "smelter", x: 5, y: 5, direction: "E", recipeId: "iron_plate", blockedTicks: 12 }),
+      },
+    });
+    const input = createInputState();
+    scene.setContext(world, input);
+    scene.create();
+
+    const hoverEvents: unknown[] = [];
+    scene.setOnTileHoverCallback((info) => hoverEvents.push(info));
+
+    const moveHandler = getInputHandler(scene, "pointermove");
+    const gameoutHandler = getInputHandler(scene, "gameout");
+
+    const ptOre = tileToScreen(2, 2);
+    moveHandler({ worldX: ptOre.x, worldY: ptOre.y, x: 100, y: 100 });
+    expect(hoverEvents.at(-1)).toEqual({
+      x: 2,
+      y: 2,
+      terrain: "grass",
+      deposit: { material: "iron_ore", remaining: 500, initialAmount: 2000 },
+    });
+    expect(scene.events.emit).toHaveBeenCalledWith("tileHover", expect.objectContaining({ x: 2, y: 2 }));
+
+    const ptBld = tileToScreen(5, 5);
+    moveHandler({ worldX: ptBld.x, worldY: ptBld.y, x: 120, y: 120 });
+    expect(hoverEvents.at(-1)).toEqual({
+      x: 5,
+      y: 5,
+      terrain: "grass",
+      building: {
+        type: "smelter",
+        direction: "E",
+        recipeId: "iron_plate",
+        faulted: false,
+        blockedTicks: 12,
+      },
+    });
+
+    gameoutHandler({});
+    expect(hoverEvents.at(-1)).toBeNull();
+  });
+
+  it("projects tile coordinates into viewport pixels via getTileViewportPosition across zoom levels", () => {
+    const scene = new FactoryScene();
+    scene.cameras.main.scrollX = 1648;
+    scene.cameras.main.scrollY = 200;
+    (scene.cameras.main as any).width = 800;
+    (scene.cameras.main as any).height = 600;
+    scene.cameras.main.zoom = 1;
+
+    const worldPos = tileToScreen(10, 10);
+    const vp1 = scene.getTileViewportPosition(10, 10);
+    expect(vp1).toEqual({
+      x: worldPos.x - 1648,
+      y: worldPos.y - 200,
+    });
+
+    scene.cameras.main.zoom = 2;
+    const midX = 1648 + 400;
+    const midY = 200 + 300;
+    const vp2 = scene.getTileViewportPosition(10, 10);
+    expect(vp2).toEqual({
+      x: (worldPos.x - midX) * 2 + 400,
+      y: (worldPos.y - midY) * 2 + 300,
+    });
+
+    expect(scene.getTileViewportPosition(NaN, 10)).toBeNull();
   });
 });

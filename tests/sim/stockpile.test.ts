@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { createWorld } from "../../src/sim/world";
-import { INITIAL_STOCKPILE, BUILDING_CATALOG } from "../../src/sim/catalog";
+import { INITIAL_STOCKPILE, BUILDING_CATALOG, getRepairCost } from "../../src/sim/catalog";
 import { placeBuilding, placeBeltLine, removeArea, setRecipe, repairAllBuildings, batchActions } from "../../src/sim/actions";
 import { stepTick } from "../../src/sim/engine";
 import { grantTestStockpile } from "../helpers";
@@ -119,7 +119,7 @@ describe("Stockpile Economy (Phase 2)", () => {
     expect(world.stockpile).toEqual(beforeHubRm);
   });
 
-  it("keeps repair free (setRecipe repair and repairAllBuildings consume zero stockpile)", () => {
+  it("charges getRepairCost on setRecipe repair and repairAllBuildings and fails/skips when stockpile is empty", () => {
     const p = placeBuilding(world, {
       x: 10,
       y: 10,
@@ -129,16 +129,43 @@ describe("Stockpile Economy (Phase 2)", () => {
     });
     expect(p.success).toBe(true);
     const id = p.success ? p.buildingId! : "";
+    const smelterRepairCost = getRepairCost("smelter").iron_plate!;
+    expect(smelterRepairCost).toBe(2);
+
     world.buildings[id]!.faulted = true;
     world.stockpile = { iron_plate: 0, copper_plate: 0, iron_gear: 0, copper_wire: 0 };
 
+    const failSet = setRecipe(world, { x: 10, y: 10, repair: true });
+    expect(failSet.success).toBe(false);
+    if (!failSet.success) {
+      expect(failSet.error.code).toBe("INSUFFICIENT_RESOURCES");
+    }
+    expect(world.buildings[id]!.faulted).toBe(true);
+
+    const skipAll = repairAllBuildings(world);
+    expect(skipAll.success).toBe(true);
+    if (skipAll.success) {
+      expect(skipAll.changes).toEqual({ repairedCount: 0, skippedCount: 1, costSpent: {} });
+    }
+    expect(world.buildings[id]!.faulted).toBe(true);
+
+    world.stockpile = { iron_plate: 10, copper_plate: 0, iron_gear: 0, copper_wire: 0 };
     expect(setRecipe(world, { x: 10, y: 10, repair: true }).success).toBe(true);
     expect(world.buildings[id]!.faulted).toBe(false);
+    expect(world.stockpile.iron_plate).toBe(10 - smelterRepairCost);
 
     world.buildings[id]!.faulted = true;
-    expect(repairAllBuildings(world).success).toBe(true);
+    const okAll = repairAllBuildings(world);
+    expect(okAll.success).toBe(true);
+    if (okAll.success) {
+      expect(okAll.changes).toEqual({
+        repairedCount: 1,
+        skippedCount: 0,
+        costSpent: { iron_plate: smelterRepairCost },
+      });
+    }
     expect(world.buildings[id]!.faulted).toBe(false);
-    expect(world.stockpile).toEqual({ iron_plate: 0, copper_plate: 0, iron_gear: 0, copper_wire: 0 });
+    expect(world.stockpile.iron_plate).toBe(10 - smelterRepairCost * 2);
   });
 
   it("rolls back stockpile, researchPoints, unlockedTechs, and endlessResearch on batchActions(atomic: true) failure", () => {

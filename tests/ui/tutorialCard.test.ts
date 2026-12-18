@@ -4,6 +4,9 @@ import { mountTutorialCard } from "../../src/ui/tutorialCard";
 import {
   createMaterialIconCanvas,
   createBuildingIconCanvas,
+  createSvgElement,
+  createPauseSvg,
+  createWrenchSvg,
   getBuildingDisplayName,
 } from "../../src/ui/iconHelpers";
 import { createWorld } from "../../src/sim/world";
@@ -240,6 +243,28 @@ describe("mountTutorialCard", () => {
 
     handle.destroy();
   });
+
+  it("displays manual-first Phase 2 batch wording when WebMCP is unavailable/unused", () => {
+    const handle = mountTutorialCard(container as unknown as HTMLElement);
+    const card = container.querySelector(".tutorial-card")!;
+    const world = createWorld(42);
+    world.tutorialPhase = 2;
+    world.completedTutorialSteps = [];
+    world.webmcpActionCount = 0;
+
+    handle.update(world);
+    const descEl = card.querySelector(".tutorial-card-description")!;
+    const stepDescEl = card.querySelector(".tutorial-step-desc")!;
+    expect(descEl.textContent).toBe("採掘ドリル 4・溶鉱炉 2・分配機 1 を設置しましょう");
+    expect(stepDescEl.textContent).not.toContain("WebMCP");
+
+    // When WebMCP is used, full wording with WebMCP hint is shown
+    world.webmcpActionCount = 1;
+    handle.update(world);
+    expect(descEl.textContent).toContain("WebMCP");
+
+    handle.destroy();
+  });
 });
 
 describe("iconHelpers Node stub safety", () => {
@@ -299,5 +324,28 @@ describe("iconHelpers Node stub safety", () => {
     scaleMock.mockClear();
     createBuildingIconCanvas(stubDoc, "miner", "E", 32);
     expect(scaleMock).toHaveBeenCalledWith(0.5, 0.5);
+  });
+
+  it("creates inline SVG pause/wrench icons safely on MockDocument without createElementNS and passes willReadFrequently", () => {
+    const mockDoc = new MockDocument() as unknown as Document;
+    const pauseSvg = createPauseSvg(mockDoc);
+    const wrenchSvg = createWrenchSvg(mockDoc);
+    expect((pauseSvg as unknown as { tagName: string }).tagName).toBe("SVG");
+    expect((wrenchSvg as unknown as { tagName: string }).tagName).toBe("SVG");
+
+    const createElementNS = vi.fn((_ns: string, tag: string) => new MockElement(tag));
+    const nsDoc = {
+      createElementNS,
+      createElement: (tag: string) => new MockElement(tag),
+    } as unknown as Document;
+    createSvgElement(nsDoc, "svg");
+    expect(createElementNS).toHaveBeenCalledWith("http://www.w3.org/2000/svg", "svg");
+
+    const getContextSpy = vi.fn(() => null);
+    const canvasDoc = {
+      createElement: () => ({ width: 0, height: 0, style: {}, getContext: getContextSpy }),
+    } as unknown as Document;
+    createMaterialIconCanvas(canvasDoc, "iron_plate", 16);
+    expect(getContextSpy).toHaveBeenCalledWith("2d", { willReadFrequently: true });
   });
 });

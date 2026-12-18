@@ -1,7 +1,8 @@
 // Catalog definitions for materials, buildings, recipes, techs, and quests
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
-import type { MaterialId, BuildingType, RecipeId, TechId } from "./types";
+import type { MaterialId, BuildingType, RecipeId, TechId, RecipeSpecSummary } from "./types";
+import { TICKS_PER_MINUTE, TICKS_PER_SECOND } from "./constants";
 
 // ============================================================================
 // Balance Constants
@@ -93,6 +94,70 @@ export interface RecipeEntry {
   craftTicks: number;
   unlockedByDefault: boolean;
   slagChance?: number;
+}
+
+export type RecipeDefinition = RecipeEntry;
+export type { RecipeSpecSummary };
+
+export function getRepairCost(type: BuildingType): Partial<Record<MaterialId, number>> {
+  const entry = Object.prototype.hasOwnProperty.call(BUILDING_CATALOG, type)
+    ? BUILDING_CATALOG[type]
+    : undefined;
+  if (!entry?.cost) return {};
+  const repairCost: Partial<Record<MaterialId, number>> = {};
+  for (const [mat, amount] of Object.entries(entry.cost)) {
+    if (amount === undefined || amount <= 0) continue;
+    repairCost[mat as MaterialId] = Math.max(1, Math.floor(amount * 0.25));
+  }
+  return repairCost;
+}
+
+function formatMaterialQuantities(quantities: Partial<Record<MaterialId, number>>): string {
+  return Object.entries(quantities)
+    .filter(([, qty]) => qty !== undefined && qty > 0)
+    .map(([mat, qty]) => {
+      const matName = Object.prototype.hasOwnProperty.call(MATERIAL_CATALOG, mat)
+        ? MATERIAL_CATALOG[mat as MaterialId].nameJa
+        : mat;
+      return `${matName}×${qty}`;
+    })
+    .join(" + ");
+}
+
+export function formatRecipeSpec(recipe: RecipeDefinition): RecipeSpecSummary {
+  const inputsText = formatMaterialQuantities(recipe.inputs);
+  const outputsText = formatMaterialQuantities(recipe.outputs);
+
+  const seconds = recipe.craftTicks / TICKS_PER_SECOND;
+  const craftSecondsText =
+    Math.round(seconds * 100) % 10 === 0
+      ? `${seconds.toFixed(1)}秒`
+      : `${seconds.toFixed(2)}秒`;
+
+  const totalOutputQty = Object.values(recipe.outputs).reduce((sum, qty) => sum + (qty ?? 0), 0);
+  const ratePerMin = recipe.craftTicks > 0 ? (TICKS_PER_MINUTE / recipe.craftTicks) * totalOutputQty : 0;
+  const roundedRate = Math.round(ratePerMin * 10) / 10;
+  const ratePerMinText = `${Number.isInteger(roundedRate) ? roundedRate : roundedRate.toFixed(1)}/分`;
+
+  const slagText =
+    recipe.slagChance !== undefined && recipe.slagChance > 0
+      ? `鉱滓 ${Math.round(recipe.slagChance * 100)}%`
+      : null;
+
+  const metaParts = [craftSecondsText, ratePerMinText];
+  if (slagText) {
+    metaParts.push(slagText);
+  }
+  const summaryText = `${inputsText} -> ${outputsText} (${metaParts.join(", ")})`;
+
+  return {
+    inputsText,
+    outputsText,
+    craftSecondsText,
+    ratePerMinText,
+    slagText,
+    summaryText,
+  };
 }
 
 export const RECIPE_CATALOG: Record<RecipeId, RecipeEntry> = {

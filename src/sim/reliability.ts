@@ -641,11 +641,8 @@ export function updateReliabilityAndOverload(world: WorldState): void {
         const connected = hasConnectedOutput(world, building);
         const sensorProtected = isSensorProtected(world, building);
 
-        if (isBlocked && connected) {
-          // Priority 1 — Jammed & Connected (no 55% clamp)
-          building.load += sensorProtected ? 0.5 : 1.0;
-        } else if (!isBlocked && isActiveHighLoadCraft(world, building)) {
-          // Priority 2 — Actively Operating a High-Load Recipe
+        if (!isBlocked && isActiveHighLoadCraft(world, building)) {
+          // Actively Operating a High-Load Recipe
           if (sensorProtected) {
             const clampLimit = OVERLOAD_THRESHOLD * SENSOR_NORMAL_CLAMP_RATIO;
             if (building.load < clampLimit) {
@@ -657,7 +654,7 @@ export function updateReliabilityAndOverload(world: WorldState): void {
             building.load += 0.25;
           }
         } else {
-          // Priority 3 — Cooling (Basic recipe, idle/missing inputs, or unconnected output)
+          // Cooling (Miner, basic recipe, recycler, idle/missing inputs, blocked output, or unconnected output)
           const coolRate = connected && !isBlocked ? 3.0 : 4.0;
           if (building.load > 0) {
             building.load = Math.max(0, building.load - coolRate);

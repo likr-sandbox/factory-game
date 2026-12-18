@@ -337,26 +337,23 @@ describe("World Generator", () => {
           if (c.tier === 1) {
             expect(d).toBeGreaterThanOrEqual(5.5);
             expect(d).toBeLessThanOrEqual(10.0);
-            expect(t.remaining).toBeGreaterThanOrEqual(450);
-            expect(t.remaining).toBeLessThanOrEqual(750);
+            expect(t.remaining).toBeGreaterThanOrEqual(2000);
+            expect(t.remaining).toBeLessThanOrEqual(3000);
           } else if (c.tier === 2) {
             expect(d).toBeGreaterThanOrEqual(11.0);
             expect(d).toBeLessThanOrEqual(18.5);
             if (c.material === "iron_ore") {
-              expect(t.remaining).toBeGreaterThanOrEqual(1000);
-              expect(t.remaining).toBeLessThanOrEqual(1500);
-            } else if (c.material === "coal") {
-              expect(t.remaining).toBeGreaterThanOrEqual(900);
-              expect(t.remaining).toBeLessThanOrEqual(1400);
+              expect(t.remaining).toBeGreaterThanOrEqual(3500);
+              expect(t.remaining).toBeLessThanOrEqual(5500);
             } else {
-              expect(t.remaining).toBeGreaterThanOrEqual(800);
-              expect(t.remaining).toBeLessThanOrEqual(1300);
+              expect(t.remaining).toBeGreaterThanOrEqual(3000);
+              expect(t.remaining).toBeLessThanOrEqual(5000);
             }
           } else {
             expect(d).toBeGreaterThanOrEqual(19.5);
             expect(d).toBeLessThanOrEqual(29.0);
-            expect(t.remaining).toBeGreaterThanOrEqual(2000);
-            expect(t.remaining).toBeLessThanOrEqual(3500);
+            expect(t.remaining).toBeGreaterThanOrEqual(6000);
+            expect(t.remaining).toBeLessThanOrEqual(9500);
           }
         }
 

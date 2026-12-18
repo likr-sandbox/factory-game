@@ -566,4 +566,26 @@ describe("Tutorial Phases", () => {
     expect(w.researchPoints).toBe(120);
     expect(w.unlockedTechs.filter((t) => t === "underground_belt")).toHaveLength(1);
   });
+
+  it("uses accurate automated Phase 1 & manual-first Phase 2 tutorial wording while preserving step IDs", () => {
+    const w1 = createWorld();
+    startTutorial(w1);
+    const step1 = getCurrentTutorialStep(w1);
+    expect(step1?.id).toBe("p1_manual_mining");
+    expect(step1?.titleJa).toBe("採掘ドリルの設置");
+    expect(step1?.descriptionJa).not.toContain("手動採掘");
+
+    w1.completedTutorialSteps = ["p1_manual_mining"];
+    const step2 = getCurrentTutorialStep(w1);
+    expect(step2?.id).toBe("p1_manual_smelting");
+    expect(step2?.titleJa).toBe("溶鉱炉で製錬");
+    expect(step2?.descriptionJa).not.toContain("手動製錬");
+
+    w1.tutorialPhase = 2;
+    w1.completedTutorialSteps = [];
+    const p2Step1 = getCurrentTutorialStep(w1);
+    expect(p2Step1?.id).toBe("p2_batch_building");
+    expect(p2Step1?.titleJa).toBe("ラインの拡張");
+    expect(p2Step1?.descriptionJa).toBe("採掘ドリル 4・溶鉱炉 2・分配機 1 を設置しましょう（WebMCP一括建設も利用可能）");
+  });
 });

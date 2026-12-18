@@ -12,9 +12,15 @@ import {
   type TechId,
 } from "../sim/progression";
 import { QUEST_DURATION_TICKS, getActiveQuests, getQuestProgress } from "../sim/quests";
-import { MATERIAL_CATALOG, TECH_CATALOG } from "../sim/catalog";
+import {
+  MATERIAL_CATALOG,
+  RECIPE_CATALOG,
+  TECH_CATALOG,
+  formatRecipeSpec,
+  getRepairCost,
+} from "../sim/catalog";
 import { TICKS_PER_MINUTE } from "../sim/constants";
-import { createMaterialIconCanvas } from "./iconHelpers";
+import { createMaterialIconCanvas, createPauseSvg } from "./iconHelpers";
 
 export interface HudOptions {
   onSpeedChange?: (speed: number) => void;
@@ -113,6 +119,13 @@ interface EndlessCardRefs {
   meta: (typeof ENDLESS_TECH_ENTRIES)[number];
 }
 
+function blurIfPointerClick(btn: HTMLButtonElement, event?: unknown): void {
+  const detail = (event as { detail?: number } | undefined)?.detail;
+  if (typeof detail === "number" && detail > 0) {
+    btn.blur?.();
+  }
+}
+
 export function mountHud(container: HTMLElement, options: HudOptions = {}): HudHandle {
   const doc = container.ownerDocument;
   if (!doc) {
@@ -207,12 +220,13 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   const pauseBtn = doc.createElement("button");
   pauseBtn.type = "button";
   pauseBtn.className = "speed-btn";
-  pauseBtn.textContent = "⏸";
+  pauseBtn.appendChild?.(createPauseSvg(doc));
   pauseBtn.title = "一時停止 (Space)";
   pauseBtn.setAttribute?.("aria-label", "一時停止");
   pauseBtn.setAttribute?.("data-speed", "0");
   pauseBtn.setAttribute?.("aria-pressed", "false");
-  pauseBtn.addEventListener?.("click", () => {
+  pauseBtn.addEventListener?.("click", (e?: unknown) => {
+    blurIfPointerClick(pauseBtn, e);
     currentSpeed = 0;
     options.onPausedToggle?.(true);
     setActiveSpeedButton(speedControlsEl, 0);
@@ -226,7 +240,8 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   speed1Btn.title = "1倍速";
   speed1Btn.setAttribute?.("data-speed", "1");
   speed1Btn.setAttribute?.("aria-pressed", "true");
-  speed1Btn.addEventListener?.("click", () => {
+  speed1Btn.addEventListener?.("click", (e?: unknown) => {
+    blurIfPointerClick(speed1Btn, e);
     currentSpeed = 1;
     options.onPausedToggle?.(false);
     setActiveSpeedButton(speedControlsEl, 1);
@@ -240,7 +255,8 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   speed2Btn.title = "2倍速";
   speed2Btn.setAttribute?.("data-speed", "2");
   speed2Btn.setAttribute?.("aria-pressed", "false");
-  speed2Btn.addEventListener?.("click", () => {
+  speed2Btn.addEventListener?.("click", (e?: unknown) => {
+    blurIfPointerClick(speed2Btn, e);
     currentSpeed = 2;
     options.onPausedToggle?.(false);
     setActiveSpeedButton(speedControlsEl, 2);
@@ -254,7 +270,8 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   speed4Btn.title = "4倍速";
   speed4Btn.setAttribute?.("data-speed", "4");
   speed4Btn.setAttribute?.("aria-pressed", "false");
-  speed4Btn.addEventListener?.("click", () => {
+  speed4Btn.addEventListener?.("click", (e?: unknown) => {
+    blurIfPointerClick(speed4Btn, e);
     currentSpeed = 4;
     options.onPausedToggle?.(false);
     setActiveSpeedButton(speedControlsEl, 4);
@@ -277,7 +294,8 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   if (repairAllBtn.style) {
     repairAllBtn.style.display = "none";
   }
-  repairAllBtn.addEventListener?.("click", () => {
+  repairAllBtn.addEventListener?.("click", (e?: unknown) => {
+    blurIfPointerClick(repairAllBtn, e);
     options.onRepairAll?.();
   });
 
@@ -305,7 +323,8 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   xrayBtn.title = "建物透過表示を切替 (V)";
   xrayBtn.setAttribute?.("aria-pressed", "false");
   xrayBtn.setAttribute?.("data-active", "false");
-  xrayBtn.addEventListener?.("click", () => {
+  xrayBtn.addEventListener?.("click", (e?: unknown) => {
+    blurIfPointerClick(xrayBtn, e);
     applyXRayActive(!isXRayActive);
     options.onToggleXRay?.();
   });
@@ -318,7 +337,8 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   muteBtn.title = "効果音ミュート切替";
   muteBtn.setAttribute?.("aria-pressed", "false");
   muteBtn.setAttribute?.("data-muted", "false");
-  muteBtn.addEventListener?.("click", () => {
+  muteBtn.addEventListener?.("click", (e?: unknown) => {
+    blurIfPointerClick(muteBtn, e);
     applyMutedState(!isMutedState);
     options.onToggleMute?.();
   });
@@ -367,6 +387,10 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   techDrawerEl.appendChild?.(techCloseBtn);
 
   // Seed popover
+  let latestWorldSeed = 0;
+  let seedInputDirty = false;
+  let pendingResetSeed: number | null = null;
+
   const seedPopoverEl = doc.createElement("div");
   seedPopoverEl.className = "seed-popover hud-popover";
   if (seedPopoverEl.style) {
@@ -374,19 +398,83 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   }
   seedPopoverEl.setAttribute?.("aria-hidden", "true");
 
+  const seedCurrentEl = doc.createElement("div");
+  seedCurrentEl.className = "seed-current-value";
+  seedCurrentEl.setAttribute?.("data-testid", "seed-current-value");
+  seedCurrentEl.textContent = "現在のシード: 0";
+
+  const seedControlsRow = doc.createElement("div");
+  seedControlsRow.className = "seed-controls-row";
+
   const seedInput = doc.createElement("input");
   seedInput.type = "number";
   seedInput.className = "seed-input";
   seedInput.placeholder = "シード値";
+  seedInput.setAttribute?.("aria-label", "シード値");
+  seedInput.addEventListener?.("input", () => {
+    seedInputDirty = true;
+    if (pendingResetSeed !== null) {
+      hideSeedConfirm();
+    }
+  });
+
+  const seedConfirmBox = doc.createElement("div");
+  seedConfirmBox.className = "seed-confirm-box";
+  seedConfirmBox.setAttribute?.("data-testid", "seed-confirm-box");
+  if (seedConfirmBox.style) {
+    seedConfirmBox.style.display = "none";
+  }
+
+  const seedConfirmMessage = doc.createElement("div");
+  seedConfirmMessage.className = "seed-confirm-message";
+  seedConfirmMessage.setAttribute?.("data-testid", "seed-confirm-message");
+  seedConfirmMessage.textContent = "";
+
+  const seedConfirmActions = doc.createElement("div");
+  seedConfirmActions.className = "seed-confirm-actions";
+
+  const seedCancelBtn = doc.createElement("button");
+  seedCancelBtn.type = "button";
+  seedCancelBtn.className = "seed-cancel-btn";
+  seedCancelBtn.setAttribute?.("data-testid", "seed-cancel-btn");
+  seedCancelBtn.textContent = "キャンセル";
+
+  const seedConfirmBtn = doc.createElement("button");
+  seedConfirmBtn.type = "button";
+  seedConfirmBtn.className = "seed-confirm-btn";
+  seedConfirmBtn.setAttribute?.("data-testid", "seed-confirm-btn");
+  seedConfirmBtn.textContent = "確定";
+
+  seedConfirmActions.appendChild?.(seedCancelBtn);
+  seedConfirmActions.appendChild?.(seedConfirmBtn);
+  seedConfirmBox.appendChild?.(seedConfirmMessage);
+  seedConfirmBox.appendChild?.(seedConfirmActions);
+
+  function showSeedConfirm(targetSeed: number): void {
+    pendingResetSeed = targetSeed;
+    seedConfirmMessage.textContent = `新しいワールド (シード: ${targetSeed}) で現在の工場をリセットしますか？`;
+    if (seedConfirmBox.style) {
+      seedConfirmBox.style.display = "";
+    }
+  }
+
+  function hideSeedConfirm(): void {
+    pendingResetSeed = null;
+    seedConfirmMessage.textContent = "";
+    if (seedConfirmBox.style) {
+      seedConfirmBox.style.display = "none";
+    }
+  }
 
   const resetBtn = doc.createElement("button");
   resetBtn.type = "button";
   resetBtn.className = "reset-btn";
   resetBtn.textContent = "リセット";
-  resetBtn.addEventListener?.("click", () => {
+  resetBtn.addEventListener?.("click", (e?: unknown) => {
+    (e as { stopPropagation?: () => void } | undefined)?.stopPropagation?.();
     const seedVal = parseInt(seedInput.value, 10);
     if (!isNaN(seedVal)) {
-      options.onResetWorld?.(seedVal);
+      showSeedConfirm(seedVal);
     }
   });
 
@@ -394,15 +482,39 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   randomBtn.type = "button";
   randomBtn.className = "random-btn";
   randomBtn.textContent = "ランダム";
-  randomBtn.addEventListener?.("click", () => {
+  randomBtn.addEventListener?.("click", (e?: unknown) => {
+    (e as { stopPropagation?: () => void } | undefined)?.stopPropagation?.();
     const randomSeed = Math.floor(Math.random() * 2147483647);
     seedInput.value = String(randomSeed);
-    options.onResetWorld?.(randomSeed);
+    seedInputDirty = true;
+    showSeedConfirm(randomSeed);
   });
 
-  seedPopoverEl.appendChild?.(seedInput);
-  seedPopoverEl.appendChild?.(resetBtn);
-  seedPopoverEl.appendChild?.(randomBtn);
+  seedCancelBtn.addEventListener?.("click", (e?: unknown) => {
+    (e as { stopPropagation?: () => void } | undefined)?.stopPropagation?.();
+    hideSeedConfirm();
+    seedInputDirty = false;
+    seedInput.value = String(latestWorldSeed);
+  });
+
+  seedConfirmBtn.addEventListener?.("click", (e?: unknown) => {
+    (e as { stopPropagation?: () => void } | undefined)?.stopPropagation?.();
+    if (pendingResetSeed !== null) {
+      const targetSeed = pendingResetSeed;
+      hideSeedConfirm();
+      seedInputDirty = false;
+      closeSeedPopover();
+      options.onResetWorld?.(targetSeed);
+    }
+  });
+
+  seedControlsRow.appendChild?.(seedInput);
+  seedControlsRow.appendChild?.(resetBtn);
+  seedControlsRow.appendChild?.(randomBtn);
+
+  seedPopoverEl.appendChild?.(seedCurrentEl);
+  seedPopoverEl.appendChild?.(seedControlsRow);
+  seedPopoverEl.appendChild?.(seedConfirmBox);
 
   // Info drawer (mobile)
   const infoDrawerEl = doc.createElement("div");
@@ -453,6 +565,10 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   const infoContentRank = doc.createElement("div");
   infoContentRank.className = "info-section info-content-rank";
   infoContentRank.textContent = "ランク:—";
+
+  const infoContentSpm = doc.createElement("div");
+  infoContentSpm.className = "info-section info-content-spm";
+  infoContentSpm.textContent = "IPM:-- SPM:--";
 
   const infoDrawerActionsEl = doc.createElement("div");
   infoDrawerActionsEl.className = "info-drawer-actions";
@@ -513,6 +629,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   infoDrawerEl.appendChild?.(infoContentStockpile);
   infoDrawerEl.appendChild?.(infoContentRp);
   infoDrawerEl.appendChild?.(infoContentRank);
+  infoDrawerEl.appendChild?.(infoContentSpm);
   infoDrawerEl.appendChild?.(infoDrawerActionsEl);
 
   // Save popover
@@ -676,6 +793,23 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
       btn.appendChild?.(header);
       btn.appendChild?.(costEl);
 
+      // Render detailed recipe specifications for recipes unlocked by this tech
+      const unlockedRecipes = tech.unlocks
+        .filter((unlockId) => Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, unlockId))
+        .map((unlockId) => RECIPE_CATALOG[unlockId as keyof typeof RECIPE_CATALOG]);
+      if (unlockedRecipes.length > 0) {
+        const recipesEl = doc.createElement("div");
+        recipesEl.className = "tech-card-recipes";
+        for (const recipe of unlockedRecipes) {
+          const spec = formatRecipeSpec(recipe);
+          const row = doc.createElement("div");
+          row.className = "tech-recipe-spec";
+          row.textContent = `${recipe.nameJa}: ${spec.summaryText}`;
+          recipesEl.appendChild?.(row);
+        }
+        btn.appendChild?.(recipesEl);
+      }
+
       const deliveryRows: TechCardRefs["deliveryRows"] = [];
       if (tech.requiredDeliveries) {
         const deliveriesEl = doc.createElement("div");
@@ -791,6 +925,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (techDrawerEl.style) {
       techDrawerEl.style.display = "none";
     }
+    techDrawerEl.classList?.remove?.("open");
     techDrawerEl.setAttribute?.("aria-hidden", "true");
     techToggleBtn.setAttribute?.("aria-expanded", "false");
     techToggleBtn.classList?.remove?.("active");
@@ -798,9 +933,13 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
   function closeSeedPopover(): void {
     isSeedPopoverOpen = false;
+    hideSeedConfirm();
+    seedInputDirty = false;
+    seedInput.value = String(latestWorldSeed);
     if (seedPopoverEl.style) {
       seedPopoverEl.style.display = "none";
     }
+    seedPopoverEl.classList?.remove?.("open");
     seedPopoverEl.setAttribute?.("aria-hidden", "true");
     seedToggleBtn.setAttribute?.("aria-expanded", "false");
     seedToggleBtn.classList?.remove?.("active");
@@ -811,6 +950,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (infoDrawerEl.style) {
       infoDrawerEl.style.display = "none";
     }
+    infoDrawerEl.classList?.remove?.("open");
     infoDrawerEl.setAttribute?.("aria-hidden", "true");
     infoToggleBtn.setAttribute?.("aria-expanded", "false");
     infoToggleBtn.classList?.remove?.("active");
@@ -818,9 +958,14 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
 
   function openSeedPopover(): void {
     isSeedPopoverOpen = true;
+    hideSeedConfirm();
+    if (!seedInputDirty || seedInput.value === "") {
+      seedInput.value = String(latestWorldSeed);
+    }
     if (seedPopoverEl.style) {
       seedPopoverEl.style.display = "";
     }
+    seedPopoverEl.classList?.add?.("open");
     seedPopoverEl.setAttribute?.("aria-hidden", "false");
     seedToggleBtn.setAttribute?.("aria-expanded", "true");
     if (isTechDrawerOpen) closeTechDrawer();
@@ -834,6 +979,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (savePopoverEl.style) {
       savePopoverEl.style.display = "none";
     }
+    savePopoverEl.classList?.remove?.("open");
     savePopoverEl.setAttribute?.("aria-hidden", "true");
     saveToggleBtn.setAttribute?.("aria-expanded", "false");
     saveToggleBtn.classList?.remove?.("active");
@@ -844,6 +990,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (savePopoverEl.style) {
       savePopoverEl.style.display = "";
     }
+    savePopoverEl.classList?.add?.("open");
     savePopoverEl.setAttribute?.("aria-hidden", "false");
     saveToggleBtn.setAttribute?.("aria-expanded", "true");
     if (isTechDrawerOpen) closeTechDrawer();
@@ -949,6 +1096,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (techDrawerEl.style) {
       techDrawerEl.style.display = isTechDrawerOpen ? "" : "none";
     }
+    techDrawerEl.classList?.toggle?.("open", isTechDrawerOpen);
     techDrawerEl.setAttribute?.("aria-hidden", isTechDrawerOpen ? "false" : "true");
     techToggleBtn.setAttribute?.("aria-expanded", isTechDrawerOpen ? "true" : "false");
 
@@ -972,6 +1120,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     if (infoDrawerEl.style) {
       infoDrawerEl.style.display = isInfoDrawerOpen ? "" : "none";
     }
+    infoDrawerEl.classList?.toggle?.("open", isInfoDrawerOpen);
     infoDrawerEl.setAttribute?.("aria-hidden", isInfoDrawerOpen ? "false" : "true");
     infoToggleBtn.setAttribute?.("aria-expanded", isInfoDrawerOpen ? "true" : "false");
 
@@ -1017,8 +1166,17 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     update(world: WorldState): void {
       const summary = getFactorySummary(world);
 
+      // Seed current value tracking
+      latestWorldSeed = world.seed;
+      seedCurrentEl.textContent = `現在のシード: ${world.seed}`;
+      if (!isSeedPopoverOpen && !seedInputDirty) {
+        seedInput.value = String(world.seed);
+      }
+
       // IPM / SPM & Rank
-      spmEl.textContent = `IPM:${summary.totalIpm} SPM:${summary.spm}`;
+      const spmText = `IPM:${summary.totalIpm} SPM:${summary.spm}`;
+      spmEl.textContent = spmText;
+      infoContentSpm.textContent = spmText;
       const rankLabel = `ランク:${formatRankLabel(summary.endgameRank)}`;
       rankEl.textContent = rankLabel;
       rankEl.setAttribute?.("data-rank", summary.endgameRank);
@@ -1061,6 +1219,26 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
       }
       if (summary.faultedCount > 0) {
         repairAllBtn.textContent = `一括修理 (${summary.faultedCount})`;
+        const totalCost: Partial<Record<MaterialId, number>> = {};
+        for (const b of Object.values(world.buildings)) {
+          if (!b.faulted) continue;
+          const bCost = getRepairCost(b.type);
+          for (const [mat, amt] of Object.entries(bCost)) {
+            if (typeof amt === "number" && amt > 0) {
+              const matId = mat as MaterialId;
+              totalCost[matId] = (totalCost[matId] ?? 0) + amt;
+            }
+          }
+        }
+        const costParts = Object.entries(totalCost)
+          .filter(([, amt]) => typeof amt === "number" && amt > 0)
+          .map(([mat, amt]) => `${MATERIAL_CATALOG[mat as MaterialId]?.nameJa ?? mat}×${amt}`);
+        repairAllBtn.title =
+          costParts.length > 0
+            ? `故障した施設をすべて修理 (必要資材: ${costParts.join(" ")})`
+            : "故障した施設をすべて修理";
+      } else {
+        repairAllBtn.title = "故障した施設をすべて修理";
       }
 
       // Research points

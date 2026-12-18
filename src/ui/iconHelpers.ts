@@ -6,6 +6,70 @@ import { BUILDING_CATALOG } from "../sim/catalog";
 import { drawItemSprite } from "../game/sprites/items";
 import { drawBuilding } from "../game/sprites/buildings";
 
+const SVG_NS = "http://www.w3.org/2000/svg";
+
+/**
+ * Create an SVG element safely in both real browser DOM and Node MockDocument stubs.
+ */
+export function createSvgElement(doc: Document, tag: string): SVGElement {
+  if (typeof doc.createElementNS === "function") {
+    return doc.createElementNS(SVG_NS, tag) as SVGElement;
+  }
+  return doc.createElement(tag) as unknown as SVGElement;
+}
+
+/**
+ * Create an inline SVG pause icon (replaces Unicode emoji ⏸ that renders as tofu on headless Linux).
+ */
+export function createPauseSvg(doc: Document): SVGElement {
+  const svg = createSvgElement(doc, "svg");
+  svg.setAttribute?.("viewBox", "0 0 16 16");
+  svg.setAttribute?.("width", "14");
+  svg.setAttribute?.("height", "14");
+  svg.setAttribute?.("fill", "currentColor");
+  svg.setAttribute?.("aria-hidden", "true");
+  svg.setAttribute?.("class", "ui-icon ui-icon-pause");
+
+  const leftBar = createSvgElement(doc, "rect");
+  leftBar.setAttribute?.("x", "3");
+  leftBar.setAttribute?.("y", "2.5");
+  leftBar.setAttribute?.("width", "3.5");
+  leftBar.setAttribute?.("height", "11");
+  leftBar.setAttribute?.("rx", "0.75");
+
+  const rightBar = createSvgElement(doc, "rect");
+  rightBar.setAttribute?.("x", "9.5");
+  rightBar.setAttribute?.("y", "2.5");
+  rightBar.setAttribute?.("width", "3.5");
+  rightBar.setAttribute?.("height", "11");
+  rightBar.setAttribute?.("rx", "0.75");
+
+  svg.appendChild?.(leftBar);
+  svg.appendChild?.(rightBar);
+  return svg;
+}
+
+/**
+ * Create an inline SVG wrench icon (replaces Unicode emoji 🔧 that renders as tofu on headless Linux).
+ */
+export function createWrenchSvg(doc: Document): SVGElement {
+  const svg = createSvgElement(doc, "svg");
+  svg.setAttribute?.("viewBox", "0 0 16 16");
+  svg.setAttribute?.("width", "14");
+  svg.setAttribute?.("height", "14");
+  svg.setAttribute?.("fill", "currentColor");
+  svg.setAttribute?.("aria-hidden", "true");
+  svg.setAttribute?.("class", "ui-icon ui-icon-wrench");
+
+  const path = createSvgElement(doc, "path");
+  path.setAttribute?.(
+    "d",
+    "M14.2 3.8a3.8 3.8 0 0 1-5 3.6L4.4 12.2a1.3 1.3 0 0 1-1.8-1.8l4.8-4.8a3.8 3.8 0 0 1 5-4.9L10.3 2.8l1.1 2.1 2.1 1.1 1.7-2.2z"
+  );
+  svg.appendChild?.(path);
+  return svg;
+}
+
 /**
  * Create a crisp pixel-art canvas icon for a material (default 16x16).
  */
@@ -23,7 +87,10 @@ export function createMaterialIconCanvas(
   }
 
   try {
-    const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+    const ctx =
+      typeof canvas.getContext === "function"
+        ? canvas.getContext("2d", { willReadFrequently: true })
+        : null;
     if (ctx) {
       ctx.clearRect?.(0, 0, safeSize, safeSize);
       if (safeSize !== 16) {
@@ -65,7 +132,10 @@ export function createBuildingIconCanvas(
   }
 
   try {
-    const ctx = typeof canvas.getContext === "function" ? canvas.getContext("2d") : null;
+    const ctx =
+      typeof canvas.getContext === "function"
+        ? canvas.getContext("2d", { willReadFrequently: true })
+        : null;
     if (ctx) {
       ctx.clearRect?.(0, 0, safeSize, safeSize);
       const nativeSize = buildingType === "hub" ? 128 : 64;

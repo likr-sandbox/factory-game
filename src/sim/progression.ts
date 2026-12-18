@@ -202,17 +202,17 @@ const SENSOR_MONITORED_TYPES: ReadonlySet<BuildingType> = new Set([
   "coal_generator",
 ]);
 
-// Phase 1: Manual mining/smelting/delivery (50 RP total)
+// Phase 1: Building placement/smelting/delivery (50 RP total)
 const P1: TutorialStep[] = [
-  { id: "p1_manual_mining", titleJa: "手動採掘", descriptionJa: "鉱石を採掘しましょう", phase: 1, rewardPoints: 10, check: w => hasType(w.buildings, "miner") },
-  { id: "p1_manual_smelting", titleJa: "手動製錬", descriptionJa: "溶鉱炉で鉄板を製造しましょう", phase: 1, rewardPoints: 10, check: w => hasType(w.buildings, "smelter") },
+  { id: "p1_manual_mining", titleJa: "採掘ドリルの設置", descriptionJa: "鉄鉱石の上に採掘ドリルを設置して、鉱石を自動採掘させましょう", phase: 1, rewardPoints: 10, check: w => hasType(w.buildings, "miner") },
+  { id: "p1_manual_smelting", titleJa: "溶鉱炉で製錬", descriptionJa: "溶鉱炉とベルトを設置して鉄鉱石から鉄板を製錬し、ハブへ届けましょう", phase: 1, rewardPoints: 10, check: w => hasType(w.buildings, "smelter") },
   { id: "p1_first_delivery", titleJa: "最初の納品", descriptionJa: "鉄板を 10 個ハブに納品しましょう", phase: 1, rewardPoints: 15, check: w => (w.delivered?.iron_plate ?? 0) >= 10 },
   { id: "p1_copper_delivery", titleJa: "銅の納品", descriptionJa: "銅板を 10 個ハブに納品しましょう", phase: 1, rewardPoints: 15, check: w => (w.delivered?.copper_plate ?? 0) >= 10 },
 ];
 
 // Phase 2: Dual-route line building, parallelization, logistics/power (90 RP total)
 const P2: TutorialStep[] = [
-  { id: "p2_batch_building", titleJa: "バッチ建設", descriptionJa: "WebMCP構築操作または採掘ドリル 4・溶鉱炉 2・分配機 1 を設置しましょう", phase: 2, rewardPoints: 30,
+  { id: "p2_batch_building", titleJa: "ラインの拡張", descriptionJa: "採掘ドリル 4・溶鉱炉 2・分配機 1 を設置しましょう（WebMCP一括建設も利用可能）", phase: 2, rewardPoints: 30,
     check: w => (w.webmcpActionCount ?? 0) >= 1 || (countType(w.buildings, "miner") >= 4 && countType(w.buildings, "smelter") >= 2 && countType(w.buildings, "splitter") >= 1) },
   { id: "p2_parallelization", titleJa: "並列化", descriptionJa: "鉄板 50 個と銅板 50 個を納品しましょう", phase: 2, rewardPoints: 30, check: w => (w.delivered?.iron_plate ?? 0) >= 50 && (w.delivered?.copper_plate ?? 0) >= 50 },
   { id: "p2_underground_belt", titleJa: "交差ブリッジ・発電", descriptionJa: "交差ブリッジまたは石炭火力発電所を設置しましょう", phase: 2, rewardPoints: 30, check: w => hasType(w.buildings, "underground_belt") || hasType(w.buildings, "coal_generator") },

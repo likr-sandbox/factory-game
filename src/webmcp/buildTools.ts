@@ -13,6 +13,7 @@ import type {
   Tile,
   BuildingState,
   EndlessResearchState,
+  RepairAllChanges,
 } from "../sim/types";
 import type { MutateToolName } from "./types";
 import {
@@ -333,12 +334,25 @@ export function createBuildToolHandlers(
     const world = getWorld();
     const result = repairAllBuildings(world);
 
-    const repairedCount =
+    const changes =
       result.success && result.changes && typeof result.changes === "object"
-        ? ((result.changes as { repairedCount?: number }).repairedCount ?? 0)
-        : 0;
+        ? (result.changes as RepairAllChanges)
+        : { repairedCount: 0, skippedCount: 0, costSpent: {} };
 
-    if (result.success && repairedCount > 0) {
+    if (changes.repairedCount === 0 && changes.skippedCount > 0) {
+      return {
+        success: false,
+        error: {
+          code: "INSUFFICIENT_RESOURCES",
+          message: "Insufficient stockpile to repair faulted buildings",
+          details: changes,
+        },
+        worldTick: world.tick,
+        changes,
+      } as ActionResult;
+    }
+
+    if (result.success && changes.repairedCount > 0) {
       world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
       onWorldMutated?.();
     }

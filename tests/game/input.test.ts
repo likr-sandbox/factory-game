@@ -498,6 +498,38 @@ describe("canPlaceBuildingAt", () => {
       expect(getPlacementStatus(world, s, 10, 10).status).toBe("invalid");
     });
 
+    it("should deduct getRepairCost from refund when replacing a faulted building in getPlacementStatus", () => {
+      world = createWorld(42);
+      world.tiles[10]![10]!.terrain = "grass";
+      world.tiles[10]![10]!.deposit = null;
+      const beltRes = placeBuilding(world, { x: 10, y: 10, type: "belt", direction: "E" });
+      expect(beltRes.success).toBe(true);
+      const belt = world.buildings[world.tiles[10]![10]!.buildingId!]!;
+
+      // Smelter costs { iron_plate: 8 }; non-faulted belt refunds { iron_plate: 1 } -> net { iron_plate: 7 }
+      world.stockpile = { iron_plate: 7 };
+      const s = createInputState();
+      s.mode = "place";
+      s.selectedBuilding = "smelter";
+      expect(getPlacementStatus(world, s, 10, 10).status).toBe("replace");
+
+      // When belt is faulted, repair deduction (1 iron_plate) reduces refund to 0 -> net { iron_plate: 8 }
+      belt.faulted = true;
+      const faultedStatus = getPlacementStatus(world, s, 10, 10);
+      expect(faultedStatus.status).toBe("invalid");
+      expect(faultedStatus.error?.code).toBe("INSUFFICIENT_RESOURCES");
+      expect(faultedStatus.error?.details).toEqual({
+        type: "smelter",
+        missing: { iron_plate: 1 },
+      });
+      // Matches placeBuilding failure
+      expect(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "E", recipeId: "iron_plate" }).success).toBe(false);
+
+      // With 8 iron_plate, replacement becomes valid again
+      world.stockpile.iron_plate = 8;
+      expect(getPlacementStatus(world, s, 10, 10).status).toBe("replace");
+    });
+
     it("should allow smart replacement from belt to machine and report status 'replace'", () => {
       world = createWorld(42);
       const ps = createInputState(); ps.mode = "place"; ps.selectedBuilding = "belt";
@@ -948,6 +980,49 @@ describe("computeBeltPreviewPath", () => {
       expect(s.selectedBuilding).toBe("smelter");
       expect(s.direction).toBe("W");
       expect(s.selectedRecipe).toBe("copper_plate");
+    });
+
+    it("computeBeltPreviewPath computes L-corner directions and auto-rotates multi-tile terminal toward adjacent consumer while preserving 1-tile direction", () => {
+      const s = createInputState();
+      s.direction = "N";
+      s.cornerFirst = "x";
+
+      // Clear grass area and place a smelter at (12, 13) facing E (accepts from N at (12, 12) moving S)
+      for (let y = 10; y <= 14; y++) {
+        for (let x = 10; x <= 14; x++) {
+          world.tiles[y]![x]!.terrain = "grass";
+          world.tiles[y]![x]!.deposit = null;
+        }
+      }
+      expect(
+        placeBuilding(world, {
+          x: 12,
+          y: 13,
+          type: "smelter",
+          direction: "E",
+          recipeId: "iron_plate",
+        }).success
+      ).toBe(true);
+
+      // Multi-tile path from (10, 12) -> (12, 12): segment goes E, smelter at (12, 13) triggers terminal auto-rotation to S
+      const multi = computeBeltPreviewPath(world, 10, 12, 12, 12, s);
+      expect(multi.valid).toBe(true);
+      expect(multi.path.map((t) => t.direction)).toEqual(["E", "E", "S"]);
+
+      // L-path from (10, 10) -> (12, 12) with cornerFirst="x": horizontal E then vertical S
+      const lPath = computeBeltPreviewPath(world, 10, 10, 12, 12, s);
+      expect(lPath.path.map((t) => `${t.x},${t.y}:${t.direction}`)).toEqual([
+        "10,10:E",
+        "11,10:E",
+        "12,10:S",
+        "12,11:S",
+        "12,12:S",
+      ]);
+
+      // 1-tile path preserves state.direction ("N") even adjacent to smelter
+      const single = computeBeltPreviewPath(world, 12, 12, 12, 12, s);
+      expect(single.path).toHaveLength(1);
+      expect(single.path[0]!.direction).toBe("N");
     });
   });
 });
