@@ -11,13 +11,31 @@ import type {
   SensorEventType,
 } from "./types";
 import { directionDelta, inBounds, getTile, nextRandom } from "./world";
-import { MAX_OUTPUT_BUFFER, BELT_MOVE_INTERVAL, BELT_CAPACITY, UNDERGROUND_RANGE, RECIPE_CATALOG } from "./catalog";
+import {
+  MAX_OUTPUT_BUFFER,
+  OVERLOAD_THRESHOLD,
+  MAX_UNDERGROUND_TRANSIT,
+  RECIPE_CATALOG,
+  getBeltMoveInterval,
+  getBeltCapacity,
+  getUndergroundRange,
+  getUndergroundTransitCapacity,
+  getUndergroundTransitTicks,
+} from "./catalog";
 import { canAcceptItem, canAcceptBeltItem, canAcceptFromDirection, addItemToBuilding, addToBuffer, countBufferItems, transferItem } from "./buffers";
 import { SENSOR_MIN_POWER_RATIO } from "./power";
 import { getCraftingSpeedMultiplier } from "./progression";
 import { TICKS_PER_SECOND } from "./constants";
+import {
+  countActiveMinerDeposits,
+  getBuildingFrontOutputPorts,
+  getFootprintTiles,
+  getVariantDef,
+  getVariantSpeedMultiplier,
+  normalizeVariantId,
+} from "./variants";
 
-export const OVERLOAD_THRESHOLD = 7200; // 120s at 60 TPS
+export { OVERLOAD_THRESHOLD, MAX_UNDERGROUND_TRANSIT };
 export const HIGH_LOAD_WARNING_RATIO = 0.6;
 export const SENSOR_HIGH_LOAD_ALERT_RATIO = 0.65;
 export const SENSOR_NORMAL_CLAMP_RATIO = 0.55;
@@ -36,7 +54,6 @@ export const HIGH_LOAD_RECIPES: ReadonlySet<RecipeId> = new Set([
 ]);
 export const JAM_ALERT_THRESHOLD = 180; // 3s at 60 TPS
 export const RECYCLER_CRAFT_TICKS = 30;
-export const MAX_UNDERGROUND_TRANSIT = 4;
 export { SENSOR_MIN_POWER_RATIO } from "./power";
 const RECYCLABLE_MATERIALS: MaterialId[] = ["slag"];
 const HARMLESS_DISPOSAL_MATERIALS: MaterialId[] = ["slag"];
@@ -58,16 +75,16 @@ function isActiveMachine(type: BuildingType): boolean {
   return ACTIVE_MACHINES.includes(type);
 }
 
-/** Check if the tile in the building's facing direction is inBounds and holds a valid building. */
+/** Check if any front output tile of the building is inBounds and holds a valid building. */
 function hasConnectedOutput(world: WorldState, building: BuildingState): boolean {
-  const { dx, dy } = directionDelta(building.direction);
-  const targetX = building.x + dx, targetY = building.y + dy;
-  if (!inBounds(world, targetX, targetY)) return false;
-
-  const targetTile = getTile(world, targetX, targetY);
-  if (!targetTile?.buildingId) return false;
-
-  return Boolean(world.buildings[targetTile.buildingId]);
+  for (const port of getBuildingFrontOutputPorts(building)) {
+    if (!inBounds(world, port.targetX, port.targetY)) continue;
+    const targetTile = getTile(world, port.targetX, port.targetY);
+    if (targetTile?.buildingId && world.buildings[targetTile.buildingId]) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isPassiveLogistics(type: BuildingType): boolean {
@@ -176,8 +193,10 @@ export function findUndergroundPairs(world: WorldState): Map<string, Underground
   for (const building of undergroundBelts) {
     if ((building.undergroundMode ?? "in") !== "in") continue;
 
+    const inVariant = normalizeVariantId(building.variantId);
     const { dx, dy } = directionDelta(building.direction);
-    for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
+    const range = getUndergroundRange(building);
+    for (let step = 1; step <= range; step++) {
       const nx = building.x + dx * step;
       const ny = building.y + dy * step;
       if (!inBounds(world, nx, ny)) break;
@@ -188,7 +207,11 @@ export function findUndergroundPairs(world: WorldState): Map<string, Underground
       const target = world.buildings[targetTile.buildingId];
       if (!target) continue;
 
-      if (target.type !== "underground_belt" || target.direction !== building.direction) {
+      if (
+        target.type !== "underground_belt" ||
+        target.direction !== building.direction ||
+        normalizeVariantId(target.variantId) !== inVariant
+      ) {
         continue;
       }
 
@@ -198,7 +221,7 @@ export function findUndergroundPairs(world: WorldState): Map<string, Underground
         break;
       }
 
-      // Same-direction "in" or already-claimed "out": stop immediately to prevent chaining
+      // Same-direction, same-variant "in" or already-claimed "out": stop immediately to prevent chaining
       break;
     }
   }
@@ -212,11 +235,14 @@ export function stepUndergroundOut(
   exit: BuildingState,
   pairedIn: BuildingState | undefined
 ): void {
+  const exitCapacity = getBeltCapacity(exit);
+  const moveInterval = getBeltMoveInterval(exit);
+
   const pullReadyFromTunnel = (): void => {
     while (
       pairedIn &&
       (pairedIn.undergroundTransit?.length ?? 0) > 0 &&
-      exit.beltItems.length < BELT_CAPACITY &&
+      exit.beltItems.length < exitCapacity &&
       pairedIn.undergroundTransit![0]!.readyAtTick <= world.tick
     ) {
       const transit = pairedIn.undergroundTransit!.shift()!;
@@ -228,10 +254,10 @@ export function stepUndergroundOut(
   // 1. Pull items completing tunnel transit on world.tick so they are immediately available on exit
   pullReadyFromTunnel();
 
-  // 2. Forward front item at 6.0/s pacing if forward tile can accept
+  // 2. Forward front item at belt moveInterval pacing if forward tile can accept
   if (
     exit.beltItems.length > 0 &&
-    world.tick - (exit.lastSentTick ?? -BELT_MOVE_INTERVAL) >= BELT_MOVE_INTERVAL
+    world.tick - (exit.lastSentTick ?? -moveInterval) >= moveInterval
   ) {
     const item = exit.beltItems[0]!;
     const { dx, dy } = directionDelta(exit.direction);
@@ -262,14 +288,17 @@ export function stepUndergroundIn(
 ): void {
   if (!pair) return;
 
+  const moveInterval = getBeltMoveInterval(inBelt);
+  const transitCapacity = getUndergroundTransitCapacity(inBelt);
+
   inBelt.undergroundTransit ??= [];
   if (
     inBelt.beltItems.length > 0 &&
-    inBelt.undergroundTransit.length < MAX_UNDERGROUND_TRANSIT &&
-    world.tick - (inBelt.lastSentTick ?? -BELT_MOVE_INTERVAL) >= BELT_MOVE_INTERVAL
+    inBelt.undergroundTransit.length < transitCapacity &&
+    world.tick - (inBelt.lastSentTick ?? -moveInterval) >= moveInterval
   ) {
     const item = inBelt.beltItems.shift()!;
-    const transitTicks = Math.max(BELT_MOVE_INTERVAL, pair.step * 5);
+    const transitTicks = getUndergroundTransitTicks(inBelt, pair.step);
     inBelt.undergroundTransit.push({
       material: item.material,
       readyAtTick: world.tick + transitTicks,
@@ -330,11 +359,12 @@ export function processRecyclers(world: WorldState): void {
     // Only craft if input has slag and output buffer has space
     const hasSlag = (building.inputBuffer.slag || 0) >= 1;
     const outputSpace = MAX_OUTPUT_BUFFER - countBufferItems(building.outputBuffer);
-    
+    const speedMult = getVariantSpeedMultiplier(building);
+
     if (hasSlag && outputSpace > 0) {
       // Advance craft progress
       building.idleTicks = 0;
-      building.craftProgress += craftSpeed;
+      building.craftProgress += craftSpeed * speedMult;
 
       while (building.craftProgress >= RECYCLER_CRAFT_TICKS) {
         if ((building.inputBuffer.slag || 0) < 1 || countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) {
@@ -346,6 +376,16 @@ export function processRecyclers(world: WorldState): void {
         building.inputBuffer.slag = (building.inputBuffer.slag || 0) - 1;
         addToBuffer(building.outputBuffer, "silica_sand", 1);
         world.recycledSlagTotal = (world.recycledSlagTotal ?? 0) + 1;
+
+        if (building.variantId === "refining_separator") {
+          const nextCount = (building.recycleExtractCounter ?? 0) + 1;
+          building.recycleExtractCounter = nextCount;
+          if (nextCount % 4 === 0) {
+            world.stockpile ??= {};
+            const bonusMat: MaterialId = nextCount % 8 === 0 ? "copper_plate" : "iron_plate";
+            world.stockpile[bonusMat] = (world.stockpile[bonusMat] ?? 0) + 1;
+          }
+        }
       }
     } else {
       if (outputSpace > 0 && !hasSlag) {
@@ -394,32 +434,84 @@ function hasRecipeInputs(building: BuildingState, recipeId: RecipeId): boolean {
   return true;
 }
 
-function isActiveHighLoadCraft(world: WorldState, building: BuildingState): boolean {
-  return (
-    (building.type === "smelter" || building.type === "assembler") &&
-    building.recipeId !== undefined &&
-    HIGH_LOAD_RECIPES.has(building.recipeId) &&
-    (world.power?.powerRatio ?? 1) > 0 &&
-    building.idleTicks === 0 &&
-    (building.craftProgress > 0 || hasRecipeInputs(building, building.recipeId))
-  );
+interface ActiveThermalConfig {
+  heats: boolean;
+  heatMultiplier: number;
+  selfCoolingClampRatio?: number;
 }
 
-/** Check if a building is within the 3x3 Chebyshev neighborhood of a powered, non-faulted sensor. */
-export function isSensorProtected(world: WorldState, building: BuildingState): boolean {
-  if ((world.power?.powerRatio ?? 1) < SENSOR_MIN_POWER_RATIO) {
-    return false;
-  }
-  for (const candidate of Object.values(world.buildings)) {
-    if (
-      candidate.type === "sensor" &&
-      !candidate.faulted &&
-      Math.max(Math.abs(candidate.x - building.x), Math.abs(candidate.y - building.y)) <= 1
-    ) {
-      return true;
+function getActiveThermalConfig(
+  world: WorldState,
+  building: BuildingState
+): ActiveThermalConfig {
+  if (building.type === "miner") {
+    const def = getVariantDef("miner", building.variantId);
+    if ((def.heatPerTick ?? 0) > 0 && building.idleTicks === 0 && countActiveMinerDeposits(world, building) > 0) {
+      return {
+        heats: true,
+        heatMultiplier: (def.heatPerTick ?? 0.25) / 0.25,
+      };
     }
+    return { heats: false, heatMultiplier: 0 };
   }
-  return false;
+
+  if (building.type === "smelter" || building.type === "assembler") {
+    if (
+      building.recipeId === undefined ||
+      (world.power?.powerRatio ?? 1) <= 0 ||
+      building.idleTicks !== 0 ||
+      (building.craftProgress <= 0 && !hasRecipeInputs(building, building.recipeId))
+    ) {
+      return { heats: false, heatMultiplier: 0 };
+    }
+    const def = getVariantDef(building.type, building.variantId);
+    const isHighLoad = HIGH_LOAD_RECIPES.has(building.recipeId);
+    const heats = isHighLoad || def.heatAllRecipes === true;
+    return {
+      heats,
+      heatMultiplier: def.heatMultiplier ?? 1.0,
+      selfCoolingClampRatio: def.selfCoolingClampRatio,
+    };
+  }
+
+  return { heats: false, heatMultiplier: 0 };
+}
+
+export type SensorProtectionMode = "standard" | "wide_radar" | "none";
+
+export function getSensorProtectionMode(
+  world: WorldState,
+  building: BuildingState
+): SensorProtectionMode {
+  if ((world.power?.powerRatio ?? 1) < SENSOR_MIN_POWER_RATIO) {
+    return "none";
+  }
+  const footprintTiles = getFootprintTiles(
+    building.x,
+    building.y,
+    building.type,
+    building.variantId
+  );
+  let hasWideRadar = false;
+  for (const candidate of Object.values(world.buildings)) {
+    if (candidate.type !== "sensor" || candidate.faulted) continue;
+    const isWide = candidate.variantId === "wide_radar";
+    const range = isWide ? 2 : 1;
+    const covers = footprintTiles.some(
+      (ft) => Math.max(Math.abs(candidate.x - ft.x), Math.abs(candidate.y - ft.y)) <= range
+    );
+    if (!covers) continue;
+    if (!isWide) {
+      return "standard";
+    }
+    hasWideRadar = true;
+  }
+  return hasWideRadar ? "wide_radar" : "none";
+}
+
+/** Check if any occupied tile of a building is within a powered, non-faulted sensor's range. */
+export function isSensorProtected(world: WorldState, building: BuildingState): boolean {
+  return getSensorProtectionMode(world, building) !== "none";
 }
 
 export interface SensorAlert {
@@ -506,8 +598,9 @@ export function collectSensorAlerts(world: WorldState): SensorAlert[] {
   };
 
   for (const sensor of sensors) {
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
+    const range = sensor.variantId === "wide_radar" ? 2 : 1;
+    for (let dy = -range; dy <= range; dy++) {
+      for (let dx = -range; dx <= range; dx++) {
         if (dx === 0 && dy === 0) continue;
         const adjX = sensor.x + dx;
         const adjY = sensor.y + dy;
@@ -546,10 +639,19 @@ export function collectSensorAlerts(world: WorldState): SensorAlert[] {
           );
         }
         if (adjBuilding.type === "miner") {
-          const tile = getTile(world, adjBuilding.x, adjBuilding.y);
-          const deposit = tile?.deposit;
-          if (deposit) {
-            if (deposit.remaining <= 0) {
+          let hasDeposit = false;
+          let totalRemaining = 0;
+          let totalInitial = 0;
+          for (const ft of getFootprintTiles(adjBuilding.x, adjBuilding.y, adjBuilding.type, adjBuilding.variantId)) {
+            const fTile = getTile(world, ft.x, ft.y);
+            if (fTile?.deposit) {
+              hasDeposit = true;
+              totalRemaining += fTile.deposit.remaining;
+              totalInitial += fTile.deposit.initialAmount;
+            }
+          }
+          if (hasDeposit) {
+            if (totalRemaining <= 0) {
               emitAlert(
                 sensor.id,
                 adjBuilding.id,
@@ -557,8 +659,8 @@ export function collectSensorAlerts(world: WorldState): SensorAlert[] {
                 `Miner ${adjBuilding.id} depleted`
               );
             } else if (
-              deposit.initialAmount > 0 &&
-              deposit.remaining / deposit.initialAmount < SENSOR_LOW_DEPOSIT_RATIO
+              totalInitial > 0 &&
+              totalRemaining / totalInitial < SENSOR_LOW_DEPOSIT_RATIO
             ) {
               emitAlert(
                 sensor.id,
@@ -595,31 +697,33 @@ export function updateReliabilityAndOverload(world: WorldState): void {
       }
     }
     
-    // Check if belt/underground_belt item at front is stagnant without false-flagging 9-tick send cooldowns
+    // Check if belt/underground_belt item at front is stagnant without false-flagging send cooldowns
+    const moveInterval = getBeltMoveInterval(building);
+    const transitCapacity = getUndergroundTransitCapacity(building);
     const sendCooldownElapsed =
-      (world.tick - (building.lastSentTick ?? -BELT_MOVE_INTERVAL)) >= BELT_MOVE_INTERVAL;
+      (world.tick - (building.lastSentTick ?? -moveInterval)) >= moveInterval;
 
     let isFirstItemStagnant = false;
     if (building.type === "underground_belt") {
       if (building.undergroundMode === "out") {
         isFirstItemStagnant =
           building.beltItems.length > 0 &&
-          (world.tick - building.beltItems[0]!.movedAtTick) >= BELT_MOVE_INTERVAL &&
+          (world.tick - building.beltItems[0]!.movedAtTick) >= moveInterval &&
           sendCooldownElapsed;
       } else {
         const entryStagnant =
           building.beltItems.length > 0 &&
-          (world.tick - building.beltItems[0]!.movedAtTick) >= BELT_MOVE_INTERVAL &&
+          (world.tick - building.beltItems[0]!.movedAtTick) >= moveInterval &&
           sendCooldownElapsed;
         const transitStagnant =
-          (building.undergroundTransit?.length ?? 0) >= MAX_UNDERGROUND_TRANSIT &&
+          (building.undergroundTransit?.length ?? 0) >= transitCapacity &&
           building.undergroundTransit![0]!.readyAtTick <= world.tick;
         isFirstItemStagnant = entryStagnant || transitStagnant;
       }
     } else {
       isFirstItemStagnant =
         building.beltItems.length > 0 &&
-        (world.tick - building.beltItems[0]!.movedAtTick) >= BELT_MOVE_INTERVAL &&
+        (world.tick - building.beltItems[0]!.movedAtTick) >= moveInterval &&
         sendCooldownElapsed;
     }
     
@@ -639,22 +743,36 @@ export function updateReliabilityAndOverload(world: WorldState): void {
     if (isActiveMachine(building.type)) {
       if (!building.faulted) {
         const connected = hasConnectedOutput(world, building);
-        const sensorProtected = isSensorProtected(world, building);
+        const thermal = getActiveThermalConfig(world, building);
 
-        if (!isBlocked && isActiveHighLoadCraft(world, building)) {
-          // Actively Operating a High-Load Recipe
-          if (sensorProtected) {
-            const clampLimit = OVERLOAD_THRESHOLD * SENSOR_NORMAL_CLAMP_RATIO;
+        if (!isBlocked && thermal.heats) {
+          const protectionMode = getSensorProtectionMode(world, building);
+          const baseHeat = 0.25 * thermal.heatMultiplier;
+          const heatRate =
+            protectionMode === "standard"
+              ? baseHeat * 0.5
+              : protectionMode === "wide_radar"
+                ? baseHeat * 0.8
+                : baseHeat;
+          const clampRatio =
+            protectionMode === "standard"
+              ? thermal.selfCoolingClampRatio !== undefined
+                ? Math.min(SENSOR_NORMAL_CLAMP_RATIO, thermal.selfCoolingClampRatio)
+                : SENSOR_NORMAL_CLAMP_RATIO
+              : thermal.selfCoolingClampRatio;
+
+          if (clampRatio !== undefined) {
+            const clampLimit = OVERLOAD_THRESHOLD * clampRatio;
             if (building.load < clampLimit) {
-              building.load = Math.min(clampLimit, building.load + 0.125);
+              building.load = Math.min(clampLimit, building.load + heatRate);
             } else if (building.load > clampLimit) {
               building.load = Math.max(clampLimit, building.load - 3.0);
             }
           } else {
-            building.load += 0.25;
+            building.load += heatRate;
           }
         } else {
-          // Cooling (Miner, basic recipe, recycler, idle/missing inputs, blocked output, or unconnected output)
+          // Cooling (Miner without heat, basic recipe on standard, recycler, idle/missing inputs, blocked output, or unconnected output)
           const coolRate = connected && !isBlocked ? 3.0 : 4.0;
           if (building.load > 0) {
             building.load = Math.max(0, building.load - coolRate);

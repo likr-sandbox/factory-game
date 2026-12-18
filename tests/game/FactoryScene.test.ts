@@ -2,52 +2,64 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { WorldState, BuildingState, ResourceDeposit, BuildingType, Direction } from "../../src/sim/types";
 import { FactoryScene, ZOOM_MIN, ZOOM_MAX, isTouchPointer } from "../../src/game/FactoryScene";
-import { tileToScreen, getHubDepth, getFloorLogisticsDepth, getItemDepth, ISO_WORLD_WIDTH, ISO_WORLD_HEIGHT, DIORAMA_DEPTH } from "../../src/game/iso";
+import { tileToScreen, getHubDepth, getBuildingDepth, getMultiTileBuildingDepth, getFloorLogisticsDepth, getItemDepth, ISO_WORLD_WIDTH, ISO_WORLD_HEIGHT, DIORAMA_DEPTH } from "../../src/game/iso";
 import { BELT_ITEM_SCALE, BELT_SURFACE_Z } from "../../src/game/statusRenderer";
+import { OVERLOAD_THRESHOLD } from "../../src/sim/reliability";
 import { playSfx, isMuted, setMuted, toggleMute, EFFECT_COOLDOWN_MS } from "../../src/game/audio";
-import { PlacementGhost } from "../../src/game/overlays";
+import { PlacementGhost, ModeOverlay, analyzeUndergroundGhostLink } from "../../src/game/overlays";
 import { Scene } from "phaser";
 
+// Shared lightweight no-op canvas context for procedural texture generation in tests (prevents OOM from 753 × N vi.fn() allocations)
+const noop = () => {};
+const measureTextNoop = () => ({ width: 0 });
+const emptyImageData = { data: new Uint8ClampedArray(0) };
+const getImageDataNoop = () => emptyImageData;
+function createNoopCanvasContext(width: number, height: number) {
+  return {
+    fillStyle: "",
+    strokeStyle: "",
+    lineWidth: 1,
+    lineCap: "butt",
+    font: "",
+    fillRect: noop,
+    fillCircle: noop,
+    beginPath: noop,
+    moveTo: noop,
+    lineTo: noop,
+    closePath: noop,
+    stroke: noop,
+    fill: noop,
+    arc: noop,
+    rect: noop,
+    quadraticCurveTo: noop,
+    bezierCurveTo: noop,
+    ellipse: noop,
+    strokeRect: noop,
+    fillText: noop,
+    clearRect: noop,
+    measureText: measureTextNoop,
+    save: noop,
+    restore: noop,
+    translate: noop,
+    rotate: noop,
+    scale: noop,
+    setTransform: noop,
+    transform: noop,
+    clip: noop,
+    drawImage: noop,
+    getImageData: getImageDataNoop,
+    putImageData: noop,
+    canvas: { width, height },
+  };
+}
+
 // Mock document.createElement for offscreen canvas usage
+const sharedOffscreenCtx = createNoopCanvasContext(32, 32);
 vi.stubGlobal("document", {
-  createElement: vi.fn().mockReturnValue({
+  createElement: () => ({
     width: 32,
     height: 32,
-    getContext: vi.fn().mockReturnValue({
-      fillStyle: "",
-      strokeStyle: "",
-      lineWidth: 1,
-      font: "",
-      fillRect: vi.fn(),
-      fillCircle: vi.fn(),
-      beginPath: vi.fn(),
-      moveTo: vi.fn(),
-      lineTo: vi.fn(),
-      closePath: vi.fn(),
-      stroke: vi.fn(),
-      fill: vi.fn(),
-      arc: vi.fn(),
-      rect: vi.fn(),
-      quadraticCurveTo: vi.fn(),
-      bezierCurveTo: vi.fn(),
-      ellipse: vi.fn(),
-      strokeRect: vi.fn(),
-      fillText: vi.fn(),
-      clearRect: vi.fn(),
-      measureText: vi.fn().mockReturnValue({ width: 0 }),
-      save: vi.fn(),
-      restore: vi.fn(),
-      translate: vi.fn(),
-      rotate: vi.fn(),
-      scale: vi.fn(),
-      setTransform: vi.fn(),
-      transform: vi.fn(),
-      clip: vi.fn(),
-      drawImage: vi.fn(),
-      getImageData: vi.fn().mockReturnValue({ data: new Uint8ClampedArray(4 * 32 * 32) }),
-      putImageData: vi.fn(),
-      canvas: { width: 32, height: 32 },
-    }),
+    getContext: () => sharedOffscreenCtx,
   }),
 });
 
@@ -108,54 +120,19 @@ vi.mock("phaser", () => {
       },
     };
     textures = {
-      createCanvas: vi.fn().mockImplementation(function(key: string, width: number, height: number) {
-        // Return a canvas mock where context.canvas references back to this object
-        const canvasMock = {
+      createCanvas: (_key: string, width: number, height: number) => {
+        const ctx = createNoopCanvasContext(width, height);
+        return {
           width,
           height,
-          getContext: () => ({
-            fillStyle: "",
-            strokeStyle: "",
-            lineWidth: 1,
-            font: "",
-            fillRect: vi.fn(),
-            fillCircle: vi.fn(),
-            beginPath: vi.fn(),
-            moveTo: vi.fn(),
-            lineTo: vi.fn(),
-            closePath: vi.fn(),
-            stroke: vi.fn(),
-            fill: vi.fn(),
-            arc: vi.fn(),
-            rect: vi.fn(),
-            quadraticCurveTo: vi.fn(),
-            bezierCurveTo: vi.fn(),
-            ellipse: vi.fn(),
-            strokeRect: vi.fn(),
-            fillText: vi.fn(),
-            clearRect: vi.fn(),
-            measureText: vi.fn().mockReturnValue({ width: 0 }),
-            save: vi.fn(),
-            restore: vi.fn(),
-            translate: vi.fn(),
-            rotate: vi.fn(),
-            scale: vi.fn(),
-            setTransform: vi.fn(),
-            transform: vi.fn(),
-            clip: vi.fn(),
-            drawImage: vi.fn(),
-            getImageData: vi.fn().mockReturnValue({ data: new Uint8ClampedArray(4 * 32 * 32) }),
-            putImageData: vi.fn(),
-            canvas: { width, height },
-          }),
-          refresh: vi.fn(),
+          getContext: () => ctx,
+          refresh: noop,
         };
-        return canvasMock;
-      }),
+      },
     };
     add = {
       sprite: vi.fn().mockReturnValue(mockSprite),
-      image: vi.fn().mockReturnValue({ setDepth: vi.fn(), setOrigin: vi.fn(), destroy: vi.fn() }),
+      image: vi.fn().mockReturnValue({ setDepth: vi.fn(), setOrigin: vi.fn(), setTexture: vi.fn(), destroy: vi.fn() }),
       graphics: vi.fn().mockReturnValue(mockGraphics),
     };
     events = {
@@ -2679,5 +2656,648 @@ describe("QA 1.8 & 2.7.1 FactoryScene keydown-I, tileHover, and getTileViewportP
     });
 
     expect(scene.getTileViewportPosition(NaN, 10)).toBeNull();
+  });
+});
+
+describe("P0-B Render Hotpath Optimizations (depositCoords, setTexture dirty check, item_shadow Sprite, unified holograms)", () => {
+  it("populates depositCoords in renderTerrainTilemap and avoids full-grid tile scans in syncWorld", () => {
+    const scene = new FactoryScene();
+    const tiles = Array.from({ length: 16 }, (_, y) =>
+      Array.from({ length: 16 }, (_, x) => ({
+        x,
+        y,
+        terrain: "grass" as const,
+        deposit:
+          x === 3 && y === 4
+            ? ({ material: "iron_ore" as const, remaining: 500, initialAmount: 1000 })
+            : null,
+        buildingId: null as string | null,
+      }))
+    );
+    const world = createMockWorld({ width: 16, height: 16, tiles });
+    scene.setContext(world, createInputState());
+    scene.renderTerrainTilemap();
+
+    expect((scene as any).depositCoords).toEqual([{ x: 3, y: 4 }]);
+
+    // Spy on non-deposit tile row access to prove syncWorld only visits cached depositCoords
+    const row0Spy = vi.fn(() => tiles[0]);
+    Object.defineProperty(world.tiles, 0, { get: row0Spy, configurable: true });
+    scene.syncWorld(world);
+    expect(row0Spy).not.toHaveBeenCalled();
+
+    // Updating the cached deposit to depleted works via depositCoords
+    tiles[4]![3]!.deposit!.remaining = 0;
+    scene.syncWorld(world);
+    expect((scene as any).depletedOverlays.has("depleted_3_4")).toBe(true);
+  });
+
+  it("only calls setTexture when texture key changes for buildings/items and cleans up key maps on destroy", () => {
+    const scene = new FactoryScene();
+    const b1 = createMockBuilding({
+      id: "b1",
+      type: "belt",
+      x: 5,
+      y: 5,
+      direction: "E",
+      beltItems: [{ material: "iron_ore", movedAtTick: 0 }],
+    });
+    const world = createMockWorld({ tick: 0, buildings: { b1 } });
+    scene.syncWorld(world);
+
+    expect((scene as any).buildingTextureKeys.get("b1")).toBe("belt_E_0_ok");
+    expect((scene as any).itemTextureKeys.get("b1_item_0")).toBe("item_iron_ore");
+    expect((scene as any).itemShadows.has("b1_item_0")).toBe(true);
+
+    vi.mocked(mockSprite.setTexture).mockClear();
+    // Same tick -> same building frame & same item material -> ZERO setTexture calls
+    scene.syncWorld(world);
+    expect(mockSprite.setTexture).not.toHaveBeenCalled();
+
+    // Remove item & building -> cleans up texture key maps and item shadow
+    const emptyWorld = createMockWorld({ tick: 0, buildings: {} });
+    scene.syncWorld(emptyWorld);
+    expect((scene as any).buildingTextureKeys.has("b1")).toBe(false);
+    expect((scene as any).itemTextureKeys.has("b1_item_0")).toBe(false);
+    expect((scene as any).itemShadows.size).toBe(0);
+  });
+
+  it("avoids duplicate renderHolograms/updateHighlight calls per frame when update() loop is active", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({ tick: 0, buildings: {} });
+    scene.setContext(world, createInputState());
+    scene.create();
+
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(5000);
+
+    const renderHolosSpy = vi.spyOn(scene.getPlacementEffects(), "renderHolograms");
+    const updateHighlightSpy = vi.spyOn(scene.getModeOverlay()!, "updateHighlight");
+
+    // Frame 1: update() runs at t=5000, then syncWorld() runs at t=5004 -> no duplicate render
+    scene.update(0, 16.67);
+    nowSpy.mockReturnValue(5004);
+    scene.syncWorld(world);
+    expect(renderHolosSpy).toHaveBeenCalledTimes(1);
+    expect(updateHighlightSpy).toHaveBeenCalledTimes(1);
+
+    // Frame 2: update() at t=5016, syncWorld() at t=5020 -> still 1 call per frame
+    nowSpy.mockReturnValue(5016);
+    scene.update(0, 16.67);
+    nowSpy.mockReturnValue(5020);
+    scene.syncWorld(world);
+    expect(renderHolosSpy).toHaveBeenCalledTimes(2);
+    expect(updateHighlightSpy).toHaveBeenCalledTimes(2);
+
+    // Standalone syncWorld() after >100ms without update() falls back cleanly
+    nowSpy.mockReturnValue(5500);
+    scene.syncWorld(world);
+    expect(renderHolosSpy).toHaveBeenCalledTimes(3);
+    expect(updateHighlightSpy).toHaveBeenCalledTimes(3);
+
+    nowSpy.mockRestore();
+  });
+});
+
+describe("P3-B 2x2 Scene Integration, visualAnimPhase, Core Glow, Water Cycling & Performance", () => {
+  it("renders 2x2 heavy variants with center anchor, getMultiTileBuildingDepth, lakeside/inland turbine keys, and 1x1 painter order", () => {
+    const scene = new FactoryScene();
+    const spritesById: Array<{ key: string; x: number; y: number; depth: number; origin: [number, number] }> = [];
+    (scene.add.sprite as ReturnType<typeof vi.fn>).mockImplementation((x: number, y: number, key: string) => {
+      const rec = { key, x, y, depth: 0, origin: [0, 0] as [number, number] };
+      spritesById.push(rec);
+      return {
+        setDepth: (d: number) => { rec.depth = d; },
+        setName: vi.fn(),
+        destroy: vi.fn(),
+        setDisplaySize: vi.fn(),
+        setAlpha: vi.fn(),
+        setOrigin: (ox: number, oy: number) => { rec.origin = [ox, oy]; },
+        setPosition: vi.fn(),
+        setVisible: vi.fn(),
+        setTexture: vi.fn(),
+        setScale: vi.fn(),
+        setTint: vi.fn(),
+        clearTint: vi.fn(),
+      };
+    });
+
+    const tiles = Array.from({ length: 16 }, (_, y) =>
+      Array.from({ length: 16 }, (_, x) => ({
+        x,
+        y,
+        terrain: (x === 9 && y === 4 ? "water" : "grass") as "grass" | "water",
+        deposit: null as ResourceDeposit | null,
+        buildingId: null as string | null,
+      }))
+    );
+
+    const backSmelter = createMockBuilding({ id: "back_1x1", type: "smelter", x: 3, y: 4 });
+    const arc2x2 = createMockBuilding({
+      id: "arc_2x2",
+      type: "smelter",
+      variantId: "arc_smelter",
+      x: 4,
+      y: 4,
+      direction: "E",
+      recipeId: "iron_plate",
+      inputBuffer: { iron_ore: 6 },
+    });
+    const frontAssembler = createMockBuilding({ id: "front_1x1", type: "assembler", x: 6, y: 5 });
+    const lakesideTurbine = createMockBuilding({
+      id: "turb_lake",
+      type: "coal_generator",
+      variantId: "steam_turbine",
+      x: 10,
+      y: 4, // adjacent to water at (9, 4)
+      fuelTicksRemaining: 100,
+    });
+    const inlandTurbine = createMockBuilding({
+      id: "turb_inland",
+      type: "coal_generator",
+      variantId: "steam_turbine",
+      x: 12,
+      y: 12,
+      fuelTicksRemaining: 100,
+    });
+
+    const world = createMockWorld({
+      width: 16,
+      height: 16,
+      tiles,
+      tick: 0,
+      buildings: {
+        back_1x1: backSmelter,
+        arc_2x2: arc2x2,
+        front_1x1: frontAssembler,
+        turb_lake: lakesideTurbine,
+        turb_inland: inlandTurbine,
+      },
+    });
+
+    scene.syncWorld(world);
+
+    const arcRec = spritesById.find((s) => s.key.includes("arc_smelter"))!;
+    const backRec = spritesById.find((s) => s.key.startsWith("smelter_N"))!;
+    const frontRec = spritesById.find((s) => s.key.startsWith("assembler_N"))!;
+    const lakeRec = spritesById.find((s) => s.key === "coal_generator__steam_turbine_N_0_ok")!;
+    const inlandRec = spritesById.find((s) => s.key === "coal_generator__steam_turbine_N_0_inland_ok")!;
+
+    expect(arcRec).toBeDefined();
+    expect(arcRec.x).toBe(tileToScreen(4.5, 4.5).x);
+    expect(arcRec.y).toBe(tileToScreen(4.5, 4.5).y);
+    expect(arcRec.origin).toEqual([0.5, 0.75]);
+    expect(arcRec.depth).toBe(getMultiTileBuildingDepth(4, 4, 2, 2));
+    expect(backRec.depth).toBe(getBuildingDepth(3, 4));
+    expect(frontRec.depth).toBe(getBuildingDepth(6, 5));
+    expect(arcRec.depth).toBeGreaterThan(backRec.depth);
+    expect(arcRec.depth).toBeLessThan(frontRec.depth);
+
+    expect(lakeRec).toBeDefined();
+    expect(inlandRec).toBeDefined();
+    expect(lakeRec.x).toBe(tileToScreen(10.5, 4.5).x);
+    expect(inlandRec.x).toBe(tileToScreen(12.5, 12.5).x);
+  });
+
+  it("advances visualAnimPhase proportionally to powerRatio, renders 2px core glow, high-heat tint, and graded delivery sparkles", () => {
+    const scene = new FactoryScene();
+    const createdSprites: Array<typeof mockSprite & { setTint: ReturnType<typeof vi.fn>; clearTint: ReturnType<typeof vi.fn> }> = [];
+    (scene.add.sprite as ReturnType<typeof vi.fn>).mockImplementation(() => {
+      const s = {
+        setDepth: vi.fn(),
+        setName: vi.fn(),
+        destroy: vi.fn(),
+        setDisplaySize: vi.fn(),
+        setAlpha: vi.fn(),
+        setOrigin: vi.fn(),
+        setPosition: vi.fn(),
+        setVisible: vi.fn(),
+        setTexture: vi.fn(),
+        setScale: vi.fn(),
+        setTint: vi.fn(),
+        clearTint: vi.fn(),
+      };
+      createdSprites.push(s);
+      return s;
+    });
+
+    const arc = createMockBuilding({
+      id: "arc1",
+      type: "smelter",
+      variantId: "arc_smelter",
+      x: 4,
+      y: 4,
+      direction: "E",
+      recipeId: "copper_plate",
+      inputBuffer: { copper_ore: 6 },
+      load: OVERLOAD_THRESHOLD * 0.65,
+    });
+    const world = createMockWorld({
+      tick: 0,
+      buildings: { arc1: arc },
+      power: { supplyKw: 50, demandKw: 100, powerRatio: 0.5, generatorCount: 1, activeGeneratorCount: 1 },
+    });
+
+    scene.setContext(world, createInputState());
+    scene.create();
+
+    const arcSprite = createdSprites[0]!;
+    expect(arcSprite.setTint).toHaveBeenCalled(); // high-heat >= 0.60 tint
+    // Core glow graphics drew 2px copper glow (#34B89A)
+    expect(mockGraphics.fillStyle).toHaveBeenCalledWith(0x34b89a, expect.any(Number));
+    expect(mockGraphics.fillRect).toHaveBeenCalledWith(expect.any(Number), expect.any(Number), 2, 2);
+
+    // Advance 10 ticks at powerRatio = 0.5 -> phase advances by 5 -> frame 1
+    world.tick = 10;
+    scene.syncWorld(world);
+    expect((scene as any).visualAnimPhase.get("arc1")).toBeCloseTo(5, 5);
+    expect(arcSprite.setTexture).toHaveBeenCalledWith("smelter__arc_smelter_E_1_ok");
+
+    // Advance another 10 ticks at powerRatio = 0.5 -> phase 10 -> frame 2
+    world.tick = 20;
+    scene.syncWorld(world);
+    expect(arcSprite.setTexture).toHaveBeenCalledWith("smelter__arc_smelter_E_2_ok");
+
+    // Deliver automation_module -> graded gold ring delivery sparkle in particlePool
+    world.tick = 21;
+    world.delivered = { automation_module: 1 };
+    scene.syncWorld(world);
+    expect((scene as any).particlePool.getActiveCount()).toBeGreaterThanOrEqual(5);
+  });
+
+  it("caches waterCoords in renderTerrainTilemap and cycles 3 water tile variants in update()", () => {
+    const scene = new FactoryScene();
+    const waterImg = {
+      setDepth: vi.fn(),
+      setOrigin: vi.fn(),
+      setTexture: vi.fn(),
+      destroy: vi.fn(),
+    };
+    const grassImg = {
+      setDepth: vi.fn(),
+      setOrigin: vi.fn(),
+      setTexture: vi.fn(),
+      destroy: vi.fn(),
+    };
+    (scene.add.image as ReturnType<typeof vi.fn>).mockImplementation((_x: number, _y: number, key: string) =>
+      key.startsWith("terrain:water") ? waterImg : grassImg
+    );
+
+    const tiles = Array.from({ length: 8 }, (_, y) =>
+      Array.from({ length: 8 }, (_, x) => ({
+        x,
+        y,
+        terrain: (x === 2 && y === 3 ? "water" : "grass") as "grass" | "water",
+        deposit: null,
+        buildingId: null,
+      }))
+    );
+    const world = createMockWorld({ width: 8, height: 8, tiles });
+    scene.setContext(world, createInputState());
+    scene.renderTerrainTilemap();
+
+    expect((scene as any).waterCoords).toHaveLength(1);
+    waterImg.setTexture.mockClear();
+
+    // Small delta (< 450ms) does not swap water texture unnecessarily
+    scene.update(0, 16.67);
+    expect(waterImg.setTexture).not.toHaveBeenCalled();
+
+    // Crossing 450ms step cycles water tile across terrain:water:seed:0..2
+    scene.update(0, 460);
+    expect(waterImg.setTexture).toHaveBeenCalledWith(expect.stringMatching(/^terrain:water:seed:[012]$/));
+  });
+
+  it("renders 250+ buildings at 4x speedup well under 8 ms/frame", () => {
+    const scene = new FactoryScene();
+    const noopSprite = {
+      setDepth: noop,
+      setName: noop,
+      destroy: noop,
+      setDisplaySize: noop,
+      setAlpha: noop,
+      setOrigin: noop,
+      setPosition: noop,
+      setVisible: noop,
+      setTexture: noop,
+      setScale: noop,
+      setTint: noop,
+      clearTint: noop,
+    };
+    const noopGfx = {
+      x: 0,
+      y: 0,
+      setDepth: noop,
+      fillStyle: noop,
+      fillRect: noop,
+      fillCircle: noop,
+      fillEllipse: noop,
+      lineStyle: noop,
+      beginPath: noop,
+      moveTo: noop,
+      lineTo: noop,
+      closePath: noop,
+      strokePath: noop,
+      fillPath: noop,
+      strokeCircle: noop,
+      strokeRect: noop,
+      clear: noop,
+      setVisible: noop,
+      destroy: noop,
+    };
+    (scene.add.sprite as ReturnType<typeof vi.fn>).mockImplementation(() => ({ ...noopSprite }));
+    (scene.add.graphics as ReturnType<typeof vi.fn>).mockImplementation(() => ({ ...noopGfx }));
+    (scene.add.image as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      setDepth: noop,
+      setOrigin: noop,
+      setTexture: noop,
+      destroy: noop,
+    }));
+
+    const world = createMockWorld({ width: 64, height: 64, tick: 0 });
+    world.tiles = Array.from({ length: 64 }, (_, y) =>
+      Array.from({ length: 64 }, (_, x) => ({
+        x,
+        y,
+        terrain: "grass" as const,
+        deposit: x < 4 && y < 4 ? { material: "iron_ore" as const, remaining: 1000, initialAmount: 1000 } : null,
+        buildingId: null as string | null,
+      }))
+    );
+
+    // Populate 260 buildings (mix of 1x1 belts, express_belts, buffer_belts, smelters, assemblers, and 2x2 heavy machines)
+    let idCounter = 1;
+    for (let y = 6; y < 32; y += 2) {
+      for (let x = 2; x < 42; x += 2) {
+        if (idCounter > 260) break;
+        const id = `b_${idCounter++}`;
+        const mod = idCounter % 6;
+        let b: BuildingState;
+        if (mod === 0) {
+          b = createMockBuilding({
+            id,
+            type: "belt",
+            variantId: "express_belt",
+            x,
+            y,
+            direction: "E",
+            beltItems: [{ material: "iron_plate", movedAtTick: 0 }],
+          });
+        } else if (mod === 1) {
+          b = createMockBuilding({
+            id,
+            type: "belt",
+            variantId: "buffer_belt",
+            x,
+            y,
+            direction: "E",
+            beltItems: [
+              { material: "copper_plate", movedAtTick: 0 },
+              { material: "copper_plate", movedAtTick: 0 },
+            ],
+          });
+        } else if (mod === 2) {
+          b = createMockBuilding({
+            id,
+            type: "smelter",
+            variantId: "arc_smelter",
+            x,
+            y,
+            direction: "E",
+            recipeId: "iron_plate",
+            inputBuffer: { iron_ore: 4 },
+          });
+        } else if (mod === 3) {
+          b = createMockBuilding({
+            id,
+            type: "assembler",
+            variantId: "press_assembler",
+            x,
+            y,
+            direction: "S",
+            recipeId: "iron_gear",
+            inputBuffer: { iron_plate: 4 },
+          });
+        } else if (mod === 4) {
+          b = createMockBuilding({
+            id,
+            type: "coal_generator",
+            variantId: "solar_array",
+            x,
+            y,
+          });
+        } else {
+          b = createMockBuilding({
+            id,
+            type: "smelter",
+            variantId: "recuperative_kiln",
+            x,
+            y,
+            recipeId: "copper_plate",
+            inputBuffer: { copper_ore: 4 },
+          });
+        }
+        world.buildings[id] = b;
+        world.tiles[y]![x]!.buildingId = id;
+      }
+    }
+    expect(Object.keys(world.buildings).length).toBeGreaterThanOrEqual(250);
+
+    scene.setContext(world, createInputState());
+    scene.create();
+
+    // Warm up 2 frames
+    world.tick += 4;
+    scene.syncWorld(world, 0.25);
+    world.tick += 4;
+    scene.syncWorld(world, 0.5);
+
+    // Measure 20 frames at 4x speedup (4 ticks/frame)
+    const frames = 20;
+    const t0 = performance.now();
+    for (let f = 0; f < frames; f++) {
+      world.tick += 4;
+      scene.syncWorld(world, 0.5);
+    }
+    const elapsedMs = performance.now() - t0;
+    const avgMsPerFrame = elapsedMs / frames;
+    expect(avgMsPerFrame).toBeLessThan(8);
+  });
+
+  it("supports 2x2 AI holograms and landing particles in PlacementEffectsController", () => {
+    const scene = new FactoryScene();
+    const base = createMockWorld({ tick: 0, buildings: {} });
+    scene.setContext(base, createInputState());
+    scene.create();
+
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(30000);
+    scene.markNextSyncEffectSource("ai");
+
+    const b1 = createMockBuilding({ id: "b1", type: "belt", x: 2, y: 2 });
+    const arc = createMockBuilding({
+      id: "arc_ai",
+      type: "smelter",
+      variantId: "arc_smelter",
+      x: 4,
+      y: 4,
+    });
+    const nextWorld = createMockWorld({ tick: 1, buildings: { b1, arc_ai: arc } });
+    vi.clearAllMocks();
+    scene.syncWorld(nextWorld);
+
+    // Second staggered building is 2x2 -> hologram draws 2x2 diamond top at tileToScreen(4, 4) - 16
+    const top4 = tileToScreen(4, 4);
+    expect(mockGraphics.moveTo).toHaveBeenCalledWith(top4.x, top4.y - 16);
+
+    // Advance past stagger delay so arc_ai lands and spawns 2x2 impact beam/rings
+    nowSpy.mockReturnValue(30080);
+    scene.update(0, 16.67);
+    expect((scene as any).particlePool.getActiveCount()).toBeGreaterThan(0);
+    nowSpy.mockRestore();
+  });
+});
+
+describe("P4-B 5-Stage Hub Evolution, Wave 2 Scene Textures & Overlays", () => {
+  it("renders active 5-stage Hub texture key via getHubEvolutionStage(world) and Wave 2 sprite keys", () => {
+    const scene = new FactoryScene();
+    const hub = createMockBuilding({ id: "hub1", type: "hub", x: 4, y: 4, direction: "E" });
+    const radar = createMockBuilding({ id: "radar1", type: "sensor", variantId: "wide_radar", x: 2, y: 2, direction: "N" });
+    const sep = createMockBuilding({ id: "sep1", type: "recycler", variantId: "refining_separator", x: 3, y: 2, direction: "S", inputBuffer: { slag: 2 } });
+    const lbIn = createMockBuilding({ id: "lb1", type: "underground_belt", variantId: "long_bridge", x: 1, y: 1, direction: "E", undergroundMode: "in" });
+    const lbOut = createMockBuilding({ id: "lb2", type: "underground_belt", variantId: "long_bridge", x: 8, y: 1, direction: "E", undergroundMode: "out" });
+    const sp = createMockBuilding({ id: "sp1", type: "splitter", x: 2, y: 1, direction: "E" });
+
+    const world = createMockWorld({
+      tick: 0,
+      unlockedTechs: [],
+      buildings: { hub1: hub, radar1: radar, sep1: sep, lb1: lbIn, lb2: lbOut, sp1: sp },
+    });
+    scene.syncWorld(world);
+    world.tick = 10;
+    scene.syncWorld(world);
+
+    // Stage 0 (< 3 unlocks) uses legacy hub key; 4f buildings reach frame 2 at tick 10
+    expect((scene as any).buildingTextureKeys.get("hub1")).toBe("hub_E_0_ok");
+    expect((scene as any).buildingTextureKeys.get("radar1")).toBe("sensor__wide_radar_N_2_ok");
+    expect((scene as any).buildingTextureKeys.get("sep1")).toBe("recycler__refining_separator_S_2_ok");
+    expect((scene as any).buildingTextureKeys.get("lb1")).toBe("underground_belt__long_bridge_E_0_ok");
+    expect((scene as any).buildingTextureKeys.get("lb2")).toBe("underground_belt__long_bridge_E_0_out_ok");
+    expect((scene as any).buildingTextureKeys.get("sp1")).toBe("splitter_E_2_ok");
+
+    // Stage 1 (3 unlocks) -> hub__stage_1_N_*
+    world.unlockedTechs = ["filter_splitter", "underground_belt", "sensor"];
+    scene.syncWorld(world);
+    expect((scene as any).buildingTextureKeys.get("hub1")).toBe("hub__stage_1_N_0_ok");
+
+    // Stage 2 (6 unlocks)
+    world.unlockedTechs.push("recycler", "high_efficiency", "advanced_smelting");
+    scene.syncWorld(world);
+    expect((scene as any).buildingTextureKeys.get("hub1")).toBe("hub__stage_2_N_0_ok");
+
+    // Stage 3 (10 unlocks)
+    world.unlockedTechs.push("heavy_industry", "precision_engineering", "express_logistics", "wide_telemetry");
+    scene.syncWorld(world);
+    expect((scene as any).buildingTextureKeys.get("hub1")).toBe("hub__stage_3_N_0_ok");
+
+    // Stage 4 (12 techs + 3 AI tool nodes = 15 unlocks)
+    world.unlockedTechs.push("electronics", "automation");
+    world.agentPolicy = {
+      unlockedToolNodes: ["tool_survey", "tool_telemetry", "tool_wide_scan"],
+      ap: 12,
+      maxAp: 12,
+      apRegenPerMinute: 20,
+      lastApTick: 10,
+    };
+    scene.syncWorld(world);
+    expect((scene as any).buildingTextureKeys.get("hub1")).toBe("hub__stage_4_N_0_ok");
+  });
+
+  it("previews 5x5 coverage for wide_radar (vs 3x3 standard) and 8-tile span for long_bridge (vs 4-tile standard) in PlacementGhost & ModeOverlay", () => {
+    const scene = new FactoryScene();
+    const world = createMockWorld({
+      width: 20,
+      height: 20,
+      tiles: Array.from({ length: 20 }, (_, y) =>
+        Array.from({ length: 20 }, (_, x) => ({
+          x,
+          y,
+          terrain: "grass" as const,
+          deposit: null,
+          buildingId: null,
+        }))
+      ),
+    });
+
+    // Place long_bridge 'in' at (2, 10) and standard 'in' at (5, 10)
+    const lbIn = createMockBuilding({
+      id: "lb_in",
+      type: "underground_belt",
+      variantId: "long_bridge",
+      x: 2,
+      y: 10,
+      direction: "E",
+      undergroundMode: "in",
+    });
+    const stdIn = createMockBuilding({
+      id: "std_in",
+      type: "underground_belt",
+      variantId: "standard",
+      x: 5,
+      y: 10,
+      direction: "E",
+      undergroundMode: "in",
+    });
+    world.buildings["lb_in"] = lbIn;
+    world.buildings["std_in"] = stdIn;
+    world.tiles[10]![2]!.buildingId = "lb_in";
+    world.tiles[10]![5]!.buildingId = "std_in";
+
+    // long_bridge ghost at (10, 10) (step = 8 from (2,10)) pairs with lb_in ignoring std_in!
+    const lbLink = analyzeUndergroundGhostLink(world, 10, 10, "E", "out", "long_bridge");
+    expect(lbLink?.status).toBe("paired");
+    expect(lbLink?.distance).toBe(8);
+    expect(lbLink?.partner?.id).toBe("lb_in");
+    expect(lbLink?.guideEndTile).toEqual({ x: 2, y: 10 });
+
+    // standard ghost at (10, 10) (step = 5 from (5,10)) is out_of_range for standard (4 tiles)!
+    const stdLink = analyzeUndergroundGhostLink(world, 10, 10, "E", "out", "standard");
+    expect(stdLink?.status).toBe("out_of_range");
+    expect(stdLink?.distance).toBe(5);
+    expect(stdLink?.partner?.id).toBe("std_in");
+    expect(stdLink?.guideEndTile).toEqual({ x: 6, y: 10 });
+
+    // PlacementGhost: wide_radar draws 5x5 perimeter (center at 10,10 -> corner 8,8..13,13)
+    const ghost = new PlacementGhost(scene as unknown as Scene);
+    vi.clearAllMocks();
+    ghost.show(10, 10, "sensor", "E", "valid", { world, variantId: "wide_radar" });
+    expect(scene.add.sprite).toHaveBeenCalledWith(0, 0, "sensor__wide_radar_E_0_ok");
+    const wideTop = tileToScreen(8, 8);
+    expect(mockGraphics.moveTo).toHaveBeenCalledWith(wideTop.x, wideTop.y - 16);
+
+    // ModeOverlay: inspecting wide_radar draws 5x5 zone, inspecting long_bridge draws 8-tile reach guide
+    const overlay = new ModeOverlay(scene as unknown as Scene);
+    const wideRadar = createMockBuilding({
+      id: "wr1",
+      type: "sensor",
+      variantId: "wide_radar",
+      x: 10,
+      y: 12,
+    });
+    world.buildings["wr1"] = wideRadar;
+    world.tiles[12]![10]!.buildingId = "wr1";
+    vi.clearAllMocks();
+    overlay.setInspectionContext(world, wideRadar, null);
+    const wideTop2 = tileToScreen(8, 10);
+    expect(mockGraphics.moveTo).toHaveBeenCalledWith(wideTop2.x, wideTop2.y - 16);
+
+    vi.clearAllMocks();
+    overlay.setInspectionContext(world, lbIn, null);
+    const lbReachEnd = tileToScreen(10, 10);
+    expect(mockGraphics.moveTo).toHaveBeenCalledWith(lbReachEnd.x, lbReachEnd.y - 16);
+    expect(mockGraphics.lineTo).toHaveBeenCalledWith(lbReachEnd.x + 32, lbReachEnd.y);
+
+    ghost.destroy();
+    overlay.destroy();
   });
 });

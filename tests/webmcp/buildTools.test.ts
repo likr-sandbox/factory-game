@@ -632,4 +632,139 @@ describe("createBuildToolHandlers", () => {
     expect(world.webmcpActionCount).toBe(countBeforeFail + 1);
     expect(mutatedCount).toBe(mutatedBeforeFail + 1);
   });
+
+  it("validates and forwards optional direction on place_belt_line for single-tile placement", () => {
+    const world = createWorld(42);
+    let mutated = false;
+    const handlers = createBuildToolHandlers(() => world, () => { mutated = true; });
+
+    const badDir = handlers.place_belt_line({ startX: 10, startY: 10, endX: 10, endY: 10, direction: "NE" });
+    expect(badDir.success).toBe(false);
+    if (!badDir.success) expect(badDir.error.code).toBe("INVALID_INPUT");
+    expect(mutated).toBe(false);
+
+    const okDir = handlers.place_belt_line({ startX: 10, startY: 10, endX: 10, endY: 10, direction: "W" });
+    expect(okDir.success).toBe(true);
+    expect(mutated).toBe(true);
+    expect(world.buildings[world.tiles[10]![10]!.buildingId!]!.direction).toBe("W");
+  });
+
+  it("validates outputSplit and variantId on place_building, set_recipe, and batch_actions", () => {
+    const world = createWorld(42);
+    const handlers = createBuildToolHandlers(() => world);
+
+    const badSplit = handlers.place_building({
+      x: 10,
+      y: 10,
+      type: "smelter",
+      direction: "E",
+      recipeId: "iron_plate",
+      outputSplit: "invalid_mode",
+    });
+    expect(badSplit.success).toBe(false);
+    if (!badSplit.success) expect(badSplit.error.code).toBe("INVALID_INPUT");
+
+    const badVariant = handlers.place_building({
+      x: 10,
+      y: 10,
+      type: "belt",
+      direction: "E",
+      variantId: "nonexistent_variant",
+    });
+    expect(badVariant.success).toBe(false);
+    if (!badVariant.success) expect(badVariant.error.code).toBe("INVALID_INPUT");
+
+    const badSetSplit = handlers.set_recipe({
+      x: 10,
+      y: 10,
+      outputSplit: "bad_split",
+    });
+    expect(badSetSplit.success).toBe(false);
+    if (!badSetSplit.success) expect(badSetSplit.error.code).toBe("INVALID_INPUT");
+  });
+
+  it("supports Wave 1 2x2 placement, outputSplit, express_belt/buffer_belt belt lines, and batch_actions forwarding", () => {
+    const world = createWorld(42);
+    world.unlockedTechs.push("heavy_industry", "precision_engineering", "express_logistics");
+    world.stockpile = {
+      iron_plate: 500,
+      iron_gear: 200,
+      copper_plate: 200,
+      copper_wire: 200,
+    };
+    for (let y = 8; y <= 20; y++) {
+      for (let x = 8; x <= 20; x++) {
+        world.tiles[y]![x]!.terrain = "grass";
+        world.tiles[y]![x]!.deposit = null;
+      }
+    }
+
+    let mutated = 0;
+    const handlers = createBuildToolHandlers(() => world, () => { mutated++; });
+
+    // Place 2x2 arc_smelter with outputSplit: "slag_right"
+    const arcRes = handlers.place_building({
+      x: 10,
+      y: 10,
+      type: "smelter",
+      variantId: "arc_smelter",
+      direction: "E",
+      recipeId: "iron_plate",
+      outputSplit: "slag_right",
+    });
+    expect(arcRes.success).toBe(true);
+    const arcId = world.tiles[10]![10]!.buildingId!;
+    expect(world.tiles[11]![11]!.buildingId).toBe(arcId);
+    expect(world.buildings[arcId]!.variantId).toBe("arc_smelter");
+    expect(world.buildings[arcId]!.outputSplit).toBe("slag_right");
+
+    // Update outputSplit from any of the 4 occupied tiles via set_recipe
+    const splitRes = handlers.set_recipe({ x: 11, y: 11, outputSplit: "balanced" });
+    expect(splitRes.success).toBe(true);
+    expect(world.buildings[arcId]!.outputSplit).toBe("balanced");
+
+    // Place express_belt line
+    const beltRes = handlers.place_belt_line({
+      startX: 10,
+      startY: 14,
+      endX: 13,
+      endY: 14,
+      variantId: "express_belt",
+    });
+    expect(beltRes.success).toBe(true);
+    expect(world.buildings[world.tiles[14]![10]!.buildingId!]!.variantId).toBe("express_belt");
+
+    // Batch actions with Wave 1 variant + belt line + set_recipe outputSplit
+    const batchRes = handlers.batch_actions({
+      atomic: true,
+      actions: [
+        {
+          kind: "place_building",
+          input: {
+            x: 14,
+            y: 10,
+            type: "assembler",
+            variantId: "press_assembler",
+            direction: "S",
+            recipeId: "iron_gear",
+            outputSplit: "slag_right",
+          },
+        },
+        {
+          kind: "place_belt_line",
+          input: { startX: 14, startY: 14, endX: 16, endY: 14, variantId: "buffer_belt" },
+        },
+        {
+          kind: "set_recipe",
+          input: { x: 15, y: 11, outputSplit: "balanced" },
+        },
+      ],
+    });
+    expect(batchRes.success).toBe(true);
+    const pressId = world.tiles[11]![15]!.buildingId!;
+    expect(world.buildings[pressId]!.variantId).toBe("press_assembler");
+    expect(world.buildings[pressId]!.outputSplit).toBe("balanced");
+    expect(world.buildings[world.tiles[14]![15]!.buildingId!]!.variantId).toBe("buffer_belt");
+    expect(mutated).toBeGreaterThanOrEqual(4);
+  });
 });

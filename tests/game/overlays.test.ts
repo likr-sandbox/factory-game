@@ -73,7 +73,7 @@ import {
   analyzeUndergroundGhostLink,
   type BeltPathTile,
 } from "../../src/game/overlays";
-import { getTileDiamondPoints, GHOST_DEPTH, OVERLAY_DEPTH, WEBMCP_HIGHLIGHT_DEPTH } from "../../src/game/iso";
+import { getTileDiamondPoints, tileToScreen, GHOST_DEPTH, OVERLAY_DEPTH, WEBMCP_HIGHLIGHT_DEPTH } from "../../src/game/iso";
 
 // Import the mocked Scene class
 import { Scene } from "phaser";
@@ -627,6 +627,117 @@ describe("QA 2.7.2, 2.7.3, 2.7.4 Overlays Port Indicators, Underground Reach & B
     expect(mockGraphics.lineStyle).toHaveBeenCalledWith(1.5, 0x34b89a, 0.65);
     expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x38bdf8, 0.92);
     expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0x34d399, 0.95);
+    overlay.destroy();
+  });
+});
+
+describe("P3-B 2x2 Footprints, 6-in/2-out Ports, & Variant Overlays", () => {
+  it("PlacementGhost renders 2x2 diamond, center anchor (x+0.5, y+0.5), and 6-input / 2-output ports for arc_smelter", () => {
+    const scene: any = new Scene();
+    const ghost = new PlacementGhost(scene);
+    const world = createWorld(42);
+
+    vi.clearAllMocks();
+    ghost.show(12, 14, "smelter", "E", "valid", { world, variantId: "arc_smelter" });
+
+    expect(scene.add.sprite).toHaveBeenCalledWith(0, 0, "smelter__arc_smelter_E_0_ok");
+    const expectedPos = tileToScreen(12.5, 14.5);
+    expect(mockSprite.setPosition).toHaveBeenCalledWith(expectedPos.x, expectedPos.y);
+
+    // 2x2 diamond top corner at tileCorner(12,14), right at (14,14), bottom at (14,16), left at (12,16)
+    const topCenter = tileToScreen(12, 14);
+    expect(mockGraphics.moveTo).toHaveBeenCalledWith(topCenter.x, topCenter.y - 16);
+
+    // 6 cyan input chevrons (each calls moveTo/lineTo/lineTo/strokePath) + 2 emerald output arrows
+    const cyanInputCalls = mockGraphics.lineStyle.mock.calls.filter(
+      (c: any[]) => c[0] === 2 && c[1] === 0x38bdf8
+    );
+    const emeraldOutputCalls = mockGraphics.lineStyle.mock.calls.filter(
+      (c: any[]) => c[0] === 2 && c[1] === 0x34d399
+    );
+    expect(cyanInputCalls.length).toBe(1);
+    expect(emeraldOutputCalls.length).toBe(1);
+    // 1 diamond fill + 1 diamond stroke + 6 input chevrons + 2 output arrows + 1 direction arrow = 10 strokePaths
+    expect(mockGraphics.strokePath).toHaveBeenCalledTimes(10);
+
+    ghost.destroy();
+  });
+
+  it("PlacementGhost uses inland vs lakeside steam_turbine texture keys and solar_array has 0 ports", () => {
+    const scene: any = new Scene();
+    const ghost = new PlacementGhost(scene);
+    const world = createWorld(42);
+    for (let dy = -1; dy <= 2; dy++) {
+      for (let dx = -1; dx <= 2; dx++) {
+        world.tiles[10 + dy]![10 + dx]!.terrain = "grass";
+      }
+    }
+
+    ghost.show(10, 10, "coal_generator", "S", "valid", { world, variantId: "steam_turbine" });
+    expect(scene.add.sprite).toHaveBeenCalledWith(0, 0, "coal_generator__steam_turbine_N_0_inland_ok");
+
+    // Place water adjacent to perimeter -> lakeside texture
+    world.tiles[9]![10]!.terrain = "water";
+    vi.clearAllMocks();
+    ghost.show(10, 10, "coal_generator", "S", "valid", { world, variantId: "steam_turbine" });
+    expect(mockSprite.setTexture).toHaveBeenCalledWith("coal_generator__steam_turbine_N_0_ok");
+
+    expect(getBuildingPortSpec("coal_generator", "N", null, "solar_array")).toEqual({
+      inputs: [],
+      outputs: [],
+    });
+    ghost.destroy();
+  });
+
+  it("ModeOverlay resolves 2x2 footprints for inspect selection, demolish hover, WebMCP highlightTile, and 6-in/2-out inspection context", () => {
+    const scene: any = new Scene();
+    const overlay = new ModeOverlay(scene);
+    const world = createWorld(42);
+    world.unlockedTechs.push("heavy_industry", "sensor");
+    world.stockpile = { iron_plate: 200, iron_gear: 200, copper_wire: 200 };
+    for (let y = 10; y <= 14; y++) {
+      for (let x = 10; x <= 14; x++) {
+        world.tiles[y]![x]!.terrain = "grass";
+        world.tiles[y]![x]!.deposit = null;
+      }
+    }
+    const res = placeBuilding(world, {
+      x: 10,
+      y: 10,
+      type: "smelter",
+      variantId: "arc_smelter",
+      direction: "S",
+      recipeId: "iron_plate",
+    });
+    expect(res.success).toBe(true);
+    if (!res.success) throw new Error("Expected arc_smelter placement to succeed");
+    const arc = world.buildings[res.buildingId!]!;
+
+    // Inspect selection on bottom-right subtile (11, 11) resolves full 2x2 diamond anchored at (10, 10)
+    vi.clearAllMocks();
+    overlay.setMode("inspect");
+    overlay.setSelectedTile(11, 11, world);
+    const top10 = tileToScreen(10, 10);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(3, 0x00ffff, 0.9);
+    expect(mockGraphics.moveTo).toHaveBeenCalledWith(top10.x, top10.y - 16);
+
+    // Demolish hover on (11, 10) resolves full 2x2 red dashed diamond
+    vi.clearAllMocks();
+    overlay.setMode("demolish");
+    overlay.setHoveredTile(11, 10, world);
+    expect(mockGraphics.lineStyle).toHaveBeenCalledWith(2, 0xff0000, 0.85);
+    expect(mockGraphics.moveTo).toHaveBeenCalledWith(top10.x, top10.y - 16);
+
+    // Inspection context draws 6-in/2-out port markers (8 strokePaths total)
+    vi.clearAllMocks();
+    overlay.setInspectionContext(world, arc, null);
+    expect(mockGraphics.strokePath).toHaveBeenCalledTimes(8);
+
+    // WebMCP highlightTile on (11, 11) expands to full 2x2 diamond
+    vi.clearAllMocks();
+    overlay.highlightTile(11, 11, 1500, 1000, world);
+    expect(mockGraphics.moveTo).toHaveBeenCalledWith(top10.x, top10.y - 16);
+
     overlay.destroy();
   });
 });

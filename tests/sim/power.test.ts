@@ -246,4 +246,164 @@ describe("Global Power Grid & coal_generator (Phase 2)", () => {
     expect((gen2.inputBuffer.coal ?? 0) + ((gen2.fuelTicksRemaining ?? 0) > 0 ? 1 : 0)).toBeGreaterThanOrEqual(1);
     expect((gen3.inputBuffer.coal ?? 0) + ((gen3.fuelTicksRemaining ?? 0) > 0 ? 1 : 0)).toBeGreaterThanOrEqual(1);
   });
+
+  it("dispatches fuel-free Hub supply first in merit order before burning coal", () => {
+    // 1) Demand (80 kW) <= Hub supply (100 kW): fuelDemandKw = 0 -> coal_generator burns at 0.2x min idle rate
+    const gen1Res = placeBuilding(world, { x: 10, y: 10, type: "coal_generator", direction: "E" });
+    const gen1 = world.buildings[gen1Res.success ? gen1Res.buildingId! : ""]!;
+    gen1.inputBuffer.coal = 1;
+
+    for (let i = 0; i < 4; i++) {
+      const sRes = placeBuilding(world, { x: 12 + i, y: 10, type: "smelter", direction: "S", recipeId: "iron_plate" });
+      expect(sRes.success).toBe(true);
+      world.buildings[sRes.success ? sRes.buildingId! : ""]!.inputBuffer.iron_ore = 10;
+    }
+
+    const grid1 = processCoalGenerators(world);
+    expect(grid1.demandKw).toBe(80);
+    expect(grid1.supplyKw).toBe(250);
+    expect(gen1.fuelTicksRemaining).toBeCloseTo(COAL_FUEL_TICKS - 0.2, 6);
+
+    // 2) Demand (175 kW) > Hub supply (100 kW): fuelDemandKw = 75 kW out of 150 kW coal supply -> burnRate = 0.5
+    // Add 3 circuit_board assemblers (3 * 35 = 105 kW) -> wait: 80 + 105 = 185, or 75 kW = 5 * 15?
+    // Let's use a fresh world with 5 active iron_plate smelters (100 kW) + 3 active steel_plate smelters?
+    // Wait: 5 * 20 = 100, + 1 * 30 + 1 * 35 = 165 -> or 7 * 20 + 1 * 35 = 175 kW!
+    const world2 = createWorld(42);
+    grantTestStockpile(world2, 500);
+    world2.unlockedTechs.push("filter_splitter", "advanced_smelting", "electronics");
+    for (let y = 5; y <= 25; y++) {
+      for (let x = 5; x <= 25; x++) {
+        world2.tiles[y]![x]!.terrain = "grass";
+        world2.tiles[y]![x]!.deposit = null;
+      }
+    }
+    const gen2Res = placeBuilding(world2, { x: 10, y: 10, type: "coal_generator", direction: "E" });
+    const gen2 = world2.buildings[gen2Res.success ? gen2Res.buildingId! : ""]!;
+    gen2.inputBuffer.coal = 1;
+
+    for (let i = 0; i < 7; i++) {
+      const sRes = placeBuilding(world2, { x: 12 + i, y: 10, type: "smelter", direction: "S", recipeId: "iron_plate" });
+      expect(sRes.success).toBe(true);
+      world2.buildings[sRes.success ? sRes.buildingId! : ""]!.inputBuffer.iron_ore = 10;
+    }
+    const aRes = placeBuilding(world2, { x: 12, y: 12, type: "assembler", direction: "S", recipeId: "circuit_board" });
+    expect(aRes.success).toBe(true);
+    world2.buildings[aRes.success ? aRes.buildingId! : ""]!.inputBuffer = { iron_plate: 5, copper_wire: 10 };
+
+    const grid2 = processCoalGenerators(world2);
+    expect(grid2.demandKw).toBe(175); // 100 kW from Hub + 75 kW from coal_generator
+    expect(gen2.fuelTicksRemaining).toBeCloseTo(COAL_FUEL_TICKS - 0.5, 6);
+  });
+
+  it("enforces locked standard idle power values (miner=3, smelter=6, assembler=6, recycler=6)", () => {
+    world.unlockedTechs.push("recycler");
+    world.tiles[10]![10]!.deposit = null;
+    const m = placeBuilding(world, { x: 10, y: 10, type: "miner", direction: "E" });
+    expect(m.success).toBe(false); // no deposit
+
+    world.tiles[10]![10]!.deposit = { material: "iron_ore", remaining: 10, initialAmount: 10 };
+    const minerRes = placeBuilding(world, { x: 10, y: 10, type: "miner", direction: "E" });
+    expect(minerRes.success).toBe(true);
+    const miner = world.buildings[minerRes.success ? minerRes.buildingId! : ""]!;
+    world.tiles[10]![10]!.deposit!.remaining = 0; // now depleted -> idle
+    expect(getBuildingPowerDemand(world, miner)).toBe(3);
+
+    const smelterRes = placeBuilding(world, { x: 12, y: 10, type: "smelter", direction: "E", recipeId: "iron_plate" });
+    const smelter = world.buildings[smelterRes.success ? smelterRes.buildingId! : ""]!;
+    expect(getBuildingPowerDemand(world, smelter)).toBe(6);
+
+    const asmRes = placeBuilding(world, { x: 13, y: 10, type: "assembler", direction: "E", recipeId: "iron_gear" });
+    const asm = world.buildings[asmRes.success ? asmRes.buildingId! : ""]!;
+    expect(getBuildingPowerDemand(world, asm)).toBe(6);
+
+    const recRes = placeBuilding(world, { x: 14, y: 10, type: "recycler", direction: "E" });
+    const rec = world.buildings[recRes.success ? recRes.buildingId! : ""]!;
+    expect(getBuildingPowerDemand(world, rec)).toBe(6);
+  });
+
+  it("dispatches solar_array (+45 kW, fuel-free) ahead of coal_generator in merit order and rejects coal input", () => {
+    world.unlockedTechs.push("filter_splitter", "precision_engineering");
+    const solarRes = placeBuilding(world, { x: 10, y: 10, type: "coal_generator", variantId: "solar_array", direction: "N" });
+    expect(solarRes.success).toBe(true);
+    const solar = world.buildings[solarRes.success ? solarRes.buildingId! : ""]!;
+    expect(canAcceptItem(solar, "coal", "S")).toBe(false);
+    expect(canAcceptFromDirection(solar, "S")).toBe(false);
+
+    const coalGenRes = placeBuilding(world, { x: 12, y: 10, type: "coal_generator", direction: "N" });
+    expect(coalGenRes.success).toBe(true);
+    const coalGen = world.buildings[coalGenRes.success ? coalGenRes.buildingId! : ""]!;
+    coalGen.inputBuffer.coal = 1;
+
+    // 7 active iron_plate smelters (140 kW) <= 100 (Hub) + 45 (solar) = 145 kW fuel-free -> coal_generator idles at 0.2x
+    for (let i = 0; i < 7; i++) {
+      const sRes = placeBuilding(world, { x: 14 + i, y: 10, type: "smelter", direction: "S", recipeId: "iron_plate" });
+      expect(sRes.success).toBe(true);
+      world.buildings[sRes.success ? sRes.buildingId! : ""]!.inputBuffer.iron_ore = 10;
+    }
+
+    const grid = processCoalGenerators(world);
+    expect(grid.supplyKw).toBe(100 + 45 + 150);
+    expect(grid.demandKw).toBe(140);
+    expect(coalGen.fuelTicksRemaining).toBeCloseTo(COAL_FUEL_TICKS - 0.2, 6);
+  });
+
+  it("steam_turbine supplies +720 kW lakeside vs +480 kW inland and burns 60 coal/min at 100% load", () => {
+    world.unlockedTechs.push("sensor", "heavy_industry");
+
+    // Inland steam turbine at (10, 10) (all surrounding tiles grass)
+    const inlandRes = placeBuilding(world, { x: 10, y: 10, type: "coal_generator", variantId: "steam_turbine", direction: "N" });
+    expect(inlandRes.success).toBe(true);
+    const inland = world.buildings[inlandRes.success ? inlandRes.buildingId! : ""]!;
+    inland.inputBuffer.coal = 2;
+
+    const inlandGrid = calculatePowerGrid(world);
+    expect(inlandGrid.supplyKw).toBe(100 + 480);
+
+    // Lakeside steam turbine at (16, 10) with water on outer perimeter (15, 10)
+    world.tiles[10]![15]!.terrain = "water";
+    const lakeRes = placeBuilding(world, { x: 16, y: 10, type: "coal_generator", variantId: "steam_turbine", direction: "N" });
+    expect(lakeRes.success).toBe(true);
+    const lake = world.buildings[lakeRes.success ? lakeRes.buildingId! : ""]!;
+    lake.inputBuffer.coal = 2;
+
+    const lakeGrid = calculatePowerGrid(world);
+    expect(lakeGrid.supplyKw).toBe(100 + 480 + 720);
+
+    // Test 100% load burn rate (60 ticks/coal = 60 coal/min) on a standalone world
+    const wBurn = createWorld(99);
+    grantTestStockpile(wBurn, 1000);
+    wBurn.unlockedTechs.push("sensor", "heavy_industry");
+    for (let y = 5; y <= 25; y++) {
+      for (let x = 5; x <= 25; x++) {
+        wBurn.tiles[y]![x]!.terrain = "grass";
+        wBurn.tiles[y]![x]!.deposit = null;
+      }
+    }
+    wBurn.tiles[9]![10]!.terrain = "water";
+    const turbRes = placeBuilding(wBurn, { x: 10, y: 10, type: "coal_generator", variantId: "steam_turbine", direction: "N" });
+    expect(turbRes.success).toBe(true);
+    const turb = wBurn.buildings[turbRes.success ? turbRes.buildingId! : ""]!;
+    turb.inputBuffer.coal = 2;
+
+    // 8 active arc_smelters (8 * 110 = 880 kW > 820 kW supply -> burnRate = 1.0)
+    for (let i = 0; i < 8; i++) {
+      const ax = 6 + (i % 4) * 3;
+      const ay = 14 + Math.floor(i / 4) * 3;
+      const sRes = placeBuilding(wBurn, { x: ax, y: ay, type: "smelter", variantId: "arc_smelter", direction: "S", recipeId: "iron_plate" });
+      expect(sRes.success).toBe(true);
+      wBurn.buildings[sRes.success ? sRes.buildingId! : ""]!.inputBuffer.iron_ore = 10;
+    }
+
+    const gBurn = processCoalGenerators(wBurn);
+    expect(gBurn.supplyKw).toBe(820);
+    expect(gBurn.demandKw).toBe(880);
+    expect(turb.inputBuffer.coal).toBe(1);
+    expect(turb.fuelTicksRemaining).toBeCloseTo(COAL_FUEL_TICKS - 4, 6);
+
+    for (let t = 1; t < 60; t++) {
+      processCoalGenerators(wBurn);
+    }
+    expect(turb.fuelTicksRemaining).toBe(0);
+    expect(turb.inputBuffer.coal).toBe(1);
+  });
 });

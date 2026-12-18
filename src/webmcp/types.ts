@@ -35,8 +35,16 @@ export interface ModelContextToolDefinition {
   execute: (input: Record<string, unknown>) => Promise<unknown> | unknown;
 }
 
+export interface ModelContextRegisterOptions {
+  signal?: AbortSignal;
+}
+
 export interface ModelContextLike {
-  registerTool: (tool: ModelContextToolDefinition) => void | Promise<void>;
+  registerTool: (
+    tool: ModelContextToolDefinition,
+    options?: ModelContextRegisterOptions
+  ) => void | Promise<void>;
+  unregisterTool?: (name: string) => void | Promise<void>;
 }
 
 // ============================================================================
@@ -73,4 +81,5 @@ export interface WebMcpHandle {
   getLogs: () => readonly ToolCallLogEntry[];
   subscribe: (listener: ToolCallLogListener) => () => void;
   invokeTool: (toolName: string, input?: Record<string, unknown>) => Promise<unknown>;
+  syncTools?: () => void;
 }

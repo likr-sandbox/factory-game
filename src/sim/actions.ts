@@ -3,10 +3,20 @@
 
 import type { WorldState, Tile, BuildingState, BuildingType, ActionResult, ActionError, Direction, MaterialId, RecipeId, UndergroundMode, AnyTechId, EndlessResearchState, RepairAllChanges } from "./types";
 import type { PlaceBuildingInput, PlaceBeltLineInput, RemoveAreaInput, SetRecipeInput, RotateBuildingInput, BatchActionsInput, BatchActionItem } from "./types";
-import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG, UNDERGROUND_RANGE, getRepairCost } from "./catalog";
+import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG, getUndergroundRange, getRepairCost, getDismantleDeduction } from "./catalog";
 import { inBounds, getTile, isHubTile, directionDelta } from "./world";
 import { canAcceptFromDirection } from "./buffers";
 import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, getMissingPrerequisites, getMissingDeliveries, isEndlessTechId, getEndlessResearchLevel, type TechId } from "./progression";
+import {
+  getBuildingCost,
+  getBuildingFootprint,
+  getFootprintTiles,
+  getRequiredTechForVariant,
+  isValidVariantForType,
+  isVariantTechUnlocked,
+  normalizeVariantId,
+  supportsOutputSplit,
+} from "./variants";
 
 function hasOwn<T extends object>(obj: T, key: unknown): key is keyof T {
   return typeof key === "string" && Object.prototype.hasOwnProperty.call(obj, key);
@@ -33,11 +43,14 @@ export function inferUndergroundMode(
   world: WorldState,
   x: number,
   y: number,
-  direction: Direction
+  direction: Direction,
+  variantId?: string
 ): UndergroundMode {
   const { dx, dy } = directionDelta(direction);
+  const targetVariant = normalizeVariantId(variantId);
+  const range = getUndergroundRange({ type: "underground_belt", variantId: targetVariant });
 
-  for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
+  for (let step = 1; step <= range; step++) {
     const px = x - dx * step;
     const py = y - dy * step;
     if (!inBounds(world, px, py)) break;
@@ -46,14 +59,22 @@ export function inferUndergroundMode(
     if (!tile?.buildingId) continue;
 
     const b = world.buildings[tile.buildingId];
-    if (!b || b.type !== "underground_belt" || b.direction !== direction) continue;
+    if (
+      !b ||
+      b.type !== "underground_belt" ||
+      b.direction !== direction ||
+      normalizeVariantId(b.variantId) !== targetVariant
+    ) {
+      continue;
+    }
 
     if (b.undergroundMode === "out") {
       return "in";
     }
 
     let firstForward: BuildingState | undefined;
-    for (let k = 1; k <= UNDERGROUND_RANGE; k++) {
+    const bRange = getUndergroundRange(b);
+    for (let k = 1; k <= bRange; k++) {
       const fx = b.x + dx * k;
       const fy = b.y + dy * k;
       if (!inBounds(world, fx, fy)) break;
@@ -62,7 +83,13 @@ export function inferUndergroundMode(
       if (!fTile?.buildingId) continue;
 
       const f = world.buildings[fTile.buildingId];
-      if (f && f.type === "underground_belt" && f.direction === direction && (f.x !== x || f.y !== y)) {
+      if (
+        f &&
+        f.type === "underground_belt" &&
+        f.direction === direction &&
+        normalizeVariantId(f.variantId) === targetVariant &&
+        (f.x !== x || f.y !== y)
+      ) {
         firstForward = f;
         break;
       }
@@ -77,6 +104,17 @@ export function inferUndergroundMode(
   return "in";
 }
 
+export function resolveBuildingAt(
+  world: WorldState,
+  x: number,
+  y: number
+): BuildingState | undefined {
+  if (!inBounds(world, x, y)) return undefined;
+  const tile = getTile(world, x, y);
+  if (!tile?.buildingId) return undefined;
+  return world.buildings[tile.buildingId];
+}
+
 // ============================================================================
 // placeBuilding
 // ============================================================================
@@ -85,7 +123,7 @@ export function placeBuilding(
   world: WorldState,
   input: PlaceBuildingInput
 ): ActionResult {
-  const { x, y, type, direction, recipeId, filterMaterial, undergroundMode } = input;
+  const { x, y, type, direction, variantId, recipeId, filterMaterial, undergroundMode, outputSplit } = input;
   if (input.replace !== undefined && typeof input.replace !== "boolean") {
     return { success: false, error: { code: "INVALID_INPUT", message: `replace must be a boolean`, details: { replace: input.replace } } };
   }
@@ -101,18 +139,6 @@ export function placeBuilding(
     return { success: false, error: { code: "INVALID_INPUT", message: `Invalid direction: ${String(direction)}`, details: { direction } } };
   }
 
-  // Check bounds
-  if (!inBounds(world, x, y)) {
-    return { success: false, error: { code: "OUT_OF_BOUNDS", message: `Position (${x},${y}) is out of bounds`, details: { x, y } } };
-  }
-
-  const tile = getTile(world, x, y)!;
-
-  // Check terrain (no water/rock)
-  if (tile.terrain === "water" || tile.terrain === "rock") {
-    return { success: false, error: { code: "INVALID_TERRAIN", message: `Cannot place on ${tile.terrain}`, details: { x, y, terrain: tile.terrain } } };
-  }
-
   // Reject duplicate hub placement explicitly
   if (type === "hub") {
     return { success: false, error: { code: "HUB_PROTECTED", message: "Cannot place additional hub buildings", details: { x, y, type } } };
@@ -123,19 +149,112 @@ export function placeBuilding(
     return { success: false, error: { code: "INVALID_INPUT", message: `Unknown building type: ${type}`, details: { x, y, type } } };
   }
 
-  // Check if already has a building BEFORE isHubTile check so hub (31,31) returns OCCUPIED
+  // Validate variantId against building type
+  if (variantId !== undefined && (typeof variantId !== "string" || !isValidVariantForType(type, variantId))) {
+    return { success: false, error: { code: "INVALID_INPUT", message: `Unknown or incompatible variantId "${String(variantId)}" for ${type}`, details: { x, y, type, variantId } } };
+  }
+  const normalizedVariant = normalizeVariantId(variantId);
+
+  // Validate outputSplit if provided
+  if (outputSplit !== undefined) {
+    if (outputSplit !== "balanced" && outputSplit !== "slag_right") {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Invalid outputSplit: ${String(outputSplit)}`, details: { x, y, outputSplit } } };
+    }
+    if (!supportsOutputSplit({ type, variantId: normalizedVariant })) {
+      return { success: false, error: { code: "INCOMPATIBLE_BUILDING", message: `Building ${type}:${normalizedVariant} does not support outputSplit`, details: { x, y, type, variantId: normalizedVariant } } };
+    }
+  }
+
+  const newFootprint = getBuildingFootprint(type, normalizedVariant);
+  const footprintCoords = getFootprintTiles(x, y, type, normalizedVariant);
+
+  // Check bounds across full footprint
+  for (const fc of footprintCoords) {
+    if (!inBounds(world, fc.x, fc.y)) {
+      return { success: false, error: { code: "OUT_OF_BOUNDS", message: `Position (${fc.x},${fc.y}) is out of bounds`, details: { x: fc.x, y: fc.y } } };
+    }
+  }
+
+  // Check terrain (no water/rock) across full footprint
+  for (const fc of footprintCoords) {
+    const t = getTile(world, fc.x, fc.y)!;
+    if (t.terrain === "water" || t.terrain === "rock") {
+      return { success: false, error: { code: "INVALID_TERRAIN", message: `Cannot place on ${t.terrain}`, details: { x: fc.x, y: fc.y, terrain: t.terrain } } };
+    }
+  }
+
+  // Check occupancy across full footprint BEFORE hub tile check so hub (31,31) returns OCCUPIED
+  const intersecting = new Map<string, BuildingState>();
+  let hasDanglingOccupancy = false;
+  let danglingTile: Tile | undefined;
+  let touchesHubTile = false;
+
+  for (const fc of footprintCoords) {
+    const ft = getTile(world, fc.x, fc.y)!;
+    if (isHubTile(world, fc.x, fc.y)) {
+      touchesHubTile = true;
+    }
+    if (ft.buildingId !== null) {
+      const b = world.buildings[ft.buildingId];
+      if (!b) {
+        hasDanglingOccupancy = true;
+        danglingTile = ft;
+      } else {
+        intersecting.set(b.id, b);
+      }
+    }
+  }
+
   let existing: BuildingState | undefined;
-  if (tile.buildingId !== null) {
-    existing = world.buildings[tile.buildingId];
-    if (!existing || existing.type === "hub" || isHubTile(world, x, y)) {
-      return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+  if (hasDanglingOccupancy && danglingTile) {
+    return { success: false, error: { code: "OCCUPIED", message: `Tile (${danglingTile.x},${danglingTile.y}) already has building ${danglingTile.buildingId}`, details: { x: danglingTile.x, y: danglingTile.y, buildingId: danglingTile.buildingId } } };
+  }
+
+  if (intersecting.size > 0) {
+    const firstExisting = intersecting.values().next().value!;
+    if (intersecting.size === 1 && (firstExisting.type === "hub" || touchesHubTile)) {
+      return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${firstExisting.id}`, details: { x, y, buildingId: firstExisting.id } } };
     }
     if (!replace) {
-      return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+      return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${firstExisting.id}`, details: { x, y, buildingId: firstExisting.id } } };
+    }
+    if (intersecting.size > 1) {
+      return {
+        success: false,
+        error: {
+          code: "SIZE_MISMATCH_ON_REPLACE",
+          message: `Cannot replace multiple existing buildings with ${type}:${normalizedVariant}`,
+          details: { x, y, intersectingIds: Array.from(intersecting.keys()) },
+        },
+      };
+    }
+
+    existing = firstExisting;
+    const existingFootprint = getBuildingFootprint(existing.type, existing.variantId);
+    if (
+      existingFootprint.width !== newFootprint.width ||
+      existingFootprint.height !== newFootprint.height ||
+      existing.x !== x ||
+      existing.y !== y
+    ) {
+      return {
+        success: false,
+        error: {
+          code: "SIZE_MISMATCH_ON_REPLACE",
+          message: `Replacement size/origin mismatch at (${x},${y})`,
+          details: {
+            x,
+            y,
+            existingOrigin: { x: existing.x, y: existing.y },
+            existingFootprint,
+            newFootprint,
+          },
+        },
+      };
     }
 
     const isSameType = existing.type === type;
-    const isBeltToOther = existing.type === "belt" && type !== "belt";
+    const isBeltToOther = existing.type === "belt" && type !== "belt" && newFootprint.width === 1 && newFootprint.height === 1;
     const isBidirectionalPair =
       (existing.type === "splitter" && type === "filter_splitter") ||
       (existing.type === "filter_splitter" && type === "splitter") ||
@@ -143,23 +262,35 @@ export function placeBuilding(
       (existing.type === "belt" && type === "underground_belt");
 
     if (!isSameType && !isBeltToOther && !isBidirectionalPair) {
-      return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+      return { success: false, error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${existing.id}`, details: { x, y, buildingId: existing.id } } };
     }
-  }
-
-  // Check hub type (cannot place on hub tiles)
-  if (isHubTile(world, x, y)) {
+  } else if (touchesHubTile) {
     return { success: false, error: { code: "HUB_PROTECTED", message: `Cannot place on hub tile`, details: { x, y } } };
   }
 
-  // Check if building type is unlocked
+  // Check if building type is unlocked (AND gate: base building tech then variant tech)
   if (!isBuildingUnlocked(world, type)) {
     return { success: false, error: { code: "TECH_LOCKED", message: `Building type ${type} is not unlocked`, details: { x, y, type } } };
   }
+  if (!isVariantTechUnlocked(world, type, normalizedVariant)) {
+    const requiredTech = getRequiredTechForVariant(type, normalizedVariant);
+    return {
+      success: false,
+      error: {
+        code: "VARIANT_LOCKED",
+        message: `Variant "${type}:${normalizedVariant}" requires technology "${requiredTech}"`,
+        details: { type, variantId: normalizedVariant, requiredTech },
+      },
+    };
+  }
 
-  // Miner must be placed on deposit with remaining > 0
+  // Miner must cover at least 1 deposit with remaining > 0
   if (type === "miner") {
-    if (!tile.deposit || tile.deposit.remaining <= 0) {
+    const hasDeposit = footprintCoords.some((fc) => {
+      const ft = getTile(world, fc.x, fc.y);
+      return Boolean(ft?.deposit && ft.deposit.remaining > 0);
+    });
+    if (!hasDeposit) {
       return { success: false, error: { code: "NO_DEPOSIT", message: `Miner requires a deposit with remaining > 0`, details: { x, y } } };
     }
   }
@@ -200,14 +331,15 @@ export function placeBuilding(
     if (existing && existing.type === "underground_belt") {
       resolvedUndergroundMode = undergroundMode ?? existing.undergroundMode ?? "in";
     } else {
-      resolvedUndergroundMode = undergroundMode ?? inferUndergroundMode(world, x, y, direction);
+      resolvedUndergroundMode = undergroundMode ?? inferUndergroundMode(world, x, y, direction, normalizedVariant);
     }
   }
 
   // Transit safety checks for underground_belt replacement or mode flip
+  const existingVariant = existing ? normalizeVariantId(existing.variantId) : undefined;
   if (existing && existing.type === "underground_belt") {
     const transitCount = existing.undergroundTransit?.length ?? 0;
-    if (type !== "underground_belt" && transitCount > 0) {
+    if ((type !== "underground_belt" || existingVariant !== normalizedVariant) && transitCount > 0) {
       return {
         success: false,
         error: {
@@ -234,14 +366,15 @@ export function placeBuilding(
     }
   }
 
-  // Rule 3: Same-type 0-cost in-place update or no-op
-  if (existing && existing.type === type) {
+  // Rule 3: Same-type & same-variant 0-cost in-place update or no-op
+  if (existing && existing.type === type && existingVariant === normalizedVariant) {
     const sameDir = existing.direction === direction;
     const sameRecipe = type !== "smelter" && type !== "assembler" ? true : existing.recipeId === recipeId;
     const sameFilter = type !== "filter_splitter" ? true : existing.filterMaterial === filterMaterial;
     const sameUg = type !== "underground_belt" ? true : (existing.undergroundMode ?? "in") === resolvedUndergroundMode;
+    const sameSplit = outputSplit === undefined ? true : (existing.outputSplit ?? "balanced") === outputSplit;
 
-    if (sameDir && sameRecipe && sameFilter && sameUg) {
+    if (sameDir && sameRecipe && sameFilter && sameUg && sameSplit) {
       return {
         success: true,
         worldTick: world.tick,
@@ -274,6 +407,10 @@ export function placeBuilding(
       }
     }
 
+    if (outputSplit !== undefined && supportsOutputSplit(existing)) {
+      existing.outputSplit = outputSplit;
+    }
+
     return {
       success: true,
       worldTick: world.tick,
@@ -283,9 +420,9 @@ export function placeBuilding(
   }
 
   // Validate stockpile net costs before mutating any world state (Rules 1 & 2, or empty tile)
-  const refund = existing ? BUILDING_CATALOG[existing.type].cost : {};
-  const repairDeduction = existing?.faulted ? getRepairCost(existing.type) : {};
-  const newCost = BUILDING_CATALOG[type].cost;
+  const refund = existing ? getBuildingCost(existing.type, existing.variantId) : {};
+  const repairDeduction = existing ? getDismantleDeduction(existing) : {};
+  const newCost = getBuildingCost(type, normalizedVariant);
   const allMats = new Set<MaterialId>([
     ...(Object.keys(refund) as MaterialId[]),
     ...(Object.keys(newCost) as MaterialId[]),
@@ -314,7 +451,7 @@ export function placeBuilding(
       error: {
         code: "INSUFFICIENT_RESOURCES",
         message: `Insufficient resources to place ${type}`,
-        details: { type, required, missing },
+        details: { type, variantId: normalizedVariant, required, missing },
       },
     };
   }
@@ -327,8 +464,14 @@ export function placeBuilding(
     world.stockpile[matId] = (world.stockpile[matId] ?? 0) - netDelta;
   }
 
-  // Dispose replaced building entity cleanly
+  // Dispose replaced building entity cleanly across all footprint tiles
   if (existing) {
+    for (const oldFc of getFootprintTiles(existing.x, existing.y, existing.type, existing.variantId)) {
+      const oldTile = getTile(world, oldFc.x, oldFc.y);
+      if (oldTile && oldTile.buildingId === existing.id) {
+        oldTile.buildingId = null;
+      }
+    }
     delete world.buildings[existing.id];
   }
 
@@ -337,11 +480,13 @@ export function placeBuilding(
   const building: BuildingState = {
     id: buildingId,
     type,
+    variantId: normalizedVariant,
     x,
     y,
     direction,
     recipeId,
     filterMaterial,
+    ...(outputSplit !== undefined ? { outputSplit } : {}),
     inputBuffer: {},
     outputBuffer: {},
     beltItems: [],
@@ -363,7 +508,9 @@ export function placeBuilding(
   }
 
   world.buildings[buildingId] = building;
-  tile.buildingId = buildingId;
+  for (const fc of footprintCoords) {
+    getTile(world, fc.x, fc.y)!.buildingId = buildingId;
+  }
 
   if (existing) {
     return {
@@ -444,7 +591,7 @@ export function placeBeltLine(
   world: WorldState,
   input: PlaceBeltLineInput
 ): ActionResult {
-  const { startX, startY, endX, endY, cornerFirst = "x", direction: inputDirection } = input;
+  const { startX, startY, endX, endY, cornerFirst = "x", direction: inputDirection, variantId } = input;
 
   // Validate all coordinates are integers to prevent infinite loops
   if (typeof startX !== "number" || typeof startY !== "number" || typeof endX !== "number" || typeof endY !== "number" ||
@@ -455,6 +602,11 @@ export function placeBeltLine(
   if (inputDirection !== undefined && !isValidDirection(inputDirection)) {
     return { success: false, error: { code: "INVALID_INPUT", message: `Invalid direction: ${inputDirection}`, details: { direction: inputDirection } } };
   }
+
+  if (variantId !== undefined && (typeof variantId !== "string" || !isValidVariantForType("belt", variantId))) {
+    return { success: false, error: { code: "INVALID_INPUT", message: `Invalid belt variantId: ${String(variantId)}`, details: { variantId } } };
+  }
+  const normalizedVariant = normalizeVariantId(variantId);
 
   // Compute L-shaped path using Manhattan distance
   const path: { x: number; y: number }[] = [];
@@ -488,7 +640,8 @@ export function placeBeltLine(
   path.push({ x: endX, y: endY });
 
   // Validate all tiles in path first (before any world mutations)
-  let requiredIronPlate = 0;
+  const targetBeltCost = getBuildingCost("belt", normalizedVariant);
+  const netDeltas: Partial<Record<MaterialId, number>> = {};
 
   for (let i = 0; i < path.length; i++) {
     const { x, y } = path[i]!;
@@ -509,7 +662,20 @@ export function placeBeltLine(
     if (tile.buildingId !== null) {
       const existing = world.buildings[tile.buildingId];
       if (existing?.type === "belt" && !isHubTile(world, x, y)) {
-        // Existing belt direction will be updated in-place at 0 iron_plate cost
+        const existingVar = normalizeVariantId(existing.variantId);
+        if (variantId !== undefined && existingVar !== normalizedVariant) {
+          const oldCost = getBuildingCost("belt", existingVar);
+          const allMats = new Set<MaterialId>([
+            ...(Object.keys(oldCost) as MaterialId[]),
+            ...(Object.keys(targetBeltCost) as MaterialId[]),
+          ]);
+          for (const matId of allMats) {
+            const delta = (targetBeltCost[matId] ?? 0) - (oldCost[matId] ?? 0);
+            if (delta !== 0) {
+              netDeltas[matId] = (netDeltas[matId] ?? 0) + delta;
+            }
+          }
+        }
         continue;
       }
       return { success: false, error: { code: "COLLISION", message: `Path tile (${x},${y}) is occupied by building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
@@ -519,35 +685,63 @@ export function placeBeltLine(
       return { success: false, error: { code: "COLLISION", message: `Path tile (${x},${y}) is a hub tile`, details: { x, y } } };
     }
 
-    requiredIronPlate++;
+    for (const [mat, amt] of Object.entries(targetBeltCost)) {
+      if (amt === undefined || amt <= 0) continue;
+      const matId = mat as MaterialId;
+      netDeltas[matId] = (netDeltas[matId] ?? 0) + amt;
+    }
   }
 
-  // Check if belt is unlocked
+  // Check if belt and variant are unlocked
   if (!isBuildingUnlocked(world, "belt")) {
     return { success: false, error: { code: "TECH_LOCKED", message: `Building type belt is not unlocked`, details: { type: "belt" } } };
   }
+  if (!isVariantTechUnlocked(world, "belt", normalizedVariant)) {
+    const requiredTech = getRequiredTechForVariant("belt", normalizedVariant);
+    return {
+      success: false,
+      error: {
+        code: "VARIANT_LOCKED",
+        message: `Variant "belt:${normalizedVariant}" requires technology "${requiredTech}"`,
+        details: { type: "belt", variantId: normalizedVariant, requiredTech },
+      },
+    };
+  }
 
-  // Validate stockpile has enough iron_plate for empty tiles before placing any tile
-  const availableIronPlate = world.stockpile?.iron_plate ?? 0;
-  if (requiredIronPlate > 0 && availableIronPlate < requiredIronPlate) {
+  // Validate stockpile has enough resources before placing any tile
+  const required: Partial<Record<MaterialId, number>> = {};
+  const missing: Partial<Record<MaterialId, number>> = {};
+  for (const [mat, delta] of Object.entries(netDeltas)) {
+    if (delta === undefined || delta <= 0) continue;
+    const matId = mat as MaterialId;
+    required[matId] = delta;
+    const available = world.stockpile?.[matId] ?? 0;
+    if (available < delta) {
+      missing[matId] = delta - available;
+    }
+  }
+  if (Object.keys(missing).length > 0) {
     return {
       success: false,
       error: {
         code: "INSUFFICIENT_RESOURCES",
-        message: `Insufficient resources to place ${requiredIronPlate} belt tiles`,
+        message: `Insufficient resources to place belt line`,
         details: {
           type: "belt",
-          required: { iron_plate: requiredIronPlate },
-          missing: { iron_plate: requiredIronPlate - availableIronPlate },
+          variantId: normalizedVariant,
+          required,
+          missing,
         },
       },
     };
   }
 
-  // Deduct belt line cost from stockpile
+  // Atomically settle net cost on stockpile
   world.stockpile ??= {};
-  if (requiredIronPlate > 0) {
-    world.stockpile.iron_plate = (world.stockpile.iron_plate ?? 0) - requiredIronPlate;
+  for (const [mat, delta] of Object.entries(netDeltas)) {
+    if (delta === undefined || delta === 0) continue;
+    const matId = mat as MaterialId;
+    world.stockpile[matId] = (world.stockpile[matId] ?? 0) - delta;
   }
 
   // All validations passed, now place or update belts with directions
@@ -588,12 +782,16 @@ export function placeBeltLine(
     if (tile.buildingId !== null) {
       const existing = world.buildings[tile.buildingId]!;
       existing.direction = direction;
+      if (variantId !== undefined) {
+        existing.variantId = normalizedVariant;
+      }
       updatedIds.push(existing.id);
     } else {
       const buildingId = `b${world.nextBuildingId++}`;
       const building: BuildingState = {
         id: buildingId,
         type: "belt",
+        variantId: normalizedVariant,
         x,
         y,
         direction,
@@ -645,6 +843,7 @@ export function removeArea(
     return { success: false, error: { code: "INVALID_INPUT", message: `width and height must be >= 0`, details: { x, y, width, height } } };
   }
 
+  const removedIds = new Set<string>();
   let removedCount = 0;
 
   for (let ty = y; ty < y + height; ty++) {
@@ -659,26 +858,31 @@ export function removeArea(
 
       const building = world.buildings[tile.buildingId];
       if (!building || building.type === "hub") continue;
+      if (removedIds.has(building.id)) continue;
+      removedIds.add(building.id);
 
-      // Refund 100% of construction cost, minus repair cost if faulted
-      const cost = BUILDING_CATALOG[building.type]?.cost;
-      const repairDeduction = building.faulted ? getRepairCost(building.type) : {};
+      // Refund 100% of construction cost, minus repair/thermal maintenance deduction if faulted or high-heat
+      const cost = getBuildingCost(building.type, building.variantId);
+      const repairDeduction = getDismantleDeduction(building);
       world.stockpile ??= {};
-      if (cost) {
-        for (const [mat, amount] of Object.entries(cost)) {
-          if (amount === undefined || amount <= 0) continue;
-          const matId = mat as MaterialId;
-          const deducted = repairDeduction[matId] ?? 0;
-          const refundAmount = Math.max(0, amount - deducted);
-          if (refundAmount > 0) {
-            world.stockpile[matId] = (world.stockpile[matId] ?? 0) + refundAmount;
-          }
+      for (const [mat, amount] of Object.entries(cost)) {
+        if (amount === undefined || amount <= 0) continue;
+        const matId = mat as MaterialId;
+        const deducted = repairDeduction[matId] ?? 0;
+        const refundAmount = Math.max(0, amount - deducted);
+        if (refundAmount > 0) {
+          world.stockpile[matId] = (world.stockpile[matId] ?? 0) + refundAmount;
         }
       }
 
-      // Remove the building
-      delete world.buildings[tile.buildingId];
-      tile.buildingId = null;
+      // Clear all footprint tiles and remove the building
+      for (const fc of getFootprintTiles(building.x, building.y, building.type, building.variantId)) {
+        const fTile = getTile(world, fc.x, fc.y);
+        if (fTile && fTile.buildingId === building.id) {
+          fTile.buildingId = null;
+        }
+      }
+      delete world.buildings[building.id];
       removedCount++;
     }
   }
@@ -694,7 +898,7 @@ export function setRecipe(
   world: WorldState,
   input: SetRecipeInput
 ): ActionResult {
-  const { x, y, recipeId, filterMaterial, repair, undergroundMode } = input;
+  const { x, y, recipeId, filterMaterial, repair, undergroundMode, outputSplit } = input;
 
   // Validate coordinates are integers
   if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
@@ -710,7 +914,7 @@ export function setRecipe(
     return { success: false, error: { code: "NO_BUILDING", message: `No building at (${x},${y})`, details: { x, y } } };
   }
 
-  const building = world.buildings[tile.buildingId];
+  const building = resolveBuildingAt(world, x, y);
   if (!building) {
     return { success: false, error: { code: "BUILDING_NOT_FOUND", message: `Building ${tile.buildingId} not found`, details: { buildingId: tile.buildingId } } };
   }
@@ -759,9 +963,18 @@ export function setRecipe(
     }
   }
 
+  if (outputSplit !== undefined) {
+    if (outputSplit !== "balanced" && outputSplit !== "slag_right") {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Invalid outputSplit: ${String(outputSplit)}`, details: { outputSplit } } };
+    }
+    if (!supportsOutputSplit(building)) {
+      return { success: false, error: { code: "INCOMPATIBLE_BUILDING", message: `Building ${building.type}:${building.variantId ?? "standard"} does not support outputSplit`, details: { buildingType: building.type, variantId: building.variantId } } };
+    }
+  }
+
   let repairCostToSpend: Partial<Record<MaterialId, number>> | null = null;
   if (repair === true && building.faulted) {
-    const repairCost = getRepairCost(building.type);
+    const repairCost = getRepairCost(building.type, building.variantId);
     const required: Partial<Record<MaterialId, number>> = {};
     const missing: Partial<Record<MaterialId, number>> = {};
     for (const [mat, amount] of Object.entries(repairCost)) {
@@ -790,22 +1003,24 @@ export function setRecipe(
   const changes: Record<string, unknown> = {};
 
   if (repair === true) {
-    const wasFaulted = building.faulted;
-    if (wasFaulted && repairCostToSpend) {
+    if (building.faulted && repairCostToSpend) {
       world.stockpile ??= {};
       for (const [mat, amount] of Object.entries(repairCostToSpend)) {
         if (amount === undefined || amount <= 0) continue;
         const matId = mat as MaterialId;
         world.stockpile[matId] = (world.stockpile[matId] ?? 0) - amount;
       }
-    }
-    building.faulted = false;
-    building.load = 0;
-    building.blockedTicks = 0;
-    building.idleTicks = 0;
-    if (wasFaulted) {
+      building.faulted = false;
+      building.load = 0;
+      building.blockedTicks = 0;
+      building.idleTicks = 0;
       changes.repaired = true;
-      changes.costSpent = repairCostToSpend ?? {};
+      changes.costSpent = repairCostToSpend;
+    } else {
+      changes.repaired = false;
+      if (recipeId === undefined && filterMaterial === undefined && undergroundMode === undefined && outputSplit === undefined) {
+        changes.unchanged = true;
+      }
     }
   }
 
@@ -841,6 +1056,11 @@ export function setRecipe(
     changes.undergroundMode = building.undergroundMode;
   }
 
+  if (outputSplit !== undefined) {
+    building.outputSplit = outputSplit;
+    changes.outputSplit = outputSplit;
+  }
+
   return { success: true, worldTick: world.tick, changes };
 }
 
@@ -859,7 +1079,7 @@ export function repairAllBuildings(world: WorldState): ActionResult {
   world.stockpile ??= {};
 
   for (const building of faultedBuildings) {
-    const repairCost = getRepairCost(building.type);
+    const repairCost = getRepairCost(building.type, building.variantId);
     let canAfford = true;
     for (const [mat, amount] of Object.entries(repairCost)) {
       if (amount === undefined || amount <= 0) continue;
@@ -919,7 +1139,7 @@ export function rotateBuilding(
     return { success: false, error: { code: "NO_BUILDING", message: `No building at (${x},${y})`, details: { x, y } } };
   }
 
-  const building = world.buildings[tile.buildingId];
+  const building = resolveBuildingAt(world, x, y);
   if (!building) {
     return { success: false, error: { code: "BUILDING_NOT_FOUND", message: `Building ${tile.buildingId} not found`, details: { buildingId: tile.buildingId } } };
   }
@@ -941,8 +1161,109 @@ export function rotateBuilding(
 }
 
 // ============================================================================
-// batchActions
+// Snapshot & batchActions
 // ============================================================================
+
+export interface WorldSnapshot {
+  tiles: Tile[][];
+  buildings: Record<string, BuildingState>;
+  nextBuildingId: number;
+  stockpile: Partial<Record<MaterialId, number>> | undefined;
+  researchPoints: number | undefined;
+  unlockedTechs: string[];
+  endlessResearch: EndlessResearchState | undefined;
+}
+
+export function createWorldSnapshot(world: WorldState): WorldSnapshot {
+  const tilesClone = world.tiles.map((row) =>
+    row.map((tile) => ({
+      ...tile,
+      deposit: tile.deposit ? { ...tile.deposit } : null,
+    }))
+  );
+
+  const buildingsClone: Record<string, BuildingState> = {};
+  for (const [id, b] of Object.entries(world.buildings)) {
+    buildingsClone[id] = {
+      ...b,
+      inputBuffer: { ...b.inputBuffer },
+      outputBuffer: { ...b.outputBuffer },
+      beltItems: b.beltItems.map((item) => ({ ...item })),
+      ...(b.lastSentTick !== undefined ? { lastSentTick: b.lastSentTick } : {}),
+      ...(b.undergroundMode !== undefined ? { undergroundMode: b.undergroundMode } : {}),
+      ...(b.undergroundTransit !== undefined
+        ? { undergroundTransit: b.undergroundTransit.map((t) => ({ ...t })) }
+        : {}),
+      ...(b.fuelTicksRemaining !== undefined ? { fuelTicksRemaining: b.fuelTicksRemaining } : {}),
+      ...(b.rebateAcc !== undefined ? { rebateAcc: { ...b.rebateAcc } } : {}),
+      ...(b.utilizationHistory !== undefined
+        ? {
+            utilizationHistory: {
+              ...b.utilizationHistory,
+              words: [...b.utilizationHistory.words],
+            },
+          }
+        : {}),
+    };
+  }
+
+  return {
+    tiles: tilesClone,
+    buildings: buildingsClone,
+    nextBuildingId: world.nextBuildingId,
+    stockpile: world.stockpile ? { ...world.stockpile } : undefined,
+    researchPoints: world.researchPoints,
+    unlockedTechs: [...(world.unlockedTechs || [])],
+    endlessResearch: world.endlessResearch ? { ...world.endlessResearch } : undefined,
+  };
+}
+
+export function restoreWorldSnapshot(world: WorldState, snapshot: WorldSnapshot): void {
+  world.tiles = snapshot.tiles;
+  world.buildings = snapshot.buildings;
+  world.nextBuildingId = snapshot.nextBuildingId;
+  if (snapshot.stockpile !== undefined) {
+    world.stockpile = snapshot.stockpile;
+  } else {
+    delete world.stockpile;
+  }
+  if (snapshot.researchPoints !== undefined) {
+    world.researchPoints = snapshot.researchPoints;
+  } else {
+    delete world.researchPoints;
+  }
+  world.unlockedTechs = snapshot.unlockedTechs;
+  if (snapshot.endlessResearch !== undefined) {
+    world.endlessResearch = snapshot.endlessResearch;
+  } else {
+    delete world.endlessResearch;
+  }
+}
+
+function executeBatchActionItem(world: WorldState, action: BatchActionItem): ActionResult {
+  switch (action.kind) {
+    case "place_building":
+      return placeBuilding(world, action.input);
+    case "place_belt_line":
+      return placeBeltLine(world, action.input);
+    case "remove_area":
+      return removeArea(world, action.input);
+    case "set_recipe":
+      return setRecipe(world, action.input);
+    case "rotate_building":
+      return rotateBuilding(world, action.input);
+    case "unlock_tech":
+      return unlockTechAction(world, action.input?.techId as AnyTechId);
+    default:
+      return {
+        success: false,
+        error: {
+          code: "UNKNOWN_ACTION",
+          message: `Unknown action kind ${(action as { kind: string }).kind}`,
+        },
+      };
+  }
+}
 
 export function batchActions(
   world: WorldState,
@@ -950,102 +1271,73 @@ export function batchActions(
 ): ActionResult {
   const { actions, atomic = false } = input;
 
-  // Snapshot for atomic mode
-  let snapshot: {
-    tiles: Tile[][];
-    buildings: Record<string, BuildingState>;
-    nextBuildingId: number;
-    stockpile: Partial<Record<MaterialId, number>> | undefined;
-    researchPoints: number | undefined;
-    unlockedTechs: string[];
-    endlessResearch: EndlessResearchState | undefined;
-  } | null = null;
-
   if (atomic) {
-    // Deep clone tiles
-    const tilesClone = world.tiles.map(row => row.map(tile => ({ ...tile })));
-    // Deep clone buildings including buffers and beltItems
-    const buildingsClone: Record<string, BuildingState> = {};
-    for (const [id, b] of Object.entries(world.buildings)) {
-      buildingsClone[id] = {
-        ...b,
-        inputBuffer: { ...b.inputBuffer },
-        outputBuffer: { ...b.outputBuffer },
-        beltItems: b.beltItems.map(item => ({ ...item })),
-        ...(b.lastSentTick !== undefined ? { lastSentTick: b.lastSentTick } : {}),
-        ...(b.undergroundMode !== undefined ? { undergroundMode: b.undergroundMode } : {}),
-        ...(b.undergroundTransit !== undefined
-          ? { undergroundTransit: b.undergroundTransit.map(t => ({ ...t })) }
-          : {}),
-      };
+    const snapshot = createWorldSnapshot(world);
+    const results: ActionResult[] = [];
+
+    for (let i = 0; i < actions.length; i++) {
+      const action = actions[i]!;
+      const res = executeBatchActionItem(world, action);
+      results.push(res);
+
+      if (!res.success) {
+        restoreWorldSnapshot(world, snapshot);
+        return {
+          success: false,
+          error: {
+            code: "BATCH_FAILED",
+            message: `Action ${i} failed`,
+            details: { failedIndex: i, cause: (res as { error: ActionError }).error },
+          },
+        };
+      }
     }
-    snapshot = {
-      tiles: tilesClone,
-      buildings: buildingsClone,
-      nextBuildingId: world.nextBuildingId,
-      stockpile: world.stockpile ? { ...world.stockpile } : undefined,
-      researchPoints: world.researchPoints,
-      unlockedTechs: [...(world.unlockedTechs || [])],
-      endlessResearch: world.endlessResearch ? { ...world.endlessResearch } : undefined,
+
+    return {
+      success: true,
+      worldTick: world.tick,
+      changes: {
+        succeededCount: actions.length,
+        failedCount: 0,
+        results,
+      },
     };
   }
 
+  // Non-atomic mode: execute all actions without aborting on failure
+  const results: ActionResult[] = [];
+  let succeededCount = 0;
+  let failedCount = 0;
+
   for (let i = 0; i < actions.length; i++) {
     const action = actions[i]!;
-    let result: ActionResult;
-
-    switch (action.kind) {
-      case "place_building":
-        result = placeBuilding(world, action.input);
-        break;
-      case "place_belt_line":
-        result = placeBeltLine(world, action.input);
-        break;
-      case "remove_area":
-        result = removeArea(world, action.input);
-        break;
-      case "set_recipe":
-        result = setRecipe(world, action.input);
-        break;
-      default:
-        result = { success: false, error: { code: "UNKNOWN_ACTION", message: `Unknown action kind ${(action as { kind: string }).kind}` } };
-    }
-
-    if (!result.success) {
-      if (atomic && snapshot) {
-        // Restore snapshot
-        world.tiles = snapshot.tiles;
-        world.buildings = snapshot.buildings;
-        world.nextBuildingId = snapshot.nextBuildingId;
-        if (snapshot.stockpile !== undefined) {
-          world.stockpile = snapshot.stockpile;
-        } else {
-          delete world.stockpile;
-        }
-        if (snapshot.researchPoints !== undefined) {
-          world.researchPoints = snapshot.researchPoints;
-        } else {
-          delete world.researchPoints;
-        }
-        world.unlockedTechs = snapshot.unlockedTechs;
-        if (snapshot.endlessResearch !== undefined) {
-          world.endlessResearch = snapshot.endlessResearch;
-        } else {
-          delete world.endlessResearch;
-        }
-      }
-      return {
-        success: false,
-        error: {
-          code: "BATCH_FAILED",
-          message: `Action ${i} failed`,
-          details: { failedIndex: i, cause: (result as { error: ActionError }).error },
-        },
-      };
+    const res = executeBatchActionItem(world, action);
+    results.push(res);
+    if (res.success) {
+      succeededCount++;
+    } else {
+      failedCount++;
     }
   }
 
-  return { success: true, worldTick: world.tick };
+  if (failedCount > 0) {
+    return {
+      success: false,
+      worldTick: world.tick,
+      changes: { succeededCount, failedCount, results },
+      error: {
+        code: "BATCH_FAILED",
+        message: `${failedCount} action(s) failed`,
+        details: { succeededCount, failedCount, results },
+      },
+    };
+  }
+
+  return {
+    success: true,
+    worldTick: world.tick,
+    changes: { succeededCount, failedCount: 0, results },
+  };
 }
 
 // ============================================================================

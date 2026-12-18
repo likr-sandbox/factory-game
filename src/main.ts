@@ -3,8 +3,9 @@ import "./style.css";
 import * as Phaser from "phaser";
 import { createWorld, isHubTile } from "./sim/world";
 import { unlockTechAction, repairAllBuildings, setRecipe, rotateBuilding, removeArea } from "./sim/actions";
+import { manualUnlockToolNode } from "./sim/agentPolicy";
 import { isBuildingUnlocked } from "./sim/progression";
-import type { WorldState, AnyTechId, RepairAllChanges, TileHoverInfo } from "./sim/types";
+import type { WorldState, AnyTechId, BuildingType, ToolNodeId, RepairAllChanges, TileHoverInfo } from "./sim/types";
 import { stepTick } from "./sim/engine";
 import { createPhaserConfig } from "./game/config";
 import { FactoryScene } from "./game/FactoryScene";
@@ -16,9 +17,12 @@ import {
   applyRecipe,
   flipCornerFirst,
   eyedropAt,
+  setSelectedVariant,
+  setSelectedOutputSplit,
 } from "./game/input";
 import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG } from "./sim/catalog";
 import { isRecipeUnlocked } from "./sim/progression";
+import { getBuildingFootprint, isValidVariantForType, isVariantTechUnlocked } from "./sim/variants";
 import { getFactorySummary } from "./sim/query";
 import { isMuted, toggleMute, playSfx } from "./game/audio";
 import { mountHud, type HudHandle } from "./ui/hud";
@@ -356,6 +360,8 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     inputState.isDraggingDemolish = false;
     inputState.demolishStartX = null;
     inputState.demolishStartY = null;
+    inputState.selectedVariant = {};
+    inputState.selectedOutputSplit = "balanced";
     inputState.selectedRecipe = "iron_plate";
     inputState.selectedFilter = null;
     inputState.selectedUndergroundMode = null;
@@ -444,6 +450,16 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
       }
     },
+    onUnlockToolNode: (nodeId: ToolNodeId) => {
+      const result = manualUnlockToolNode(activeWorld, nodeId);
+      if (result.success) {
+        webmcpHandle?.syncTools?.();
+        syncUi({ syncScene: true });
+        paletteBar?.setFeedback(null);
+      } else {
+        paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
+      }
+    },
     onResetWorld: (seed) => {
       const newWorld = createWorld(seed);
       resetSimulationState(newWorld);
@@ -454,6 +470,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       paletteBar?.setFeedback(null);
       hud?.setSpeed?.(1);
       saveWorldToStorage(activeWorld, getSafeLocalStorage());
+      webmcpHandle?.syncTools?.();
       scene?.setContext(activeWorld, inputState);
       scene?.renderTerrainTilemap();
       syncUi({ syncScene: true, syncMinimap: true });
@@ -542,6 +559,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       hideAiActionBanner?.();
       hud?.setSpeed?.(1);
       saveWorldToStorage(activeWorld, getSafeLocalStorage());
+      webmcpHandle?.syncTools?.();
       scene?.setContext(activeWorld, inputState);
       scene?.renderTerrainTilemap();
       syncUi({ syncScene: true, syncMinimap: true });
@@ -646,6 +664,20 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       inputState.selectedUndergroundMode = mode;
       paletteBar?.sync(activeWorld, inputState);
     },
+    onSelectVariant: (buildingType, variantId) => {
+      setSelectedVariant(inputState, buildingType, variantId);
+      paletteBar?.sync(activeWorld, inputState);
+      syncLayoutCssVars();
+      if (!isVariantTechUnlocked(activeWorld, buildingType, variantId)) {
+        paletteBar?.setFeedback(formatActionErrorJa("VARIANT_LOCKED"));
+      } else {
+        paletteBar?.setFeedback(null);
+      }
+    },
+    onSelectOutputSplit: (mode) => {
+      setSelectedOutputSplit(inputState, mode);
+      paletteBar?.sync(activeWorld, inputState);
+    },
     onFlipCorner: () => {
       flipCornerFirst(inputState);
       paletteBar?.sync(activeWorld, inputState);
@@ -729,6 +761,15 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     },
     onSetUndergroundMode: (x, y, undergroundMode) => {
       const result = setRecipe(activeWorld, { x, y, undergroundMode });
+      if (!result.success) {
+        paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
+      } else {
+        paletteBar?.setFeedback(null);
+      }
+      syncUi({ syncScene: true });
+    },
+    onSetOutputSplit: (x, y, outputSplit) => {
+      const result = setRecipe(activeWorld, { x, y, outputSplit });
       if (!result.success) {
         paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
       } else {
@@ -1213,6 +1254,12 @@ export function formatActionErrorJa(code?: string): string {
       return "この施設は回転できません";
     case "ALREADY_UNLOCKED":
       return "このテクノロジーは既に解放されています";
+    case "TOOL_LOCKED":
+      return "AIツールノードが未解放です";
+    case "VARIANT_LOCKED":
+      return "この設備バリアントは未解放です";
+    case "INSUFFICIENT_AP":
+      return "AIの行動ポイント(AP)が不足しています";
     case "INVALID_SAVE":
       return "セーブデータの形式が不正です";
     default:
@@ -1292,7 +1339,24 @@ export function computeWebMcpHighlightBounds(
   }
 
   switch (toolName) {
-    case "place_building":
+    case "place_building": {
+      if (isFiniteNumber(input.x) && isFiniteNumber(input.y)) {
+        let width = 1;
+        let height = 1;
+        if (
+          typeof input.type === "string" &&
+          Object.prototype.hasOwnProperty.call(BUILDING_CATALOG, input.type) &&
+          typeof input.variantId === "string" &&
+          isValidVariantForType(input.type as BuildingType, input.variantId)
+        ) {
+          const fp = getBuildingFootprint(input.type as BuildingType, input.variantId);
+          width = fp.width;
+          height = fp.height;
+        }
+        return { x: input.x, y: input.y, width, height };
+      }
+      return null;
+    }
     case "set_recipe":
     case "rotate_building": {
       if (isFiniteNumber(input.x) && isFiniteNumber(input.y)) {

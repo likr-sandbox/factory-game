@@ -1,8 +1,16 @@
 // Catalog definitions for materials, buildings, recipes, techs, and quests
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
-import type { MaterialId, BuildingType, RecipeId, TechId, RecipeSpecSummary } from "./types";
+import type { MaterialId, BuildingType, BuildingState, RecipeId, TechId, RecipeSpecSummary } from "./types";
 import { TICKS_PER_MINUTE, TICKS_PER_SECOND } from "./constants";
+import {
+  getBuildingCost,
+  getVariantBeltCapacity,
+  getVariantBeltMoveInterval,
+  getVariantUndergroundRange,
+  getVariantUndergroundTransitCapacity,
+  getVariantUndergroundTransitStepMultiplier,
+} from "./variants";
 
 // ============================================================================
 // Balance Constants
@@ -12,6 +20,9 @@ export const MINING_INTERVAL = 60;
 export const BELT_MOVE_INTERVAL = 10;
 export const BELT_CAPACITY = 3;
 export const UNDERGROUND_RANGE = 4;
+export const MAX_UNDERGROUND_TRANSIT = 4;
+export const OVERLOAD_THRESHOLD = 120 * TICKS_PER_SECOND; // 7200 (120s at 60 TPS)
+export const HIGH_HEAT_DISMANTLE_RATIO = 0.50;
 export const MAX_OUTPUT_BUFFER = 10;
 export const MIN_INPUT_BUFFER_PER_MATERIAL = 6;
 export const INPUT_BUFFER_MULTIPLIER = 3;
@@ -99,17 +110,69 @@ export interface RecipeEntry {
 export type RecipeDefinition = RecipeEntry;
 export type { RecipeSpecSummary };
 
-export function getRepairCost(type: BuildingType): Partial<Record<MaterialId, number>> {
-  const entry = Object.prototype.hasOwnProperty.call(BUILDING_CATALOG, type)
-    ? BUILDING_CATALOG[type]
-    : undefined;
-  if (!entry?.cost) return {};
+export function getBeltMoveInterval(building: Pick<BuildingState, "type" | "variantId">): number {
+  return getVariantBeltMoveInterval(building);
+}
+
+export function getBeltCapacity(building: Pick<BuildingState, "type" | "variantId">): number {
+  return getVariantBeltCapacity(building);
+}
+
+export function getUndergroundRange(building: Pick<BuildingState, "type" | "variantId">): number {
+  return getVariantUndergroundRange(building);
+}
+
+export function getUndergroundTransitCapacity(building: Pick<BuildingState, "type" | "variantId">): number {
+  return getVariantUndergroundTransitCapacity(building);
+}
+
+export function getUndergroundTransitTicks(
+  building: Pick<BuildingState, "type" | "variantId">,
+  step: number
+): number {
+  return Math.max(
+    getBeltMoveInterval(building),
+    step * getVariantUndergroundTransitStepMultiplier(building)
+  );
+}
+
+export function getRepairCost(type: BuildingType, variantId?: string): Partial<Record<MaterialId, number>> {
+  const cost = getBuildingCost(type, variantId);
   const repairCost: Partial<Record<MaterialId, number>> = {};
-  for (const [mat, amount] of Object.entries(entry.cost)) {
+  for (const [mat, amount] of Object.entries(cost)) {
     if (amount === undefined || amount <= 0) continue;
     repairCost[mat as MaterialId] = Math.max(1, Math.floor(amount * 0.25));
   }
   return repairCost;
+}
+
+export function getDismantleDeduction(building: BuildingState): Partial<Record<MaterialId, number>> {
+  const repairCost = getRepairCost(building.type, building.variantId);
+  if (building.faulted) {
+    return repairCost;
+  }
+
+  const loadRatio = building.load / OVERLOAD_THRESHOLD;
+  if (loadRatio < HIGH_HEAT_DISMANTLE_RATIO) {
+    return {};
+  }
+
+  const cost = getBuildingCost(building.type, building.variantId);
+  const deduction: Partial<Record<MaterialId, number>> = {};
+  const clampedRatio = Math.min(1, loadRatio);
+
+  for (const [mat, repairAmt] of Object.entries(repairCost)) {
+    if (repairAmt === undefined || repairAmt <= 0) continue;
+    const matId = mat as MaterialId;
+    const rawDeduction = Math.max(1, Math.floor(repairAmt * clampedRatio));
+    const maxRefund = cost[matId] ?? rawDeduction;
+    const cappedDeduction = Math.min(maxRefund, rawDeduction);
+    if (cappedDeduction > 0) {
+      deduction[matId] = cappedDeduction;
+    }
+  }
+
+  return deduction;
 }
 
 function formatMaterialQuantities(quantities: Partial<Record<MaterialId, number>>): string {
@@ -347,6 +410,40 @@ export const TECH_CATALOG: Record<string, TechEntry> = {
     prerequisites: ["electronics"],
     requiredDeliveries: { microchip: 10 },
     unlocks: ["automation_module"],
+  },
+  "heavy_industry": {
+    id: "heavy_industry",
+    nameJa: "重工業機械化",
+    description: "2×2大型設備（露天掘削機・アーク電気炉・重圧プレス・蒸気タービン）をアンロック",
+    cost: 180,
+    prerequisites: ["sensor"],
+    requiredDeliveries: { iron_gear: 15 },
+    unlocks: ["strip_excavator", "arc_smelter", "press_assembler", "steam_turbine"],
+  },
+  "precision_engineering": {
+    id: "precision_engineering",
+    nameJa: "精密省エネ工学",
+    description: "精密省エネ設備（深層ボーリング・蓄熱炉・クリーンルーム・太陽光・精製分離炉）をアンロック",
+    cost: 180,
+    prerequisites: ["filter_splitter"],
+    requiredDeliveries: { copper_wire: 24 },
+    unlocks: ["deep_bore", "recuperative_kiln", "cleanroom_fab", "solar_array", "refining_separator"],
+  },
+  "express_logistics": {
+    id: "express_logistics",
+    nameJa: "高速物流ネットワーク",
+    description: "高速エクスプレスベルト・大容量バッファベルト・長距離ブリッジをアンロック",
+    cost: 160,
+    prerequisites: ["underground_belt"],
+    unlocks: ["express_belt", "buffer_belt", "long_bridge"],
+  },
+  "wide_telemetry": {
+    id: "wide_telemetry",
+    nameJa: "広域テレメトリ",
+    description: "広域レーダー（5×5監視）と全域一括修理シナジーをアンロック",
+    cost: 170,
+    prerequisites: ["sensor", "advanced_smelting"],
+    unlocks: ["wide_radar"],
   },
 };
 

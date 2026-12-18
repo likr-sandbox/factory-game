@@ -144,6 +144,35 @@ export const UI_PALETTE = {
 };
 
 // ============================================================================
+// Wave 1 Variant Palettes (cohesive SC2K daylight industrial tones)
+// ============================================================================
+
+export const VARIANT_PALETTE = {
+  excavatorYellow: entry("#E2AC2A"),     // Construction yellow gantry
+  excavatorCharcoal: entry("#3B424D"),   // Heavy crawler undercarriage
+  arcGunmetal: entry("#4A5563"),         // Electric arc furnace shell
+  arcCopper: entry("#C46A34"),           // Copper transformer coils
+  arcDischarge: entry("#8EE8FF"),        // Blue-white electric arc
+  pressOrange: entry("#D4622A"),         // Heavy hydraulic press gantry
+  pressSteel: entry("#363D48"),          // Dark structural press frame
+  turbineConcrete: entry("#9EA6B2"),     // Hyperbolic concrete cooling tower
+  turbineHall: entry("#4E6378"),         // Steel turbine hall
+  radiatorFin: entry("#6D7A8C"),         // Dry radiator fin bank
+  deepBoreTeal: entry("#2E788A"),        // Precision deep bore chassis
+  deepBoreCyan: entry("#5ED3E8"),        // Depth sensor cyan ring
+  kilnCream: entry("#D9CDB4"),           // Refractory ceramic dome
+  kilnCopper: entry("#C46F38"),          // Heat-recovery copper piping
+  cleanroomWhite: entry("#E6ECF2"),      // Cleanroom white cladding
+  cleanroomGlass: entry("#6BC4DC"),      // Cyan cleanroom dome glass
+  solarNavy: entry("#1E3C72"),           // Photovoltaic dark navy cell
+  solarFrame: entry("#B6C0CC"),          // Aluminum rack frame
+  expressAluminum: entry("#9EB2C7"),     // Silver-blue aluminum rail
+  expressCyanLed: entry("#47D1F5"),      // High-speed cyan guide LED
+  bufferIron: entry("#444B56"),          // Dark-iron heavy belt slats
+  bufferHazard: entry("#E6AE2E"),        // Safety guard amber-yellow
+};
+
+// ============================================================================
 // Helper Functions
 // ============================================================================
 

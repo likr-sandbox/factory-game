@@ -1,9 +1,41 @@
 // Manual input controller for gameplay tool state and action dispatchers
-import type { WorldState, Direction, BuildingState, RecipeId, MaterialId, ActionResult, ActionError, BuildingType, UndergroundMode } from "../sim/types";
-import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, inferUndergroundMode, resolveTerminalBeltDirection } from "../sim/actions";
+import type {
+  WorldState,
+  Direction,
+  BuildingState,
+  RecipeId,
+  MaterialId,
+  ActionResult,
+  ActionError,
+  BuildingType,
+  BuildingVariantId,
+  OutputSplitMode,
+  UndergroundMode,
+} from "../sim/types";
+import {
+  placeBuilding,
+  placeBeltLine,
+  removeArea,
+  setRecipe,
+  rotateBuilding,
+  inferUndergroundMode,
+  resolveBuildingAt,
+  resolveTerminalBeltDirection,
+} from "../sim/actions";
 import { isHubTile, getTile, inBounds } from "../sim/world";
-import { RECIPE_CATALOG, BUILDING_CATALOG, MATERIAL_CATALOG, getRepairCost } from "../sim/catalog";
+import { RECIPE_CATALOG, MATERIAL_CATALOG, getDismantleDeduction } from "../sim/catalog";
 import { isRecipeUnlocked, isBuildingUnlocked } from "../sim/progression";
+import {
+  DEFAULT_VARIANT_ID,
+  getBuildingCost,
+  getBuildingFootprint,
+  getFootprintTiles,
+  getRequiredTechForVariant,
+  isValidVariantForType,
+  isVariantTechUnlocked,
+  normalizeVariantId,
+  supportsOutputSplit,
+} from "../sim/variants";
 
 export type InputMode = "place" | "pan" | "demolish" | "inspect";
 export type PlacementValidity = "valid" | "replace" | "invalid";
@@ -11,6 +43,8 @@ export type PlacementValidity = "valid" | "replace" | "invalid";
 export interface InputState {
   mode: InputMode;
   selectedBuilding: Exclude<BuildingType, "hub"> | null;
+  selectedVariant?: Partial<Record<Exclude<BuildingType, "hub">, BuildingVariantId>>;
+  selectedOutputSplit?: OutputSplitMode;
   direction: Direction;
   selectedRecipe: RecipeId | null;
   selectedFilter: MaterialId | null;
@@ -37,6 +71,8 @@ export interface DemolishRect {
 const initialState: InputState = {
   mode: "place",
   selectedBuilding: "belt",
+  selectedVariant: {},
+  selectedOutputSplit: "balanced",
   direction: "E",
   selectedRecipe: "iron_plate",
   selectedFilter: null,
@@ -54,7 +90,35 @@ const initialState: InputState = {
 };
 
 export function createInputState(): InputState {
-  return { ...initialState };
+  return {
+    ...initialState,
+    selectedVariant: {},
+  };
+}
+
+export function getSelectedVariant(
+  state: InputState,
+  buildingType: Exclude<BuildingType, "hub"> | null = state.selectedBuilding
+): BuildingVariantId {
+  if (!buildingType) return DEFAULT_VARIANT_ID;
+  return normalizeVariantId(state.selectedVariant?.[buildingType]);
+}
+
+export function setSelectedVariant(
+  state: InputState,
+  buildingType: Exclude<BuildingType, "hub">,
+  variantId: BuildingVariantId
+): void {
+  state.selectedVariant ??= {};
+  state.selectedVariant[buildingType] = normalizeVariantId(variantId);
+}
+
+export function getSelectedOutputSplit(state: InputState): OutputSplitMode {
+  return state.selectedOutputSplit ?? "balanced";
+}
+
+export function setSelectedOutputSplit(state: InputState, mode: OutputSplitMode): void {
+  state.selectedOutputSplit = mode;
 }
 
 export function rotateDirection(dir: Direction): Direction {
@@ -122,15 +186,16 @@ export function handleTileClick(
     const filter = state.selectedBuilding === "splitter" || state.selectedBuilding === "filter_splitter"
       ? state.selectedFilter ?? undefined
       : undefined;
+    const variantId = getSelectedVariant(state, state.selectedBuilding);
+    const outputSplit = supportsOutputSplit({ type: state.selectedBuilding, variantId })
+      ? getSelectedOutputSplit(state)
+      : undefined;
     let undergroundMode: UndergroundMode | undefined = undefined;
     if (state.selectedBuilding === "underground_belt") {
       if (state.selectedUndergroundMode != null) {
         undergroundMode = state.selectedUndergroundMode;
       } else if (Number.isInteger(x) && Number.isInteger(y)) {
-        const existingTile = getTile(world, x, y);
-        const existingBuilding = existingTile?.buildingId
-          ? world.buildings[existingTile.buildingId]
-          : undefined;
+        const existingBuilding = resolveBuildingAt(world, x, y);
         if (existingBuilding?.type === "underground_belt") {
           undergroundMode = undefined;
         } else {
@@ -141,16 +206,18 @@ export function handleTileClick(
     return placeBuilding(world, {
       x, y,
       type: state.selectedBuilding,
+      variantId,
       direction: state.direction,
       recipeId: recipe,
       filterMaterial: filter,
       undergroundMode,
+      ...(outputSplit !== undefined ? { outputSplit } : {}),
     });
   } else if (state.mode === "demolish") {
     return removeArea(world, { x, y, width: 1, height: 1 });
   } else if (state.mode === "pan") {
-    const tile = getTile(world, x, y);
-    if (tile?.buildingId) {
+    const building = resolveBuildingAt(world, x, y);
+    if (building) {
       state.inspectedCoord = { x, y };
     } else {
       state.inspectedCoord = null;
@@ -180,6 +247,7 @@ export function endBeltDrag(world: WorldState, state: InputState, endX: number, 
     endY,
     cornerFirst: state.cornerFirst,
     direction: state.direction,
+    variantId: getSelectedVariant(state, "belt"),
   });
   state.isDraggingBelt = false;
   state.dragStartX = null;
@@ -264,12 +332,7 @@ export function eyedropAt(
     return false;
   }
 
-  const tile = getTile(world, x, y);
-  if (!tile?.buildingId) {
-    return false;
-  }
-
-  const building: BuildingState | undefined = world.buildings[tile.buildingId];
+  const building: BuildingState | undefined = resolveBuildingAt(world, x, y);
   if (!building || building.type === "hub") {
     return false;
   }
@@ -277,8 +340,13 @@ export function eyedropAt(
   cancelBeltDrag(state);
   cancelDemolishDrag(state);
 
+  const variantId = normalizeVariantId(building.variantId);
   state.mode = "place";
   state.selectedBuilding = building.type;
+  setSelectedVariant(state, building.type, variantId);
+  if (supportsOutputSplit(building) || building.outputSplit !== undefined) {
+    setSelectedOutputSplit(state, building.outputSplit ?? "balanced");
+  }
   state.direction = building.direction;
   state.selectedRecipe = building.recipeId ?? null;
   state.selectedFilter = building.filterMaterial ?? null;
@@ -321,31 +389,59 @@ export function getPlacementStatus(
     return { status: "invalid", error: { code: "INVALID_INPUT", message: `x and y must be integers`, details: { x, y } } };
   }
 
-  // Check bounds
-  if (!inBounds(world, x, y)) {
-    return { status: "invalid", error: { code: "OUT_OF_BOUNDS", message: `Position (${x},${y}) is out of bounds`, details: { x, y } } };
+  const variantId = getSelectedVariant(state, buildingType);
+  if (!isValidVariantForType(buildingType, variantId)) {
+    return { status: "invalid", error: { code: "INVALID_INPUT", message: `Unknown variantId "${variantId}" for ${buildingType}`, details: { x, y, type: buildingType, variantId } } };
   }
 
-  const tile = getTile(world, x, y)!;
+  const newFootprint = getBuildingFootprint(buildingType, variantId);
+  const footprintCoords = getFootprintTiles(x, y, buildingType, variantId);
 
-  // Check terrain (only grass allowed)
-  if (tile.terrain === "water" || tile.terrain === "rock") {
-    return { status: "invalid", error: { code: "INVALID_TERRAIN", message: `Cannot place on ${tile.terrain}`, details: { x, y, terrain: tile.terrain } } };
+  // Check bounds across full footprint
+  for (const fc of footprintCoords) {
+    if (!inBounds(world, fc.x, fc.y)) {
+      return { status: "invalid", error: { code: "OUT_OF_BOUNDS", message: `Position (${fc.x},${fc.y}) is out of bounds`, details: { x: fc.x, y: fc.y } } };
+    }
+  }
+
+  // Check terrain (only grass allowed) across full footprint
+  for (const fc of footprintCoords) {
+    const t = getTile(world, fc.x, fc.y)!;
+    if (t.terrain === "water" || t.terrain === "rock") {
+      return { status: "invalid", error: { code: "INVALID_TERRAIN", message: `Cannot place on ${t.terrain}`, details: { x: fc.x, y: fc.y, terrain: t.terrain } } };
+    }
   }
 
   // Check hub type (cannot place on hub tiles) - check BEFORE occupied check
-  if (isHubTile(world, x, y)) {
-    return { status: "invalid", error: { code: "HUB_PROTECTED", message: `Cannot place on hub tile`, details: { x, y } } };
+  for (const fc of footprintCoords) {
+    if (isHubTile(world, fc.x, fc.y)) {
+      return { status: "invalid", error: { code: "HUB_PROTECTED", message: `Cannot place on hub tile`, details: { x: fc.x, y: fc.y } } };
+    }
   }
 
-  // Check if building type is unlocked
+  // Check if building type and variant are unlocked
   if (!isBuildingUnlocked(world, buildingType)) {
     return { status: "invalid", error: { code: "TECH_LOCKED", message: `Building type ${buildingType} is not unlocked`, details: { x, y, type: buildingType } } };
   }
+  if (!isVariantTechUnlocked(world, buildingType, variantId)) {
+    const requiredTech = getRequiredTechForVariant(buildingType, variantId);
+    return {
+      status: "invalid",
+      error: {
+        code: "VARIANT_LOCKED",
+        message: `Variant "${buildingType}:${variantId}" requires technology "${requiredTech}"`,
+        details: { type: buildingType, variantId, requiredTech },
+      },
+    };
+  }
 
-  // Miner must be placed on deposit with remaining > 0
+  // Miner must cover at least 1 deposit with remaining > 0
   if (buildingType === "miner") {
-    if (!tile.deposit || tile.deposit.remaining <= 0) {
+    const hasDeposit = footprintCoords.some((fc) => {
+      const ft = getTile(world, fc.x, fc.y);
+      return Boolean(ft?.deposit && ft.deposit.remaining > 0);
+    });
+    if (!hasDeposit) {
       return { status: "invalid", error: { code: "NO_DEPOSIT", message: `Miner requires a deposit with remaining > 0`, details: { x, y } } };
     }
   }
@@ -399,15 +495,61 @@ export function getPlacementStatus(
     }
   }
 
-  // Check if occupied by existing building -> smart replacement matrix & net cost
-  if (tile.buildingId !== null) {
-    const existing = world.buildings[tile.buildingId];
-    if (!existing || existing.type === "hub") {
-      return { status: "invalid", error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+  // Check if occupied by existing building(s) across footprint -> smart replacement matrix & net cost
+  const intersecting = new Map<string, BuildingState>();
+  for (const fc of footprintCoords) {
+    const ft = getTile(world, fc.x, fc.y)!;
+    if (ft.buildingId !== null) {
+      const b = world.buildings[ft.buildingId];
+      if (!b) {
+        return { status: "invalid", error: { code: "OCCUPIED", message: `Tile (${fc.x},${fc.y}) already has building ${ft.buildingId}`, details: { x: fc.x, y: fc.y, buildingId: ft.buildingId } } };
+      }
+      intersecting.set(b.id, b);
+    }
+  }
+
+  if (intersecting.size > 1) {
+    return {
+      status: "invalid",
+      error: {
+        code: "SIZE_MISMATCH_ON_REPLACE",
+        message: `Cannot replace multiple existing buildings with ${buildingType}:${variantId}`,
+        details: { x, y, intersectingIds: Array.from(intersecting.keys()) },
+      },
+    };
+  }
+
+  if (intersecting.size === 1) {
+    const existing = intersecting.values().next().value!;
+    if (existing.type === "hub") {
+      return { status: "invalid", error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${existing.id}`, details: { x, y, buildingId: existing.id } } };
+    }
+
+    const existingFootprint = getBuildingFootprint(existing.type, existing.variantId);
+    if (
+      existingFootprint.width !== newFootprint.width ||
+      existingFootprint.height !== newFootprint.height ||
+      existing.x !== x ||
+      existing.y !== y
+    ) {
+      return {
+        status: "invalid",
+        error: {
+          code: "SIZE_MISMATCH_ON_REPLACE",
+          message: `Replacement size/origin mismatch at (${x},${y})`,
+          details: {
+            x,
+            y,
+            existingOrigin: { x: existing.x, y: existing.y },
+            existingFootprint,
+            newFootprint,
+          },
+        },
+      };
     }
 
     const isSameType = existing.type === buildingType;
-    const isBeltToNonHub = existing.type === "belt" && buildingType !== "belt";
+    const isBeltToNonHub = existing.type === "belt" && buildingType !== "belt" && newFootprint.width === 1 && newFootprint.height === 1;
     const isBidirectionalPair =
       (existing.type === "splitter" && buildingType === "filter_splitter") ||
       (existing.type === "filter_splitter" && buildingType === "splitter") ||
@@ -415,10 +557,11 @@ export function getPlacementStatus(
       (existing.type === "belt" && buildingType === "underground_belt");
 
     if (!isSameType && !isBeltToNonHub && !isBidirectionalPair) {
-      return { status: "invalid", error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${tile.buildingId}`, details: { x, y, buildingId: tile.buildingId } } };
+      return { status: "invalid", error: { code: "OCCUPIED", message: `Tile (${x},${y}) already has building ${existing.id}`, details: { x, y, buildingId: existing.id } } };
     }
 
-    if (isSameType) {
+    const existingVariant = normalizeVariantId(existing.variantId);
+    if (isSameType && existingVariant === variantId) {
       if (
         buildingType === "underground_belt" &&
         state.selectedUndergroundMode === "out" &&
@@ -453,10 +596,10 @@ export function getPlacementStatus(
       };
     }
 
-    // Rules 1 & 2: net cost validation against stockpile (deduct repair cost if faulted)
-    const refund = BUILDING_CATALOG[existing.type].cost;
-    const repairDeduction = existing.faulted ? getRepairCost(existing.type) : {};
-    const newCost = BUILDING_CATALOG[buildingType].cost;
+    // Rules 1 & 2: net cost validation against stockpile (deduct repair/thermal cost if faulted/high-heat)
+    const refund = getBuildingCost(existing.type, existing.variantId);
+    const repairDeduction = getDismantleDeduction(existing);
+    const newCost = getBuildingCost(buildingType, variantId);
     const missing: Partial<Record<MaterialId, number>> = {};
     const mats = new Set([...Object.keys(refund), ...Object.keys(newCost)]);
     for (const mat of mats) {
@@ -484,8 +627,8 @@ export function getPlacementStatus(
     return { status: "replace" };
   }
 
-  // Empty tile: check stockpile cost
-  const cost = BUILDING_CATALOG[buildingType].cost;
+  // Empty tile(s): check stockpile cost
+  const cost = getBuildingCost(buildingType, variantId);
   const missing: Partial<Record<MaterialId, number>> = {};
   for (const [mat, amount] of Object.entries(cost)) {
     if (amount === undefined || amount <= 0) continue;

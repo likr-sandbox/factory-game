@@ -21,6 +21,7 @@ import {
   HIGH_LOAD_RECIPES,
   JAM_ALERT_THRESHOLD,
   RECYCLER_CRAFT_TICKS,
+  getSensorProtectionMode,
 } from "../../src/sim/reliability";
 import { createWorld, getTile, directionDelta } from "../../src/sim/world";
 import { stepTicks } from "../../src/sim/engine";
@@ -281,6 +282,59 @@ describe("processUndergroundBelts", () => {
     expect(e3.beltItems).toHaveLength(0);
   });
 
+  it("long_bridge pairs at range 8 with transit max(6, step*3) and crosses standard bridges independently", () => {
+    const world = createTestWorld(14, 5);
+    const lbIn = addBuilding(world, "underground_belt", 1, 2, "E");
+    lbIn.variantId = "long_bridge";
+    lbIn.undergroundMode = "in";
+    lbIn.undergroundTransit = [];
+
+    // Standard bridge in the middle on the same row
+    const stdIn = addBuilding(world, "underground_belt", 3, 2, "E");
+    stdIn.variantId = "standard";
+    stdIn.undergroundMode = "in";
+    stdIn.undergroundTransit = [];
+    const stdOut = addBuilding(world, "underground_belt", 5, 2, "E");
+    stdOut.variantId = "standard";
+    stdOut.undergroundMode = "out";
+
+    const lbOut = addBuilding(world, "underground_belt", 9, 2, "E"); // step = 8
+    lbOut.variantId = "long_bridge";
+    lbOut.undergroundMode = "out";
+
+    lbIn.beltItems = [{ material: "steel_plate", movedAtTick: 0 }];
+    stdIn.beltItems = [{ material: "iron_plate", movedAtTick: 0 }];
+
+    world.tick = 1;
+    processUndergroundBelts(world);
+    expect(lbIn.undergroundTransit).toEqual([{ material: "steel_plate", readyAtTick: 25 }]);
+    expect(stdIn.undergroundTransit).toEqual([{ material: "iron_plate", readyAtTick: 11 }]);
+
+    world.tick = 11;
+    processUndergroundBelts(world);
+    expect(stdOut.beltItems.map((i) => i.material)).toEqual(["iron_plate"]);
+    expect(lbOut.beltItems).toHaveLength(0);
+
+    world.tick = 25;
+    processUndergroundBelts(world);
+    expect(lbOut.beltItems.map((i) => i.material)).toEqual(["steel_plate"]);
+
+    // step = 9 exceeds long_bridge max span (8)
+    const world9 = createTestWorld(14, 5);
+    const lbIn9 = addBuilding(world9, "underground_belt", 1, 2, "E");
+    lbIn9.variantId = "long_bridge";
+    lbIn9.undergroundMode = "in";
+    const lbOut9 = addBuilding(world9, "underground_belt", 10, 2, "E");
+    lbOut9.variantId = "long_bridge";
+    lbOut9.undergroundMode = "out";
+    lbIn9.beltItems = [{ material: "copper_plate", movedAtTick: 0 }];
+
+    world9.tick = 1;
+    processUndergroundBelts(world9);
+    expect(lbIn9.beltItems).toHaveLength(1);
+    expect(lbOut9.beltItems).toHaveLength(0);
+  });
+
   it("preserves items with zero loss when unpaired, when 'out' is demolished mid-transit, or when downstream backs up", () => {
     // 1) Unpaired "in" keeps items safely in beltItems
     const wUnpaired = createTestWorld(10, 5);
@@ -446,6 +500,38 @@ describe("processRecyclers", () => {
     // Since canAcceptItem returns false for non-slag, nothing should be added
     expect(recycler.inputBuffer.iron_plate).toBeUndefined();
   });
+
+  it("refining_separator crafts at 60 ticks/slag and extracts iron_plate/copper_plate alternately every 4 slag", () => {
+    const world = createTestWorld(5, 5);
+    world.stockpile = {};
+    const sep = addBuilding(world, "recycler", 2, 2, "N");
+    sep.variantId = "refining_separator";
+    sep.inputBuffer = { slag: 12 };
+
+    // 59 ticks: not complete yet
+    for (let i = 0; i < 59; i++) {
+      world.tick = i + 1;
+      processRecyclers(world);
+    }
+    expect(sep.outputBuffer.silica_sand ?? 0).toBe(0);
+
+    // 60th tick: 1st slag processed
+    world.tick = 60;
+    processRecyclers(world);
+    expect(sep.outputBuffer.silica_sand).toBe(1);
+    expect(sep.recycleExtractCounter).toBe(1);
+    expect(world.stockpile).toEqual({});
+
+    // Drain output periodically and process up to 12 slag (counts 4=iron, 8=copper, 12=iron)
+    for (let t = 61; t <= 720; t++) {
+      sep.outputBuffer = {};
+      world.tick = t;
+      processRecyclers(world);
+    }
+    expect(sep.recycleExtractCounter).toBe(12);
+    expect(world.stockpile.iron_plate).toBe(2);
+    expect(world.stockpile.copper_plate).toBe(1);
+  });
 });
 
 // ============================================================================
@@ -509,6 +595,35 @@ describe("processSensors and collectSensorAlerts", () => {
     const depletedAlert = alerts.find((a: { buildingId: string; alertType: string; message: string }) => a.alertType === "depleted");
     expect(depletedAlert).toBeDefined();
     expect(depletedAlert!.buildingId).toBe(miner.id);
+  });
+
+  it("wide_radar monitors 5x5 Chebyshev <= 2, mitigates heat at 0.8x with no clamp, and yields to standard sensor precedence", () => {
+    const world = createTestWorld(8, 8);
+    const radar = addBuilding(world, "sensor", 2, 2, "N");
+    radar.variantId = "wide_radar";
+
+    const farSmelter = addBuilding(world, "smelter", 4, 4, "E"); // Chebyshev distance = 2
+    farSmelter.recipeId = "steel_plate";
+    farSmelter.inputBuffer = { iron_plate: 100, coal: 100 };
+    farSmelter.blockedTicks = JAM_ALERT_THRESHOLD;
+    addBuilding(world, "belt", 5, 4, "E");
+
+    expect(isSensorProtected(world, farSmelter)).toBe(true);
+    expect(getSensorProtectionMode(world, farSmelter)).toBe("wide_radar");
+    expect(collectSensorAlerts(world).some((a) => a.buildingId === farSmelter.id && a.alertType === "jam")).toBe(true);
+
+    // Heat rate is 0.8 * 0.25 = 0.20/t and does NOT clamp at 55%
+    farSmelter.load = OVERLOAD_THRESHOLD * 0.6;
+    world.tick = 1;
+    updateReliabilityAndOverload(world);
+    expect(farSmelter.load).toBeCloseTo(OVERLOAD_THRESHOLD * 0.6 + 0.2, 6);
+
+    // Adding a standard sensor covering farSmelter gives standard precedence (0.5x rate + 55% clamp)
+    addBuilding(world, "sensor", 3, 4, "N");
+    expect(getSensorProtectionMode(world, farSmelter)).toBe("standard");
+    world.tick = 2;
+    updateReliabilityAndOverload(world);
+    expect(farSmelter.load).toBeCloseTo(OVERLOAD_THRESHOLD * 0.6 + 0.2 - 3.0, 6);
   });
 });
 

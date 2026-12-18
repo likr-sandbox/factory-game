@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { mountPaletteBar } from "../../src/ui/paletteBar";
 import { createInspector } from "../../src/ui/inspector";
 import { createWorld } from "../../src/sim/world";
-import { createInputState } from "../../src/game/input";
+import { createInputState, setSelectedVariant } from "../../src/game/input";
 import { MATERIAL_CATALOG } from "../../src/sim/catalog";
 
 // Lightweight DOM stub with parentNode tracking and recursive querySelector
@@ -587,6 +587,137 @@ describe("mountPaletteBar", () => {
 
     handle.destroy();
   });
+
+  it("renders Wave 1 .palette-variant-chips (32x32 icons, Japanese names, locked/unlocked) and .palette-output-split-chips while keeping 10 slots", () => {
+    const onSelectVariant = vi.fn();
+    const onSelectOutputSplit = vi.fn();
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+      onSelectVariant,
+      onSelectOutputSplit,
+    });
+
+    // Bottom palette strictly stays 10 slots
+    expect(container.querySelectorAll(".palette-btn")).toHaveLength(10);
+
+    const world = createWorld(42);
+    const s = createInputState();
+    s.mode = "place";
+    s.selectedBuilding = "miner";
+    handle.sync(world, s);
+
+    const variantChipsEl = container.querySelector('[data-testid="palette-variant-chips"]')!;
+    const outputSplitChipsEl = container.querySelector('[data-testid="palette-output-split-chips"]')!;
+    expect(variantChipsEl.style.display).not.toBe("none");
+    expect(outputSplitChipsEl.style.display).toBe("none");
+
+    const minerVariants = variantChipsEl.querySelectorAll(".palette-variant-chip");
+    expect(minerVariants).toHaveLength(3);
+
+    const stripChip = variantChipsEl.querySelector('[data-variant-id="strip_excavator"]')!;
+    expect(stripChip.disabled).toBe(true);
+    expect(stripChip.getAttribute("data-locked")).toBe("true");
+    expect(stripChip.querySelector(".preselect-chip-name")!.textContent).toContain("大型露天掘削機");
+    const iconCanvas = stripChip.querySelector("canvas")!;
+    expect(iconCanvas.width).toBe(32);
+    expect(iconCanvas.height).toBe(32);
+    expect(iconCanvas.getAttribute("data-variant-id")).toBe("strip_excavator");
+
+    // Clicking locked variant does not dispatch
+    stripChip.dispatchEvent("click");
+    expect(onSelectVariant).not.toHaveBeenCalled();
+
+    // Unlock heavy_industry, select smelter -> arc_smelter becomes selectable and shows outputSplit selector
+    world.unlockedTechs.push("heavy_industry");
+    s.selectedBuilding = "smelter";
+    setSelectedVariant(s, "smelter", "arc_smelter");
+    s.selectedOutputSplit = "slag_right";
+    handle.sync(world, s);
+
+    const arcChip = variantChipsEl.querySelector('[data-variant-id="arc_smelter"]')!;
+    expect(arcChip.disabled).toBe(false);
+    expect(arcChip.getAttribute("data-locked")).toBe("false");
+    expect(arcChip.className).toContain("active");
+    arcChip.dispatchEvent("click");
+    expect(onSelectVariant).toHaveBeenCalledWith("smelter", "arc_smelter");
+
+    expect(outputSplitChipsEl.style.display).not.toBe("none");
+    const balancedChip = outputSplitChipsEl.querySelector('[data-output-split="balanced"]')!;
+    const slagRightChip = outputSplitChipsEl.querySelector('[data-output-split="slag_right"]')!;
+    expect(balancedChip.textContent).toContain("均等");
+    expect(slagRightChip.textContent).toContain("右口スラグ");
+    expect(slagRightChip.className).toContain("active");
+
+    balancedChip.dispatchEvent("click");
+    expect(onSelectOutputSplit).toHaveBeenCalledWith("balanced");
+
+    handle.destroy();
+  });
+
+  it("renders Wave 2 variant chips for underground_belt, sensor, and recycler with 32x32 icons and tech gates", () => {
+    const onSelectVariant = vi.fn();
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+      onSelectVariant,
+    });
+
+    const world = createWorld(42);
+    world.unlockedTechs.push("underground_belt", "sensor", "recycler", "filter_splitter");
+    const s = createInputState();
+    s.mode = "place";
+
+    // 1. underground_belt -> standard + long_bridge
+    s.selectedBuilding = "underground_belt";
+    handle.sync(world, s);
+    const variantChipsEl = container.querySelector('[data-testid="palette-variant-chips"]')!;
+    expect(variantChipsEl.style.display).not.toBe("none");
+    expect(variantChipsEl.querySelectorAll(".palette-variant-chip")).toHaveLength(2);
+    const longChip = variantChipsEl.querySelector('[data-variant-id="long_bridge"]')!;
+    expect(longChip.disabled).toBe(true); // locked before express_logistics
+    expect(longChip.querySelector("canvas")!.getAttribute("data-variant-id")).toBe("long_bridge");
+
+    world.unlockedTechs.push("express_logistics");
+    handle.sync(world, s);
+    expect(longChip.disabled).toBe(false);
+    longChip.dispatchEvent("click");
+    expect(onSelectVariant).toHaveBeenCalledWith("underground_belt", "long_bridge");
+
+    // 2. sensor -> standard + wide_radar
+    s.selectedBuilding = "sensor";
+    handle.sync(world, s);
+    expect(variantChipsEl.querySelectorAll(".palette-variant-chip")).toHaveLength(2);
+    const radarChip = variantChipsEl.querySelector('[data-variant-id="wide_radar"]')!;
+    expect(radarChip.disabled).toBe(true);
+    expect(radarChip.querySelector("canvas")!.getAttribute("data-variant-id")).toBe("wide_radar");
+
+    world.unlockedTechs.push("wide_telemetry");
+    handle.sync(world, s);
+    expect(radarChip.disabled).toBe(false);
+    radarChip.dispatchEvent("click");
+    expect(onSelectVariant).toHaveBeenCalledWith("sensor", "wide_radar");
+
+    // 3. recycler -> standard + refining_separator
+    s.selectedBuilding = "recycler";
+    handle.sync(world, s);
+    expect(variantChipsEl.querySelectorAll(".palette-variant-chip")).toHaveLength(2);
+    const sepChip = variantChipsEl.querySelector('[data-variant-id="refining_separator"]')!;
+    expect(sepChip.disabled).toBe(true);
+    expect(sepChip.querySelector("canvas")!.getAttribute("data-variant-id")).toBe("refining_separator");
+
+    world.unlockedTechs.push("precision_engineering");
+    handle.sync(world, s);
+    expect(sepChip.disabled).toBe(false);
+    sepChip.dispatchEvent("click");
+    expect(onSelectVariant).toHaveBeenCalledWith("recycler", "refining_separator");
+
+    handle.destroy();
+  });
 });
 
 describe("createInspector", () => {
@@ -789,6 +920,137 @@ describe("createInspector", () => {
 
     closeBtn.dispatchEvent("click");
     expect(onClose).toHaveBeenCalled();
+
+    handle.destroy();
+  });
+
+  it("renders Wave 1 .palette-variant-chips (32x32 icons, Japanese names, locked/unlocked) and .palette-output-split-chips while keeping 10 slots", () => {
+    const onSelectVariant = vi.fn();
+    const onSelectOutputSplit = vi.fn();
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+      onSelectVariant,
+      onSelectOutputSplit,
+    });
+
+    // Bottom palette strictly stays 10 slots
+    expect(container.querySelectorAll(".palette-btn")).toHaveLength(10);
+
+    const world = createWorld(42);
+    const s = createInputState();
+    s.mode = "place";
+    s.selectedBuilding = "miner";
+    handle.sync(world, s);
+
+    const variantChipsEl = container.querySelector('[data-testid="palette-variant-chips"]')!;
+    const outputSplitChipsEl = container.querySelector('[data-testid="palette-output-split-chips"]')!;
+    expect(variantChipsEl.style.display).not.toBe("none");
+    expect(outputSplitChipsEl.style.display).toBe("none");
+
+    const minerVariants = variantChipsEl.querySelectorAll(".palette-variant-chip");
+    expect(minerVariants).toHaveLength(3);
+
+    const stripChip = variantChipsEl.querySelector('[data-variant-id="strip_excavator"]')!;
+    expect(stripChip.disabled).toBe(true);
+    expect(stripChip.getAttribute("data-locked")).toBe("true");
+    expect(stripChip.querySelector(".preselect-chip-name")!.textContent).toContain("大型露天掘削機");
+    const iconCanvas = stripChip.querySelector("canvas")!;
+    expect(iconCanvas.width).toBe(32);
+    expect(iconCanvas.height).toBe(32);
+    expect(iconCanvas.getAttribute("data-variant-id")).toBe("strip_excavator");
+
+    // Clicking locked variant does not dispatch
+    stripChip.dispatchEvent("click");
+    expect(onSelectVariant).not.toHaveBeenCalled();
+
+    // Unlock heavy_industry, select smelter -> arc_smelter becomes selectable and shows outputSplit selector
+    world.unlockedTechs.push("heavy_industry");
+    s.selectedBuilding = "smelter";
+    setSelectedVariant(s, "smelter", "arc_smelter");
+    s.selectedOutputSplit = "slag_right";
+    handle.sync(world, s);
+
+    const arcChip = variantChipsEl.querySelector('[data-variant-id="arc_smelter"]')!;
+    expect(arcChip.disabled).toBe(false);
+    expect(arcChip.getAttribute("data-locked")).toBe("false");
+    expect(arcChip.className).toContain("active");
+    arcChip.dispatchEvent("click");
+    expect(onSelectVariant).toHaveBeenCalledWith("smelter", "arc_smelter");
+
+    expect(outputSplitChipsEl.style.display).not.toBe("none");
+    const balancedChip = outputSplitChipsEl.querySelector('[data-output-split="balanced"]')!;
+    const slagRightChip = outputSplitChipsEl.querySelector('[data-output-split="slag_right"]')!;
+    expect(balancedChip.textContent).toContain("均等");
+    expect(slagRightChip.textContent).toContain("右口スラグ");
+    expect(slagRightChip.className).toContain("active");
+
+    balancedChip.dispatchEvent("click");
+    expect(onSelectOutputSplit).toHaveBeenCalledWith("balanced");
+
+    handle.destroy();
+  });
+
+  it("renders Wave 2 variant chips for underground_belt, sensor, and recycler with 32x32 icons and tech gates", () => {
+    const onSelectVariant = vi.fn();
+    const handle = mountPaletteBar(container as unknown as HTMLElement, {
+      onBuildingSelect: vi.fn(),
+      onRotate: vi.fn(),
+      onDemolish: vi.fn(),
+      onInspectToggle: vi.fn(),
+      onSelectVariant,
+    });
+
+    const world = createWorld(42);
+    world.unlockedTechs.push("underground_belt", "sensor", "recycler", "filter_splitter");
+    const s = createInputState();
+    s.mode = "place";
+
+    // 1. underground_belt -> standard + long_bridge
+    s.selectedBuilding = "underground_belt";
+    handle.sync(world, s);
+    const variantChipsEl = container.querySelector('[data-testid="palette-variant-chips"]')!;
+    expect(variantChipsEl.style.display).not.toBe("none");
+    expect(variantChipsEl.querySelectorAll(".palette-variant-chip")).toHaveLength(2);
+    const longChip = variantChipsEl.querySelector('[data-variant-id="long_bridge"]')!;
+    expect(longChip.disabled).toBe(true); // locked before express_logistics
+    expect(longChip.querySelector("canvas")!.getAttribute("data-variant-id")).toBe("long_bridge");
+
+    world.unlockedTechs.push("express_logistics");
+    handle.sync(world, s);
+    expect(longChip.disabled).toBe(false);
+    longChip.dispatchEvent("click");
+    expect(onSelectVariant).toHaveBeenCalledWith("underground_belt", "long_bridge");
+
+    // 2. sensor -> standard + wide_radar
+    s.selectedBuilding = "sensor";
+    handle.sync(world, s);
+    expect(variantChipsEl.querySelectorAll(".palette-variant-chip")).toHaveLength(2);
+    const radarChip = variantChipsEl.querySelector('[data-variant-id="wide_radar"]')!;
+    expect(radarChip.disabled).toBe(true);
+    expect(radarChip.querySelector("canvas")!.getAttribute("data-variant-id")).toBe("wide_radar");
+
+    world.unlockedTechs.push("wide_telemetry");
+    handle.sync(world, s);
+    expect(radarChip.disabled).toBe(false);
+    radarChip.dispatchEvent("click");
+    expect(onSelectVariant).toHaveBeenCalledWith("sensor", "wide_radar");
+
+    // 3. recycler -> standard + refining_separator
+    s.selectedBuilding = "recycler";
+    handle.sync(world, s);
+    expect(variantChipsEl.querySelectorAll(".palette-variant-chip")).toHaveLength(2);
+    const sepChip = variantChipsEl.querySelector('[data-variant-id="refining_separator"]')!;
+    expect(sepChip.disabled).toBe(true);
+    expect(sepChip.querySelector("canvas")!.getAttribute("data-variant-id")).toBe("refining_separator");
+
+    world.unlockedTechs.push("precision_engineering");
+    handle.sync(world, s);
+    expect(sepChip.disabled).toBe(false);
+    sepChip.dispatchEvent("click");
+    expect(onSelectVariant).toHaveBeenCalledWith("recycler", "refining_separator");
 
     handle.destroy();
   });

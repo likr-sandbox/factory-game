@@ -427,7 +427,8 @@ function drawIsoMineralChunk(
   h: number,
   baseRgb: [number, number, number],
   lightRgb: [number, number, number],
-  darkRgb: [number, number, number]
+  darkRgb: [number, number, number],
+  specularRgb?: [number, number, number]
 ): void {
   const cw = Math.max(2, w);
   const ch = Math.max(2, h);
@@ -443,14 +444,20 @@ function drawIsoMineralChunk(
   ctx.fillStyle = rgbCss(...baseRgb);
   ctx.fillRect(ox, oy, cw, ch);
 
-  // NW sunlit top/left facet
+  // NW sunlit top/left bevel facet
   ctx.fillStyle = rgbCss(...lightRgb);
-  ctx.fillRect(ox, oy, Math.max(1, Math.ceil(cw * 0.6)), 1);
+  ctx.fillRect(ox, oy, Math.max(1, Math.ceil(cw * 0.65)), 1);
   if (ch >= 3) {
-    ctx.fillRect(ox, oy + 1, 1, 1);
+    ctx.fillRect(ox, oy + 1, 1, ch - 1);
   }
 
-  // SE shadowed right/bottom facet
+  // Crisp 315° NW specular glint pixel on larger facets
+  if (specularRgb && cw >= 3) {
+    ctx.fillStyle = rgbCss(...specularRgb);
+    ctx.fillRect(ox, oy, 2, 1);
+  }
+
+  // SE shadowed right/bottom bevel facet
   ctx.fillStyle = rgbCss(...darkRgb);
   ctx.fillRect(ox + cw - 1, oy + 1, 1, Math.max(1, ch - 1));
   if (cw >= 3) {
@@ -490,14 +497,19 @@ function drawDepletedCrater(
 export function drawIronOreDeposit(ctx: CanvasRenderingContext2D, seed: number = 0, stage: DepositStage = "rich"): void {
   const baseRgb = rgbFromCss(getDepositColor("iron_ore").css);
   const lightRgb: [number, number, number] = [
-    Math.min(255, Math.round(baseRgb[0] * 1.28)),
-    Math.min(255, Math.round(baseRgb[1] * 1.28)),
-    Math.min(255, Math.round(baseRgb[2] * 1.28)),
+    Math.min(255, Math.round(baseRgb[0] * 1.42)),
+    Math.min(255, Math.round(baseRgb[1] * 1.42)),
+    Math.min(255, Math.round(baseRgb[2] * 1.45)),
+  ];
+  const specRgb: [number, number, number] = [
+    Math.min(255, Math.round(baseRgb[0] * 1.72)),
+    Math.min(255, Math.round(baseRgb[1] * 1.72)),
+    Math.min(255, Math.round(baseRgb[2] * 1.75)),
   ];
   const darkRgb: [number, number, number] = [
-    Math.round(baseRgb[0] * 0.7),
-    Math.round(baseRgb[1] * 0.7),
-    Math.round(baseRgb[2] * 0.7),
+    Math.round(baseRgb[0] * 0.62),
+    Math.round(baseRgb[1] * 0.62),
+    Math.round(baseRgb[2] * 0.65),
   ];
 
   if (stage === "depleted") {
@@ -509,6 +521,8 @@ export function drawIronOreDeposit(ctx: CanvasRenderingContext2D, seed: number =
   const hw = stage === "rich" ? 18 : stage === "medium" ? 14 : 10;
   const hh = stage === "rich" ? 9 : stage === "medium" ? 7 : 5;
   fillSmallIsoDiamond(ctx, 32, 16, hw, hh, "rgb(128, 108, 82)", 64, 32);
+  // Subtle NW bevel rim on mineral bed
+  fillSmallIsoDiamond(ctx, 31, 15, Math.max(4, hw - 4), Math.max(2, hh - 2), "rgb(142, 121, 94)", 64, 32);
 
   for (let i = 0; i < count; i++) {
     const rx = 14 + Math.floor(seededRandom(seed + i * 7, 0, 0) * 32);
@@ -516,7 +530,7 @@ export function drawIronOreDeposit(ctx: CanvasRenderingContext2D, seed: number =
     if (inIsoDiamond(rx, ry, 16, 6)) {
       const sizeW = stage === "rich" ? 4 : stage === "medium" ? 3 : 2;
       const sizeH = stage === "rich" ? 3 : 2;
-      drawIsoMineralChunk(ctx, rx, ry, sizeW, sizeH, baseRgb, lightRgb, darkRgb);
+      drawIsoMineralChunk(ctx, rx, ry, sizeW, sizeH, baseRgb, lightRgb, darkRgb, specRgb);
     }
   }
 }
@@ -524,14 +538,19 @@ export function drawIronOreDeposit(ctx: CanvasRenderingContext2D, seed: number =
 export function drawCopperOreDeposit(ctx: CanvasRenderingContext2D, seed: number = 0, stage: DepositStage = "rich"): void {
   const baseRgb = rgbFromCss(getDepositColor("copper_ore").css);
   const lightRgb: [number, number, number] = [
-    Math.min(255, Math.round(baseRgb[0] * 1.22)),
-    Math.min(255, Math.round(baseRgb[1] * 1.32)),
-    Math.min(255, Math.round(baseRgb[2] * 1.28)),
+    Math.min(255, Math.round(baseRgb[0] * 1.24)),
+    Math.min(255, Math.round(baseRgb[1] * 1.44)),
+    Math.min(255, Math.round(baseRgb[2] * 1.42)),
+  ];
+  const specRgb: [number, number, number] = [
+    Math.min(255, Math.round(baseRgb[0] * 1.32)),
+    Math.min(255, Math.round(baseRgb[1] * 1.72)),
+    Math.min(255, Math.round(baseRgb[2] * 1.75)),
   ];
   const darkRgb: [number, number, number] = [
-    Math.round(baseRgb[0] * 0.68),
-    Math.round(baseRgb[1] * 0.68),
-    Math.round(baseRgb[2] * 0.68),
+    Math.round(baseRgb[0] * 0.60),
+    Math.round(baseRgb[1] * 0.58),
+    Math.round(baseRgb[2] * 0.58),
   ];
 
   if (stage === "depleted") {
@@ -543,13 +562,14 @@ export function drawCopperOreDeposit(ctx: CanvasRenderingContext2D, seed: number
   const hw = stage === "rich" ? 18 : stage === "medium" ? 14 : 10;
   const hh = stage === "rich" ? 9 : stage === "medium" ? 7 : 5;
   fillSmallIsoDiamond(ctx, 32, 16, hw, hh, "rgb(134, 104, 76)", 64, 32);
+  fillSmallIsoDiamond(ctx, 31, 15, Math.max(4, hw - 4), Math.max(2, hh - 2), "rgb(148, 116, 86)", 64, 32);
 
   for (let i = 0; i < count; i++) {
     const rx = 14 + Math.floor(seededRandom(seed + i * 5, 0, 0) * 32);
     const ry = 8 + Math.floor(seededRandom(seed + i * 5 + 100, 0, 0) * 14);
     if (inIsoDiamond(rx, ry, 16, 6)) {
       const size = stage === "rich" ? 3 : 2;
-      drawIsoMineralChunk(ctx, rx, ry, size, size, baseRgb, lightRgb, darkRgb);
+      drawIsoMineralChunk(ctx, rx, ry, size, size, baseRgb, lightRgb, darkRgb, specRgb);
     }
   }
 }
@@ -558,8 +578,8 @@ export function drawCoalDeposit(ctx: CanvasRenderingContext2D, seed: number = 0,
   const rgb = rgbFromCss(getDepositColor("coal").css);
   // Keep all non-outline channels < 100 for coal
   const baseRgb: [number, number, number] = [Math.min(rgb[0], 68), Math.min(rgb[1], 72), Math.min(rgb[2], 78)];
-  const lightRgb: [number, number, number] = [Math.min(88, baseRgb[0] + 34), Math.min(92, baseRgb[1] + 36), Math.min(96, baseRgb[2] + 38)];
-  const darkRgb: [number, number, number] = [Math.max(18, baseRgb[0] - 8), Math.max(20, baseRgb[1] - 8), Math.max(24, baseRgb[2] - 8)];
+  const lightRgb: [number, number, number] = [Math.min(96, baseRgb[0] + 46), Math.min(98, baseRgb[1] + 48), Math.min(99, baseRgb[2] + 50)];
+  const darkRgb: [number, number, number] = [Math.max(16, baseRgb[0] - 10), Math.max(18, baseRgb[1] - 10), Math.max(22, baseRgb[2] - 10)];
 
   if (stage === "depleted") {
     drawDepletedCrater(ctx, seed, "rgb(54, 52, 50)", "rgb(38, 36, 35)", "rgb(28, 26, 26)", "rgb(72, 70, 68)");
@@ -585,8 +605,8 @@ export function drawSilicaSandDeposit(ctx: CanvasRenderingContext2D, seed: numbe
   const rgb = rgbFromCss(getDepositColor("silica_sand").css);
   // Keep non-outline channels bright (> 150) for silica sand
   const baseRgb: [number, number, number] = [Math.max(rgb[0], 176), Math.max(rgb[1], 164), Math.max(rgb[2], 152)];
-  const lightRgb: [number, number, number] = [Math.min(255, baseRgb[0] + 22), Math.min(255, baseRgb[1] + 22), Math.min(255, baseRgb[2] + 24)];
-  const darkRgb: [number, number, number] = [Math.max(154, baseRgb[0] - 28), Math.max(152, baseRgb[1] - 24), Math.max(151, baseRgb[2] - 12)];
+  const lightRgb: [number, number, number] = [Math.min(255, baseRgb[0] + 24), Math.min(255, baseRgb[1] + 26), Math.min(255, baseRgb[2] + 32)];
+  const darkRgb: [number, number, number] = [Math.max(154, baseRgb[0] - 34), Math.max(152, baseRgb[1] - 30), Math.max(151, baseRgb[2] - 18)];
 
   if (stage === "depleted") {
     drawDepletedCrater(ctx, seed, "rgb(184, 168, 152)", "rgb(162, 154, 152)", "rgb(154, 151, 151)", "rgb(212, 198, 174)");

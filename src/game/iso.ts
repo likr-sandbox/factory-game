@@ -150,12 +150,27 @@ export function getBuildingDepth(tx: number, ty: number): number {
 }
 
 /**
+ * Generalized painter's depth for a building of footprint (width x height)
+ * anchored at top-left tile (ox, oy).
+ * Evaluates to 500 + (ox + oy + (width - 1) * 0.75 + (height - 1) * 0.75) * 10 + 5.
+ * For 1x1 returns 500 + (ox + oy) * 10 + 5; for 2x2 returns 500 + (ox + oy + 1.5) * 10 + 5.
+ */
+export function getMultiTileBuildingDepth(
+  ox: number,
+  oy: number,
+  width: number = 1,
+  height: number = 1
+): number {
+  return 500 + (ox + oy + (width - 1) * 0.75 + (height - 1) * 0.75) * 10 + 5;
+}
+
+/**
  * Painter's depth for the 2x2 Hub anchored at top-left tile (ox, oy).
  * Evaluates to 500 + (ox + oy + 1.5) * 10 + 5 so it sorts behind front neighbors
  * (ox+2, oy+1)/(ox+1, oy+2) and in front of back neighbors & its own 4 tiles.
  */
 export function getHubDepth(ox: number, oy: number): number {
-  return 500 + (ox + oy + 1.5) * 10 + 5;
+  return getMultiTileBuildingDepth(ox, oy, 2, 2);
 }
 
 export function getParticleDepth(tx: number, ty: number): number {

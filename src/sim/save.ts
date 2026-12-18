@@ -3,6 +3,7 @@
 
 import type {
   ActiveQuestState,
+  AgentPolicyState,
   BeltItem,
   BuildingState,
   BuildingType,
@@ -10,6 +11,7 @@ import type {
   Direction,
   EndlessResearchState,
   MaterialId,
+  OutputSplitMode,
   PowerGridState,
   RecipeId,
   ResourceDeposit,
@@ -17,8 +19,10 @@ import type {
   SensorEventType,
   TerrainType,
   Tile,
+  ToolNodeId,
   UndergroundMode,
   UndergroundTransitItem,
+  UtilizationHistoryState,
   WorldState,
 } from "./types";
 import {
@@ -27,15 +31,40 @@ import {
   RECIPE_CATALOG,
   TECH_CATALOG,
 } from "./catalog";
+import {
+  BASELINE_AP_REGEN_PER_MINUTE,
+  BASELINE_MAX_AP,
+  TOOL_NODE_CATALOG,
+  computeApLimitsForNodes,
+  createDefaultAgentPolicy,
+} from "./agentPolicy";
+import {
+  UTILIZATION_MAX_WORD_VALUE,
+  UTILIZATION_WINDOW_TICKS,
+  UTILIZATION_WORD_COUNT,
+} from "./utilization";
+import {
+  getBuildingFootprint,
+  isValidVariantForType,
+  supportsOutputSplit,
+} from "./variants";
 
-export const SAVE_FORMAT_VERSION = 1 as const;
+export const SAVE_FORMAT_VERSION = 2 as const;
 const MAX_WORLD_DIMENSION = 256;
 
 export interface SaveDataV1 {
+  version: 1;
+  savedAt?: string;
+  world: WorldState;
+}
+
+export interface SaveDataV2 {
   version: typeof SAVE_FORMAT_VERSION;
   savedAt?: string;
   world: WorldState;
 }
+
+export type SaveData = SaveDataV2;
 
 export type DeserializeResult =
   | { success: true; world: WorldState }
@@ -72,6 +101,16 @@ const VALID_SENSOR_EVENT_TYPES: ReadonlySet<SensorEventType> = new Set([
   "depleted",
   "overload",
 ]);
+const VALID_OUTPUT_SPLITS: ReadonlySet<OutputSplitMode> = new Set([
+  "balanced",
+  "slag_right",
+]);
+function getSaveBuildingFootprint(
+  type: BuildingType,
+  variantId?: string
+): { width: number; height: number } {
+  return getBuildingFootprint(type, variantId);
+}
 
 function hasOwn<T extends object>(obj: T, key: string): key is Extract<keyof T, string> {
   return !DANGEROUS_KEYS.has(key) && Object.prototype.hasOwnProperty.call(obj, key);
@@ -134,6 +173,19 @@ function cloneUndergroundTransitItem(
   };
 }
 
+function cloneUtilizationHistory(
+  history: UtilizationHistoryState
+): UtilizationHistoryState {
+  return {
+    words: [...history.words],
+    head: history.head,
+    count: history.count,
+    activeCount: history.activeCount,
+    starvedCount: history.starvedCount,
+    blockedCount: history.blockedCount,
+  };
+}
+
 function cloneBuilding(building: BuildingState): BuildingState {
   const cloned: BuildingState = {
     id: building.id,
@@ -152,11 +204,17 @@ function cloneBuilding(building: BuildingState): BuildingState {
     blockedTicks: building.blockedTicks,
   };
 
+  if (building.variantId !== undefined) {
+    cloned.variantId = building.variantId;
+  }
   if (building.recipeId !== undefined) {
     cloned.recipeId = building.recipeId;
   }
   if (building.filterMaterial !== undefined) {
     cloned.filterMaterial = building.filterMaterial;
+  }
+  if (building.outputSplit !== undefined) {
+    cloned.outputSplit = building.outputSplit;
   }
   if (building.lastSentTick !== undefined) {
     cloned.lastSentTick = building.lastSentTick;
@@ -171,6 +229,18 @@ function cloneBuilding(building: BuildingState): BuildingState {
   }
   if (building.fuelTicksRemaining !== undefined) {
     cloned.fuelTicksRemaining = building.fuelTicksRemaining;
+  }
+  if (building.depositConsumeAcc !== undefined) {
+    cloned.depositConsumeAcc = building.depositConsumeAcc;
+  }
+  if (building.rebateAcc !== undefined) {
+    cloned.rebateAcc = cloneNumberRecord<MaterialId>(building.rebateAcc);
+  }
+  if (building.recycleExtractCounter !== undefined) {
+    cloned.recycleExtractCounter = building.recycleExtractCounter;
+  }
+  if (building.utilizationHistory !== undefined) {
+    cloned.utilizationHistory = cloneUtilizationHistory(building.utilizationHistory);
   }
 
   return cloned;
@@ -309,6 +379,21 @@ function cloneWorld(world: WorldState): WorldState {
       world.sensorEventCooldowns
     );
   }
+  if (world.agentPolicy !== undefined) {
+    cloned.agentPolicy = {
+      unlockedToolNodes: [...world.agentPolicy.unlockedToolNodes],
+      ap: world.agentPolicy.ap,
+      maxAp: world.agentPolicy.maxAp,
+      apRegenPerMinute: world.agentPolicy.apRegenPerMinute,
+      lastApTick: world.agentPolicy.lastApTick,
+      ...(world.agentPolicy.zeroApOpsThisTick !== undefined && {
+        zeroApOpsThisTick: world.agentPolicy.zeroApOpsThisTick,
+      }),
+      ...(world.agentPolicy.zeroApOpsTick !== undefined && {
+        zeroApOpsTick: world.agentPolicy.zeroApOpsTick,
+      }),
+    };
+  }
 
   return cloned;
 }
@@ -316,8 +401,8 @@ function cloneWorld(world: WorldState): WorldState {
 export function serializeWorldToData(
   world: WorldState,
   savedAt?: string
-): SaveDataV1 {
-  const data: SaveDataV1 = {
+): SaveDataV2 {
+  const data: SaveDataV2 = {
     version: SAVE_FORMAT_VERSION,
     world: cloneWorld(world),
   };
@@ -453,6 +538,22 @@ function validateBuilding(
     return err(`Building "${rawKey}" coordinates must be integers`);
   }
 
+  let variantId: string | undefined;
+  if (b.variantId !== undefined) {
+    if (
+      typeof b.variantId !== "string" ||
+      b.variantId.length === 0 ||
+      !isValidVariantForType(buildingType, b.variantId)
+    ) {
+      return err(
+        `Building "${rawKey}" has invalid variantId "${String(b.variantId)}" for type "${buildingType}"`
+      );
+    }
+    variantId = b.variantId;
+  }
+
+  const footprint = getSaveBuildingFootprint(buildingType, variantId);
+
   if (buildingType === "hub") {
     if (b.x !== hubOrigin.x || b.y !== hubOrigin.y) {
       return err(
@@ -460,7 +561,12 @@ function validateBuilding(
       );
     }
   } else {
-    if (b.x < 0 || b.x >= width || b.y < 0 || b.y >= height) {
+    if (
+      b.x < 0 ||
+      b.x + footprint.width > width ||
+      b.y < 0 ||
+      b.y + footprint.height > height
+    ) {
       return err(`Building "${rawKey}" coordinates (${b.x},${b.y}) out of bounds`);
     }
   }
@@ -613,6 +719,62 @@ function validateBuilding(
     fuelTicksRemaining = b.fuelTicksRemaining;
   }
 
+  let outputSplit: OutputSplitMode | undefined;
+  if (b.outputSplit !== undefined) {
+    if (
+      typeof b.outputSplit !== "string" ||
+      !VALID_OUTPUT_SPLITS.has(b.outputSplit as OutputSplitMode)
+    ) {
+      return err(`Building "${rawKey}" has invalid outputSplit`);
+    }
+    if (!supportsOutputSplit({ type: buildingType, variantId })) {
+      return err(
+        `Building "${rawKey}" (${buildingType}:${variantId ?? "standard"}) does not support outputSplit`
+      );
+    }
+    outputSplit = b.outputSplit as OutputSplitMode;
+  }
+
+  let depositConsumeAcc: number | undefined;
+  if (b.depositConsumeAcc !== undefined) {
+    if (!isNonNegativeFinite(b.depositConsumeAcc)) {
+      return err(
+        `Building "${rawKey}".depositConsumeAcc must be a finite non-negative number`
+      );
+    }
+    depositConsumeAcc = b.depositConsumeAcc;
+  }
+
+  let rebateAcc: Partial<Record<MaterialId, number>> | undefined;
+  if (b.rebateAcc !== undefined) {
+    const rebateRes = validateMaterialCountMap(
+      b.rebateAcc,
+      `world.buildings.${rawKey}.rebateAcc`
+    );
+    if (!rebateRes.ok) return rebateRes;
+    rebateAcc = rebateRes.value;
+  }
+
+  let recycleExtractCounter: number | undefined;
+  if (b.recycleExtractCounter !== undefined) {
+    if (!isNonNegativeInt(b.recycleExtractCounter)) {
+      return err(
+        `Building "${rawKey}".recycleExtractCounter must be a non-negative integer`
+      );
+    }
+    recycleExtractCounter = b.recycleExtractCounter;
+  }
+
+  let utilizationHistory: UtilizationHistoryState | undefined;
+  if (b.utilizationHistory !== undefined) {
+    const uhRes = validateUtilizationHistory(
+      b.utilizationHistory,
+      `world.buildings.${rawKey}.utilizationHistory`
+    );
+    if (!uhRes.ok) return uhRes;
+    utilizationHistory = uhRes.value;
+  }
+
   const building: BuildingState = {
     id: b.id,
     type: buildingType,
@@ -630,8 +792,10 @@ function validateBuilding(
     blockedTicks: b.blockedTicks,
   };
 
+  if (variantId !== undefined) building.variantId = variantId;
   if (recipeId !== undefined) building.recipeId = recipeId;
   if (filterMaterial !== undefined) building.filterMaterial = filterMaterial;
+  if (outputSplit !== undefined) building.outputSplit = outputSplit;
   if (lastSentTick !== undefined) building.lastSentTick = lastSentTick;
   if (undergroundMode !== undefined) building.undergroundMode = undergroundMode;
   if (undergroundTransit !== undefined) {
@@ -640,8 +804,188 @@ function validateBuilding(
   if (fuelTicksRemaining !== undefined) {
     building.fuelTicksRemaining = fuelTicksRemaining;
   }
+  if (depositConsumeAcc !== undefined) {
+    building.depositConsumeAcc = depositConsumeAcc;
+  }
+  if (rebateAcc !== undefined) {
+    building.rebateAcc = rebateAcc;
+  }
+  if (recycleExtractCounter !== undefined) {
+    building.recycleExtractCounter = recycleExtractCounter;
+  }
+  if (utilizationHistory !== undefined) {
+    building.utilizationHistory = utilizationHistory;
+  }
 
   return ok(building);
+}
+
+function validateUtilizationHistory(
+  raw: unknown,
+  label: string
+): ValidationResult<UtilizationHistoryState> {
+  const res = validatePlainObject(raw, label);
+  if (!res.ok) return res;
+  const u = res.value;
+
+  if (!Array.isArray(u.words) || u.words.length !== UTILIZATION_WORD_COUNT) {
+    return err(`${label}.words must be an array of length ${UTILIZATION_WORD_COUNT}`);
+  }
+  const words: number[] = [];
+  for (let i = 0; i < u.words.length; i++) {
+    const w = u.words[i];
+    if (
+      typeof w !== "number" ||
+      !Number.isInteger(w) ||
+      w < 0 ||
+      w > UTILIZATION_MAX_WORD_VALUE
+    ) {
+      return err(`${label}.words[${i}] must be a 30-bit unsigned integer`);
+    }
+    words.push(w);
+  }
+
+  if (
+    typeof u.head !== "number" ||
+    !Number.isInteger(u.head) ||
+    u.head < 0 ||
+    u.head >= UTILIZATION_WINDOW_TICKS
+  ) {
+    return err(`${label}.head must be an integer in [0, ${UTILIZATION_WINDOW_TICKS - 1}]`);
+  }
+  if (
+    typeof u.count !== "number" ||
+    !Number.isInteger(u.count) ||
+    u.count < 0 ||
+    u.count > UTILIZATION_WINDOW_TICKS
+  ) {
+    return err(`${label}.count must be an integer in [0, ${UTILIZATION_WINDOW_TICKS}]`);
+  }
+  if (!isNonNegativeInt(u.activeCount) || u.activeCount > u.count) {
+    return err(`${label}.activeCount must be an integer in [0, count]`);
+  }
+  if (!isNonNegativeInt(u.starvedCount) || u.starvedCount > u.count) {
+    return err(`${label}.starvedCount must be an integer in [0, count]`);
+  }
+  if (!isNonNegativeInt(u.blockedCount) || u.blockedCount > u.count) {
+    return err(`${label}.blockedCount must be an integer in [0, count]`);
+  }
+  if (u.activeCount + u.starvedCount + u.blockedCount > u.count) {
+    return err(`${label} counts exceed total sample count`);
+  }
+
+  return ok({
+    words,
+    head: u.head,
+    count: u.count,
+    activeCount: u.activeCount,
+    starvedCount: u.starvedCount,
+    blockedCount: u.blockedCount,
+  });
+}
+
+function validateAgentPolicy(
+  raw: unknown
+): ValidationResult<AgentPolicyState> {
+  const res = validatePlainObject(raw, "world.agentPolicy");
+  if (!res.ok) return res;
+  const p = res.value;
+
+  const nodesRes = validateStringArray(
+    p.unlockedToolNodes,
+    "world.agentPolicy.unlockedToolNodes"
+  );
+  if (!nodesRes.ok) return nodesRes;
+
+  const unlockedToolNodes: ToolNodeId[] = [];
+  const seenNodes = new Set<string>();
+  for (let i = 0; i < nodesRes.value.length; i++) {
+    const nodeId = nodesRes.value[i]!;
+    if (!hasOwn(TOOL_NODE_CATALOG, nodeId)) {
+      return err(
+        `world.agentPolicy.unlockedToolNodes[${i}] unknown node "${nodeId}"`
+      );
+    }
+    if (seenNodes.has(nodeId)) {
+      return err(
+        `world.agentPolicy.unlockedToolNodes[${i}] duplicate node "${nodeId}"`
+      );
+    }
+    seenNodes.add(nodeId);
+    unlockedToolNodes.push(nodeId as ToolNodeId);
+  }
+
+  for (const nodeId of unlockedToolNodes) {
+    const def = TOOL_NODE_CATALOG[nodeId];
+    for (const prereq of def.prerequisites) {
+      if (!seenNodes.has(prereq)) {
+        return err(
+          `world.agentPolicy.unlockedToolNodes missing prerequisite "${prereq}" for "${nodeId}"`
+        );
+      }
+    }
+  }
+
+  const expectedLimits = computeApLimitsForNodes(unlockedToolNodes);
+
+  if (!isFiniteNumber(p.maxAp) || p.maxAp !== expectedLimits.maxAp || p.maxAp < BASELINE_MAX_AP) {
+    return err(
+      `world.agentPolicy.maxAp must equal ${expectedLimits.maxAp} for unlockedToolNodes`
+    );
+  }
+  if (
+    !isFiniteNumber(p.apRegenPerMinute) ||
+    p.apRegenPerMinute !== expectedLimits.apRegenPerMinute ||
+    p.apRegenPerMinute < BASELINE_AP_REGEN_PER_MINUTE
+  ) {
+    return err(
+      `world.agentPolicy.apRegenPerMinute must equal ${expectedLimits.apRegenPerMinute} for unlockedToolNodes`
+    );
+  }
+  if (!isNonNegativeFinite(p.ap) || p.ap > p.maxAp) {
+    return err(`world.agentPolicy.ap must be a finite number in [0, ${p.maxAp}]`);
+  }
+  if (!isNonNegativeInt(p.lastApTick)) {
+    return err("world.agentPolicy.lastApTick must be an integer >= 0");
+  }
+
+  const policy: AgentPolicyState = {
+    unlockedToolNodes,
+    ap: p.ap,
+    maxAp: p.maxAp,
+    apRegenPerMinute: p.apRegenPerMinute,
+    lastApTick: p.lastApTick,
+  };
+
+  if (p.zeroApOpsThisTick !== undefined) {
+    if (!isNonNegativeInt(p.zeroApOpsThisTick)) {
+      return err(
+        "world.agentPolicy.zeroApOpsThisTick must be an integer >= 0"
+      );
+    }
+    policy.zeroApOpsThisTick = p.zeroApOpsThisTick;
+  }
+
+  if (p.zeroApOpsTick !== undefined) {
+    if (!isNonNegativeInt(p.zeroApOpsTick)) {
+      return err("world.agentPolicy.zeroApOpsTick must be an integer >= 0");
+    }
+    policy.zeroApOpsTick = p.zeroApOpsTick;
+  }
+
+  return ok(policy);
+}
+
+export function migrateV1ToV2(world: WorldState): WorldState {
+  if (!world.agentPolicy) {
+    world.agentPolicy = createDefaultAgentPolicy(world.tick);
+  }
+  for (const building of Object.values(world.buildings)) {
+    if (building.variantId === undefined) {
+      building.variantId = "standard";
+    }
+  }
+  return world;
 }
 
 function validateTile(
@@ -864,12 +1208,13 @@ export function deserializeWorld(json: string): DeserializeResult {
     if (!rootRes.ok) return { success: false, error: rootRes.error };
     const root = rootRes.value;
 
-    if (root.version !== SAVE_FORMAT_VERSION) {
+    if (root.version !== 1 && root.version !== SAVE_FORMAT_VERSION) {
       return {
         success: false,
         error: `Unsupported save version: ${String(root.version)}`,
       };
     }
+    const saveVersion = root.version;
 
     if (root.savedAt !== undefined && typeof root.savedAt !== "string") {
       return { success: false, error: "saveData.savedAt must be a string" };
@@ -1023,7 +1368,19 @@ export function deserializeWorld(json: string): DeserializeResult {
           }
           if (tile.buildingId !== null) {
             const linked = buildings[tile.buildingId];
-            if (!linked || linked.x !== col || linked.y !== row) {
+            if (!linked) {
+              return {
+                success: false,
+                error: `Tile (${col},${row}) building link "${tile.buildingId}" does not exist`,
+              };
+            }
+            const fp = getSaveBuildingFootprint(linked.type, linked.variantId);
+            if (
+              col < linked.x ||
+              col >= linked.x + fp.width ||
+              row < linked.y ||
+              row >= linked.y + fp.height
+            ) {
               return {
                 success: false,
                 error: `Tile (${col},${row}) building link "${tile.buildingId}" does not match building position`,
@@ -1037,16 +1394,21 @@ export function deserializeWorld(json: string): DeserializeResult {
       tiles.push(tileRow);
     }
 
-    // Verify every non-hub 1x1 building is linked by its tile
+    // Verify every non-hub building (1x1 or 2x2) is linked by all of its footprint tiles
     for (const key of Object.keys(buildings)) {
       const b = buildings[key]!;
       if (b.type === "hub") continue;
-      const tile = tiles[b.y]?.[b.x];
-      if (!tile || tile.buildingId !== b.id) {
-        return {
-          success: false,
-          error: `Building "${b.id}" at (${b.x},${b.y}) is not linked by its tile`,
-        };
+      const fp = getSaveBuildingFootprint(b.type, b.variantId);
+      for (let dy = 0; dy < fp.height; dy++) {
+        for (let dx = 0; dx < fp.width; dx++) {
+          const tile = tiles[b.y + dy]?.[b.x + dx];
+          if (!tile || tile.buildingId !== b.id) {
+            return {
+              success: false,
+              error: `Building "${b.id}" at (${b.x},${b.y}) is not linked by footprint tile (${b.x + dx},${b.y + dy})`,
+            };
+          }
+        }
       }
     }
 
@@ -1305,6 +1667,25 @@ export function deserializeWorld(json: string): DeserializeResult {
         setSafeProp(cooldowns, key, val);
       }
       world.sensorEventCooldowns = cooldowns;
+    }
+
+    if (saveVersion === 2) {
+      if (w.agentPolicy === undefined) {
+        return {
+          success: false,
+          error: "world.agentPolicy is required in save format version 2",
+        };
+      }
+      const policyRes = validateAgentPolicy(w.agentPolicy);
+      if (!policyRes.ok) return { success: false, error: policyRes.error };
+      world.agentPolicy = policyRes.value;
+    } else {
+      if (w.agentPolicy !== undefined) {
+        const policyRes = validateAgentPolicy(w.agentPolicy);
+        if (!policyRes.ok) return { success: false, error: policyRes.error };
+        world.agentPolicy = policyRes.value;
+      }
+      migrateV1ToV2(world);
     }
 
     return { success: true, world };

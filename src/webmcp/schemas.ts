@@ -2,8 +2,20 @@
 // Pure TypeScript - ZERO Phaser dependencies
 
 import type { WebMcpToolName, ReadToolName, MutateToolName } from "./types";
-import type { BuildingType, MaterialId, RecipeId, TechId, AnyTechId, Direction, UndergroundMode } from "../sim/types";
+import type {
+  BuildingType,
+  BuildingVariantId,
+  MaterialId,
+  OutputSplitMode,
+  RecipeId,
+  TechId,
+  AnyTechId,
+  Direction,
+  UndergroundMode,
+  WorldState,
+} from "../sim/types";
 import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG } from "../sim/catalog";
+import { getAgentCapabilities, getExposedTools, hasToolNode } from "../sim/agentPolicy";
 
 export const READ_TOOL_NAMES: readonly ReadToolName[] = [
   "get_factory_summary",
@@ -36,6 +48,25 @@ export const ALL_TOOL_NAMES: readonly WebMcpToolName[] = [
 export const DIRECTIONS: readonly Direction[] = ["N", "E", "S", "W"] as const;
 
 export const UNDERGROUND_MODES: readonly UndergroundMode[] = ["in", "out"] as const;
+
+export const OUTPUT_SPLIT_MODES: readonly OutputSplitMode[] = ["balanced", "slag_right"] as const;
+
+export const ALL_VARIANT_IDS: readonly BuildingVariantId[] = [
+  "standard",
+  "strip_excavator",
+  "deep_bore",
+  "arc_smelter",
+  "recuperative_kiln",
+  "press_assembler",
+  "cleanroom_fab",
+  "express_belt",
+  "buffer_belt",
+  "steam_turbine",
+  "solar_array",
+  "long_bridge",
+  "wide_radar",
+  "refining_separator",
+] as const;
 
 export const ORE_MATERIALS: readonly MaterialId[] = (
   ["iron_ore", "copper_ore", "coal", "silica_sand"] as const
@@ -156,7 +187,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
   place_building: {
     name: "place_building",
     description:
-      "Place a building at the specified coordinates with the given orientation and configuration.",
+      "Place a building (1x1 or 2x2 variant) at the specified coordinates with the given orientation and configuration.",
     inputSchema: {
       type: "object",
       properties: {
@@ -187,6 +218,16 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
           enum: [...UNDERGROUND_MODES],
           description: "Underground belt mode ('in' or 'out') when placing underground_belt",
         },
+        outputSplit: {
+          type: "string",
+          enum: [...OUTPUT_SPLIT_MODES],
+          description: "Output port split mode ('balanced' or 'slag_right') for 2x2 crafters (arc_smelter, press_assembler)",
+        },
+        variantId: {
+          type: "string",
+          enum: [...ALL_VARIANT_IDS],
+          description: "Building variant ID (defaults to 'standard'; e.g. strip_excavator, deep_bore, arc_smelter, recuperative_kiln, press_assembler, cleanroom_fab, express_belt, buffer_belt, steam_turbine, solar_array)",
+        },
         replace: {
           type: "boolean",
           description:
@@ -213,6 +254,16 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
           enum: ["x", "y"],
           description: "Which axis to turn first when creating corners",
         },
+        direction: {
+          type: "string",
+          enum: [...DIRECTIONS],
+          description: "Explicit direction for single-tile belt placement (optional)",
+        },
+        variantId: {
+          type: "string",
+          enum: ["standard", "express_belt", "buffer_belt"],
+          description: "Belt variant ID (defaults to 'standard')",
+        },
       },
       required: ["startX", "startY", "endX", "endY"],
       additionalProperties: false,
@@ -221,7 +272,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
   remove_area: {
     name: "remove_area",
     description:
-      "Remove all removable buildings within a rectangular area, refunding 100% of their construction cost.",
+      "Remove all removable buildings within a rectangular area, refunding 100% of their construction cost minus repair or thermal maintenance deductions on faulted or high-heat buildings.",
     inputSchema: {
       type: "object",
       properties: {
@@ -259,6 +310,11 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
           type: "string",
           enum: [...UNDERGROUND_MODES],
           description: "Underground belt mode ('in' or 'out') for underground_belt buildings",
+        },
+        outputSplit: {
+          type: "string",
+          enum: [...OUTPUT_SPLIT_MODES],
+          description: "Output port split mode ('balanced' or 'slag_right') for 2x2 crafters",
         },
         repair: { type: "boolean", description: "Repair the building if it is faulted" },
       },
@@ -348,3 +404,173 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
     },
   },
 };
+
+function cloneInputSchema(schema: Record<string, unknown>): Record<string, unknown> {
+  return JSON.parse(JSON.stringify(schema)) as Record<string, unknown>;
+}
+
+/**
+ * Build the list of active (unlocked) tool schemas with limits & descriptions
+ * dynamically updated for the world's current agent capabilities.
+ */
+export function buildActiveToolSchemas(world: WorldState): ToolSchema[] {
+  const exposed = new Set(getExposedTools(world));
+  const caps = getAgentCapabilities(world);
+  const hasWideScan = hasToolNode(world, "tool_wide_scan");
+  const hasSurvey = hasToolNode(world, "tool_survey");
+  const hasTelemetry = hasToolNode(world, "tool_telemetry");
+  const hasBeltLine = hasToolNode(world, "tool_belt_line");
+  const hasOpsControl = hasToolNode(world, "tool_ops_control");
+  const hasAutoRepair = hasToolNode(world, "tool_auto_repair");
+
+  const activeSchemas: ToolSchema[] = [];
+
+  for (const toolName of ALL_TOOL_NAMES) {
+    if (!exposed.has(toolName)) continue;
+
+    const base = TOOL_SCHEMAS[toolName];
+    const inputSchema = cloneInputSchema(base.inputSchema);
+    const props = (inputSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    let description = base.description;
+
+    switch (toolName) {
+      case "get_factory_summary": {
+        description =
+          hasWideScan
+            ? "Get a comprehensive global summary of the factory state, telemetry counts, and agent capabilities (0 AP)."
+            : hasTelemetry
+              ? "Get a summary of the factory state with sensor/hub-scoped telemetry counts and agent capabilities (0 AP)."
+              : "Get a baseline summary of the factory state and agent capabilities (0 AP; diagnostic counts omitted until tool_telemetry).";
+        break;
+      }
+      case "inspect_region": {
+        const maxDim = caps.limits.inspectMaxDim;
+        const apCost = hasWideScan ? 0 : 1;
+        const detailLevel = hasTelemetry
+          ? "full telemetry, buffers, load, and 600-tick utilization"
+          : hasSurvey
+            ? "deposit remaining amounts (buffers/telemetry hidden)"
+            : "terrain, ore types, and basic building metadata";
+        description = `Inspect a rectangular region of the world (${apCost} AP, ${detailLevel}). Maximum region size is ${maxDim}x${maxDim}.`;
+        if (props.width) {
+          props.width.description = `Width of the region (integer, <= ${maxDim})`;
+        }
+        if (props.height) {
+          props.height.description = `Height of the region (integer, <= ${maxDim})`;
+        }
+        break;
+      }
+      case "find_resources": {
+        const apCost = hasWideScan ? 1 : 2;
+        const limitText =
+          caps.limits.findResourcesLimit !== null
+            ? `max ${caps.limits.findResourcesLimit}`
+            : "unlimited";
+        const clusterText = caps.limits.findResourcesGroupByCluster
+          ? "supports groupByCluster: true"
+          : "groupByCluster locked (requires tool_wide_scan)";
+        description = `Find raw ore deposits (${apCost} AP, ${limitText}, ${clusterText}).`;
+        if (props.limit) {
+          props.limit.description =
+            caps.limits.findResourcesLimit !== null
+              ? `Maximum number of results to return (positive integer, <= ${caps.limits.findResourcesLimit})`
+              : "Maximum number of results to return (positive integer, unlimited)";
+        }
+        break;
+      }
+      case "list_recipes": {
+        description = hasTelemetry
+          ? "List all recipes with per-minute rates, slag chance, and load classification (0 AP)."
+          : "List currently unlocked recipes (0 AP; onlyUnlocked: false and per-minute rates require tool_telemetry).";
+        break;
+      }
+      case "get_metrics": {
+        const apCost = hasWideScan ? 0 : 1;
+        description = hasWideScan
+          ? `Get global production and efficiency metrics (${apCost} AP, custom windowTicks 60..36000).`
+          : `Get sensor/hub-scoped production and efficiency metrics (${apCost} AP, fixed 3600-tick window).`;
+        if (props.windowTicks) {
+          props.windowTicks.description = hasWideScan
+            ? "Number of ticks to aggregate metrics over (integer 60..36000, default: 3600)"
+            : "Fixed at 3600 ticks until tool_wide_scan is unlocked";
+        }
+        break;
+      }
+      case "place_building": {
+        const apText = hasBeltLine ? "1 AP" : "2 AP machine / 1 AP belt";
+        const replaceText = hasBeltLine ? "replace allowed (default: true)" : "replace locked (default: false)";
+        const optsText = hasOpsControl
+          ? "filterMaterial/undergroundMode/outputSplit unlocked"
+          : "filterMaterial/undergroundMode/outputSplit locked (requires tool_ops_control)";
+        description = `Place a building at (x, y) (${apText}; ${replaceText}; ${optsText}).`;
+        if (props.replace) {
+          props.replace.description = hasBeltLine
+            ? "Allow replacing compatible existing buildings or updating same-type settings in-place (default: true)"
+            : "Locked until tool_belt_line (default: false)";
+        }
+        break;
+      }
+      case "place_belt_line": {
+        const maxLen = caps.limits.placeBeltLineMaxLength;
+        const apText = caps.limits.batchAtomicAllowed
+          ? "1 AP"
+          : caps.limits.batchMaxItems >= 8
+            ? "2 AP"
+            : "ceil(len/4) min 2 AP";
+        description = `Place a line of conveyor belts (${apText}, max Manhattan length ${maxLen ?? "unlimited"}).`;
+        break;
+      }
+      case "remove_area": {
+        const maxSize = caps.limits.removeAreaMaxSize;
+        description = `Remove buildings within a rectangular area up to ${maxSize}x${maxSize} (1x1: 1 AP, area: 2 AP), refunding cost minus repair/thermal maintenance deductions.`;
+        if (props.width) {
+          props.width.description = `Width of the area (integer, <= ${maxSize})`;
+        }
+        if (props.height) {
+          props.height.description = `Height of the area (integer, <= ${maxSize})`;
+        }
+        break;
+      }
+      case "set_recipe": {
+        const apText = hasAutoRepair ? "0 AP up to 10/tick (repair: 1 AP)" : "1 AP";
+        description = hasOpsControl
+          ? `Set recipe, filterMaterial, undergroundMode, outputSplit, or repair (${apText}).`
+          : `Set recipeId for a smelter/assembler (${apText}; config options & repair require tool_ops_control).`;
+        break;
+      }
+      case "rotate_building": {
+        const apText = hasAutoRepair ? "0 AP up to 10/tick" : "1 AP";
+        description = `Rotate a building at (x, y) (${apText}).`;
+        break;
+      }
+      case "repair_all": {
+        const maxB = caps.limits.repairAllMaxBuildings;
+        description =
+          maxB === null
+            ? "Repair all faulted buildings across the factory (2 AP)."
+            : `Repair up to ${maxB} faulted buildings within sensor/hub telemetry coverage (2 AP).`;
+        break;
+      }
+      case "batch_actions": {
+        const maxItems = caps.limits.batchMaxItems;
+        description = caps.limits.batchAtomicAllowed
+          ? `Execute up to ${maxItems} actions in sequence with atomic rollback support and 20% AP discount.`
+          : `Execute up to ${maxItems} actions in sequence (atomic: false only until tool_batch_atomic).`;
+        break;
+      }
+      case "unlock_tech": {
+        description =
+          "Unlock a standard or endless factory technology using research points (1 AP).";
+        break;
+      }
+    }
+
+    activeSchemas.push({
+      name: base.name,
+      description,
+      inputSchema,
+    });
+  }
+
+  return activeSchemas;
+}

@@ -10,6 +10,7 @@ import type {
   EndlessResearchState,
 } from "./types";
 import { TECH_CATALOG, RECIPE_CATALOG, BUILDING_CATALOG, ENDLESS_RESEARCH_BASE_COST } from "./catalog";
+import { getFootprintTiles } from "./variants";
 
 export type { TechId, EndlessTechId, AnyTechId };
 
@@ -168,10 +169,15 @@ export interface TechTreeStatus {
   advancedSmelting: { steelPlate: boolean; siliconWafer: boolean };
   electronics: { assembler: boolean; circuitBoard: boolean; microchip: boolean };
   automation: { automationModule: boolean };
+  heavyIndustry: boolean;
+  precisionEngineering: boolean;
+  expressLogistics: boolean;
+  wideTelemetry: boolean;
   endlessResearch: EndlessResearchState;
 }
 
 export function getTechTreeStatus(world: WorldState): TechTreeStatus {
+  const unlocked = new Set(world.unlockedTechs || []);
   return {
     undergroundBelt: isBuildingUnlocked(world, "underground_belt"),
     filterSplitter: isBuildingUnlocked(world, "filter_splitter"),
@@ -181,11 +187,28 @@ export function getTechTreeStatus(world: WorldState): TechTreeStatus {
     advancedSmelting: { steelPlate: isRecipeUnlocked(world, "steel_plate"), siliconWafer: isRecipeUnlocked(world, "silicon_wafer") },
     electronics: { assembler: isBuildingUnlocked(world, "assembler"), circuitBoard: isRecipeUnlocked(world, "circuit_board"), microchip: isRecipeUnlocked(world, "microchip") },
     automation: { automationModule: isRecipeUnlocked(world, "automation_module") },
+    heavyIndustry: unlocked.has("heavy_industry"),
+    precisionEngineering: unlocked.has("precision_engineering"),
+    expressLogistics: unlocked.has("express_logistics"),
+    wideTelemetry: unlocked.has("wide_telemetry"),
     endlessResearch: {
       miningLevel: world.endlessResearch?.miningLevel ?? 0,
       craftingLevel: world.endlessResearch?.craftingLevel ?? 0,
     },
   };
+}
+
+export type HubEvolutionStage = 0 | 1 | 2 | 3 | 4;
+
+export function getHubEvolutionStage(world: WorldState): HubEvolutionStage {
+  const count =
+    (world.unlockedTechs?.length ?? 0) +
+    (world.agentPolicy?.unlockedToolNodes?.length ?? 0);
+  if (count >= 15) return 4;
+  if (count >= 10) return 3;
+  if (count >= 6) return 2;
+  if (count >= 3) return 1;
+  return 0;
 }
 
 // Tutorial Phase types and steps
@@ -235,12 +258,11 @@ const P4: TutorialStep[] = [
       const buildings = Object.values(w.buildings);
       const sensors = buildings.filter(b => b.type === "sensor" && !b.faulted);
       return sensors.some(s =>
-        buildings.some(b =>
-          b.id !== s.id &&
-          !b.faulted &&
-          SENSOR_MONITORED_TYPES.has(b.type) &&
-          Math.max(Math.abs(b.x - s.x), Math.abs(b.y - s.y)) <= 1
-        )
+        buildings.some(b => {
+          if (b.id === s.id || b.faulted || !SENSOR_MONITORED_TYPES.has(b.type)) return false;
+          const tiles = getFootprintTiles(b.x, b.y, b.type, b.variantId);
+          return tiles.some(t => Math.max(Math.abs(t.x - s.x), Math.abs(t.y - s.y)) <= 1);
+        })
       );
     } },
   { id: "p4_master_delivery", titleJa: "完全自動化納品", descriptionJa: "マイクロチップ 10 個と自動化モジュール 5 個を納品しましょう", phase: 4, rewardPoints: 75, check: w => (w.delivered?.microchip ?? 0) >= 10 && (w.delivered?.automation_module ?? 0) >= 5 },

@@ -348,10 +348,15 @@ describe("mountHud", () => {
 
     const techDrawer = container.querySelector(".tech-drawer")!;
     const tiers = techDrawer.querySelectorAll(".tech-tier-section");
-    expect(tiers).toHaveLength(4);
+    expect(tiers).toHaveLength(5);
 
     const cards = techDrawer.querySelectorAll(".tech-card");
-    expect(cards).toHaveLength(10); // 8 TECH_CATALOG + 2 endless
+    expect(cards).toHaveLength(14); // 12 TECH_CATALOG + 2 endless
+
+    // Verify 3 Wave 1 branch techs are rendered with Japanese labels
+    expect(techDrawer.querySelector('[data-tech-id="heavy_industry"]')!.querySelector(".tech-card-title")!.textContent).toBe("重工業機械化");
+    expect(techDrawer.querySelector('[data-tech-id="precision_engineering"]')!.querySelector(".tech-card-title")!.textContent).toBe("精密省エネ工学");
+    expect(techDrawer.querySelector('[data-tech-id="express_logistics"]')!.querySelector(".tech-card-title")!.textContent).toBe("高速物流ネットワーク");
 
     const filterSplitterBtn = techDrawer.querySelector('[data-tech-id="filter_splitter"]')!;
     expect(filterSplitterBtn.disabled).toBe(false);
@@ -388,13 +393,13 @@ describe("mountHud", () => {
     handle.update(world);
     const techDrawer = container.querySelector(".tech-drawer")!;
     const buttonsBefore = techDrawer.querySelectorAll(".tech-btn");
-    expect(buttonsBefore).toHaveLength(10);
+    expect(buttonsBefore).toHaveLength(14);
 
     world.unlockedTechs = ["filter_splitter"];
     handle.update(world);
 
     const buttonsAfter = techDrawer.querySelectorAll(".tech-btn");
-    expect(buttonsAfter).toHaveLength(10);
+    expect(buttonsAfter).toHaveLength(14);
     expect(buttonsAfter[0]).toBe(buttonsBefore[0]);
     handle.destroy();
   });
@@ -437,7 +442,7 @@ describe("mountHud", () => {
     handle.destroy();
   });
 
-  it("keeps tech drawer accessible for endless research when all 8 base techs are unlocked", () => {
+  it("keeps tech drawer accessible for endless research when all 12 base techs are unlocked", () => {
     const handle = mountHud(container as unknown as HTMLElement);
     const world = makeWorld();
     world.researchPoints = 1000;
@@ -450,6 +455,10 @@ describe("mountHud", () => {
       "advanced_smelting",
       "electronics",
       "automation",
+      "heavy_industry",
+      "precision_engineering",
+      "express_logistics",
+      "wide_telemetry",
     ];
     handle.update(world);
 
@@ -468,7 +477,15 @@ describe("mountHud", () => {
   it("renders material icons and progress bars for delivery-gated techs and updates badge", () => {
     const handle = mountHud(container as unknown as HTMLElement);
     const world = makeWorld();
-    world.unlockedTechs = ["filter_splitter", "underground_belt", "sensor", "recycler", "high_efficiency"];
+    world.unlockedTechs = [
+      "filter_splitter",
+      "underground_belt",
+      "sensor",
+      "recycler",
+      "high_efficiency",
+      "express_logistics",
+      "heavy_industry",
+    ];
     world.researchPoints = 2000;
     world.delivered = { iron_gear: 5 }; // Need 20 for advanced_smelting
     handle.update(world);
@@ -860,7 +877,7 @@ describe("mountHud", () => {
 
     const infoDrawer = container.querySelector(".info-drawer")!;
     expect(infoDrawer.querySelector(".info-content-tutorial")!.textContent).toContain("チュートリアル：Phase 1");
-    expect(infoDrawer.querySelector(".info-content-tech")!.textContent).toBe("研究：1/8");
+    expect(infoDrawer.querySelector(".info-content-tech")!.textContent).toBe("研究：1/12");
     expect(infoDrawer.querySelector(".info-content-quests")!.textContent).toContain("鉄板 5/15");
     expect(infoDrawer.querySelector(".info-content-quests")!.textContent).toContain("残り10分");
     expect(infoDrawer.querySelector(".info-content-rp")!.textContent).toBe("RP:420");
@@ -891,6 +908,91 @@ describe("mountHud", () => {
 
     infoDrawer.querySelector(".info-close-btn")!.dispatchEvent("click");
     expect(infoDrawer.style.display).toBe("none");
+
+    handle.destroy();
+  });
+
+  it("renders 2-tab tech drawer with AI ツール拡張（手動） tab, 3 branches / 8 nodes, AP gauge, and onUnlockToolNode callback", () => {
+    const onUnlockToolNode = vi.fn();
+    const handle = mountHud(container as unknown as HTMLElement, { onUnlockToolNode });
+    const world = makeWorld();
+    world.researchPoints = 200;
+    world.stockpile = { iron_plate: 50, copper_plate: 50, iron_gear: 20, copper_wire: 20 };
+    handle.update(world);
+
+    const techDrawer = container.querySelector(".tech-drawer")!;
+    const factoryTabBtn = techDrawer.querySelector('[data-tab="factory"]')!;
+    const aiToolsTabBtn = techDrawer.querySelector('[data-tab="ai-tools"]')!;
+    const factoryPanel = techDrawer.querySelector('[data-tab-panel="factory"]')!;
+    const aiToolsPanel = techDrawer.querySelector('[data-tab-panel="ai-tools"]')!;
+
+    expect(factoryTabBtn.textContent).toBe("工場テック");
+    expect(aiToolsTabBtn.textContent).toBe("AI ツール拡張（手動）");
+    expect(factoryPanel.style.display).not.toBe("none");
+    expect(aiToolsPanel.style.display).toBe("none");
+
+    // Switch to AI tools tab
+    aiToolsTabBtn.dispatchEvent("click");
+    expect(factoryPanel.style.display).toBe("none");
+    expect(aiToolsPanel.style.display).not.toBe("none");
+    expect(aiToolsTabBtn.getAttribute("aria-selected")).toBe("true");
+    expect(factoryTabBtn.getAttribute("aria-selected")).toBe("false");
+
+    // 3 branches and 8 tool nodes
+    expect(aiToolsPanel.querySelectorAll(".ai-tool-branch-section")).toHaveLength(3);
+    expect(aiToolsPanel.querySelectorAll(".ai-tool-card")).toHaveLength(8);
+    expect(aiToolsPanel.querySelector('[data-testid="ai-ap-status"]')!.textContent).toContain("AP: 12/12");
+
+    // tool_survey should be unlockable, tool_telemetry should require prereq
+    const surveyCard = aiToolsPanel.querySelector('[data-tool-node-id="tool_survey"]')!;
+    const telemetryCard = aiToolsPanel.querySelector('[data-tool-node-id="tool_telemetry"]')!;
+    expect(surveyCard.disabled).toBe(false);
+    expect(surveyCard.getAttribute("data-unlockable")).toBe("true");
+    expect(surveyCard.querySelector(".ai-tool-card-status")!.textContent).toBe("解放可");
+    expect(telemetryCard.disabled).toBe(true);
+    expect(telemetryCard.querySelector(".ai-tool-card-status")!.textContent).toBe("要前提");
+
+    surveyCard.dispatchEvent("click");
+    expect(onUnlockToolNode).toHaveBeenCalledWith("tool_survey");
+
+    // Mark tool_survey unlocked and check non-destructive status update
+    world.agentPolicy = {
+      unlockedToolNodes: ["tool_survey"],
+      ap: 12,
+      maxAp: 12,
+      apRegenPerMinute: 20,
+      lastApTick: world.tick,
+    };
+    handle.update(world);
+    expect(surveyCard.disabled).toBe(true);
+    expect(surveyCard.getAttribute("data-unlocked")).toBe("true");
+    expect(surveyCard.querySelector(".ai-tool-card-status")!.textContent).toBe("済");
+    expect(telemetryCard.disabled).toBe(false);
+    expect(telemetryCard.querySelector(".ai-tool-card-status")!.textContent).toBe("解放可");
+
+    handle.destroy();
+  });
+
+  it("renders wide_telemetry (170 RP, prereq sensor + advanced_smelting) in factory tech drawer and triggers unlock", () => {
+    const onUnlockTech = vi.fn();
+    const handle = mountHud(container as unknown as HTMLElement, { onUnlockTech });
+    const world = makeWorld();
+    world.researchPoints = 300;
+    world.unlockedTechs = ["filter_splitter", "sensor"];
+    handle.update(world);
+
+    const wideCard = container.querySelector('[data-tech-id="wide_telemetry"]')!;
+    expect(wideCard).toBeTruthy();
+    expect(wideCard.disabled).toBe(true);
+    expect(wideCard.querySelector(".tech-card-status")!.textContent).toBe("要前提");
+    expect(wideCard.textContent).toContain("170RP");
+
+    world.unlockedTechs.push("advanced_smelting");
+    handle.update(world);
+    expect(wideCard.disabled).toBe(false);
+    expect(wideCard.querySelector(".tech-card-status")!.textContent).toBe("解放可");
+    wideCard.dispatchEvent("click");
+    expect(onUnlockTech).toHaveBeenCalledWith("wide_telemetry");
 
     handle.destroy();
   });

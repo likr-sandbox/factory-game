@@ -4,6 +4,8 @@
 import type {
   WorldState,
   BuildingState,
+  BuildingVariantId,
+  OutputSplitMode,
   RecipeId,
   MaterialId,
   UndergroundMode,
@@ -18,8 +20,20 @@ import {
   formatRecipeSpec,
   getRepairCost,
 } from "../sim/catalog";
+import { resolveBuildingAt } from "../sim/actions";
+import {
+  type BuildingVariantDef,
+  findVariantDef,
+  getBuildingFootprint,
+  getFootprintTiles,
+  getVariantActivePowerKw,
+  isSteamTurbineLakeside,
+  normalizeVariantId,
+  supportsOutputSplit,
+} from "../sim/variants";
 import { TICKS_PER_SECOND } from "../sim/constants";
-import { isRecipeUnlocked } from "../sim/progression";
+import { getHubEvolutionStage, isRecipeUnlocked } from "../sim/progression";
+import { getBuildingUtilization } from "../sim/utilization";
 import {
   OVERLOAD_THRESHOLD,
   SENSOR_MIN_POWER_RATIO,
@@ -35,6 +49,7 @@ import {
   createMaterialIconCanvas,
   createWrenchSvg,
   getBuildingDisplayName,
+  getVariantDisplayName,
 } from "./iconHelpers";
 
 export interface InspectorCallbacks {
@@ -42,6 +57,7 @@ export interface InspectorCallbacks {
   onSetRecipe: (x: number, y: number, recipeId: RecipeId) => void;
   onSetFilter?: (x: number, y: number, material: MaterialId | null) => void;
   onSetUndergroundMode?: (x: number, y: number, mode: UndergroundMode) => void;
+  onSetOutputSplit?: (x: number, y: number, mode: OutputSplitMode) => void;
   onRotate?: (x: number, y: number) => void;
   onEyedrop?: (x: number, y: number) => void;
   onDemolish?: (x: number, y: number) => void;
@@ -58,42 +74,27 @@ const LABELS = {
   recipe: "レシピ選択",
   filter: "フィルター素材:",
   underground: "交差ブリッジモード:",
+  outputSplit: "出力ポート分配:",
   sensor: "センサー情報:",
   none: "建物なし",
   faulted: "(故障)",
   noneChip: "なし",
 };
 
-function getRecipePowerKw(recipeId: RecipeId, buildingType: "smelter" | "assembler"): number {
-  if (buildingType === "smelter") {
-    switch (recipeId) {
-      case "iron_plate":
-      case "copper_plate":
-        return 20;
-      case "iron_plate_high":
-      case "copper_plate_high":
-      case "steel_plate":
-      case "silicon_wafer":
-        return 30;
-      default:
-        return 20;
-    }
-  }
-  switch (recipeId) {
-    case "iron_gear":
-    case "copper_wire":
-      return 20;
-    case "circuit_board":
-    case "microchip":
-    case "automation_module":
-      return 35;
-    default:
-      return 20;
-  }
+function getRecipePowerKw(
+  recipeId: RecipeId,
+  buildingType: "smelter" | "assembler",
+  variantId?: string
+): number {
+  return getVariantActivePowerKw({
+    type: buildingType,
+    variantId: normalizeVariantId(variantId),
+    recipeId,
+  });
 }
 
-function formatRepairCostText(type: BuildingState["type"]): string {
-  const cost = getRepairCost(type);
+function formatRepairCostText(type: BuildingState["type"], variantId?: string): string {
+  const cost = getRepairCost(type, variantId);
   const parts = Object.entries(cost)
     .filter(([, amt]) => typeof amt === "number" && amt > 0)
     .map(([mat, amt]) => `${MATERIAL_CATALOG[mat as MaterialId]?.nameJa ?? mat}×${amt}`);
@@ -183,6 +184,12 @@ export function createInspector(
   setDisplay(dirBadgeEl, "none");
   titleGroup.appendChild(dirBadgeEl);
 
+  const footprintBadgeEl = doc.createElement("span");
+  footprintBadgeEl.className = "inspector-footprint";
+  footprintBadgeEl.setAttribute?.("data-testid", "inspector-footprint");
+  setDisplay(footprintBadgeEl, "none");
+  titleGroup.appendChild(footprintBadgeEl);
+
   const ledEl = doc.createElement("span");
   ledEl.className = "inspector-led ok";
   ledEl.setAttribute?.("data-testid", "inspector-led");
@@ -206,6 +213,19 @@ export function createInspector(
   const infoDiv = doc.createElement("div");
   infoDiv.className = "inspector-info";
   panel.appendChild(infoDiv);
+
+  // 600-tick rolling utilization readout (.inspector-utilization)
+  const utilizationDiv = doc.createElement("div");
+  utilizationDiv.className = "inspector-utilization";
+  utilizationDiv.setAttribute?.("data-testid", "inspector-utilization");
+  setDisplay(utilizationDiv, "none");
+  const utilizationRateEl = doc.createElement("div");
+  utilizationRateEl.className = "inspector-utilization-rate";
+  const utilizationOutputEl = doc.createElement("div");
+  utilizationOutputEl.className = "inspector-utilization-output";
+  utilizationDiv.appendChild(utilizationRateEl);
+  utilizationDiv.appendChild(utilizationOutputEl);
+  panel.appendChild(utilizationDiv);
 
   // Deposit text readout (.inspector-deposit-info, preserving data-testid contract)
   const depositInfo = doc.createElement("div");
@@ -375,6 +395,21 @@ export function createInspector(
   undergroundSection.appendChild(undergroundChipGroup);
   chipsContainer.appendChild(undergroundSection);
 
+  // Output split mode chip section (2x2 crafters: arc_smelter / press_assembler)
+  const outputSplitSection = doc.createElement("div");
+  outputSplitSection.className = "inspector-chip-section inspector-output-split";
+  outputSplitSection.setAttribute?.("data-testid", "inspector-output-split");
+  setDisplay(outputSplitSection, "none");
+  const outputSplitLabel = doc.createElement("div");
+  outputSplitLabel.className = "inspector-section-label";
+  outputSplitLabel.textContent = LABELS.outputSplit;
+  outputSplitSection.appendChild(outputSplitLabel);
+  const outputSplitChipGroup = doc.createElement("div");
+  outputSplitChipGroup.className = "inspector-chip-group";
+  outputSplitChipGroup.setAttribute?.("data-testid", "inspector-output-split-chips");
+  outputSplitSection.appendChild(outputSplitChipGroup);
+  chipsContainer.appendChild(outputSplitSection);
+
   // Sensor alert display area
   const sensorAlertSection = doc.createElement("div");
   sensorAlertSection.className = "inspector-sensor-section";
@@ -454,11 +489,12 @@ export function createInspector(
   // Internal state
   let currentCoord: { x: number; y: number } | null = null;
   let worldStateForRecipeCheck: WorldState | null = null;
-  let lastPopulatedRecipeType: "smelter" | "assembler" | null = null;
+  let lastPopulatedRecipeKey: string | null = null;
   let recipeChipEntries: Array<{ id: RecipeId; btn: HTMLButtonElement }> = [];
   let filterChipsPopulated = false;
   let filterChipEntries: Array<{ material: MaterialId | null; btn: HTMLButtonElement }> = [];
   let undergroundChipEntries: Array<{ mode: UndergroundMode; btn: HTMLButtonElement }> = [];
+  let outputSplitChipEntries: Array<{ mode: OutputSplitMode; btn: HTMLButtonElement }> = [];
   let lastBuffersSignature = "";
 
   // Populate underground mode chips once
@@ -481,9 +517,33 @@ export function createInspector(
     undergroundChipEntries.push({ mode, btn });
   }
 
-  function populateRecipeChips(buildingType: "smelter" | "assembler"): void {
+  // Populate output split chips once
+  for (const [mode, label] of [
+    ["balanced", "均等"],
+    ["slag_right", "右口スラグ"],
+  ] as const) {
+    const btn = doc.createElement("button") as HTMLButtonElement;
+    btn.type = "button";
+    btn.className = "inspector-chip inspector-output-split-btn";
+    btn.setAttribute?.("data-output-split", mode);
+    btn.setAttribute?.("aria-pressed", "false");
+    btn.textContent = label;
+    btn.addEventListener?.("click", () => {
+      if (currentCoord) {
+        callbacks.onSetOutputSplit?.(currentCoord.x, currentCoord.y, mode);
+      }
+    });
+    outputSplitChipGroup.appendChild(btn);
+    outputSplitChipEntries.push({ mode, btn });
+  }
+
+  function populateRecipeChips(
+    buildingType: "smelter" | "assembler",
+    variantId?: string
+  ): void {
     clearElementChildren(recipeChipGroup);
     recipeChipEntries = [];
+    const normalizedVariant = normalizeVariantId(variantId);
     for (const [id, recipe] of Object.entries(RECIPE_CATALOG)) {
       if (recipe.building !== buildingType) continue;
       const btn = doc.createElement("button") as HTMLButtonElement;
@@ -500,7 +560,7 @@ export function createInspector(
       }
 
       const spec = formatRecipeSpec(recipe);
-      const powerKw = getRecipePowerKw(id as RecipeId, buildingType);
+      const powerKw = getRecipePowerKw(id as RecipeId, buildingType, normalizedVariant);
 
       const textWrap = doc.createElement("span");
       textWrap.className = "inspector-chip-text";
@@ -531,7 +591,7 @@ export function createInspector(
       recipeChipGroup.appendChild(btn);
       recipeChipEntries.push({ id: recipeId, btn });
     }
-    lastPopulatedRecipeType = buildingType;
+    lastPopulatedRecipeKey = `${buildingType}:${normalizedVariant}`;
   }
 
   function populateFilterChips(): void {
@@ -580,7 +640,12 @@ export function createInspector(
     filterChipsPopulated = true;
   }
 
-  function updateHeaderIcon(type: BuildingState["type"] | null, direction: Direction): void {
+  function updateHeaderIcon(
+    type: BuildingState["type"] | null,
+    direction: Direction,
+    variantId?: BuildingVariantId,
+    hubStage?: number
+  ): void {
     if (!type) {
       if (currentIconCanvas && currentIconCanvas.parentNode === iconSlot) {
         iconSlot.removeChild(currentIconCanvas);
@@ -589,12 +654,15 @@ export function createInspector(
       lastIconKey = null;
       return;
     }
-    const nextKey = `${type}:${direction}`;
+    const normalizedVariant = normalizeVariantId(variantId);
+    const stageKey = type === "hub" ? `:${hubStage ?? 0}` : "";
+    const nextKey = `${type}:${normalizedVariant}:${direction}${stageKey}`;
     if (nextKey === lastIconKey) return;
     if (currentIconCanvas && currentIconCanvas.parentNode === iconSlot) {
       iconSlot.removeChild(currentIconCanvas);
     }
-    const canvas = createBuildingIconCanvas(doc, type, direction, 32);
+    const extra = type === "hub" && hubStage !== undefined ? { hubStage } : undefined;
+    const canvas = createBuildingIconCanvas(doc, type, direction, 32, normalizedVariant, extra);
     canvas.className = "inspector-icon";
     canvas.setAttribute?.("aria-hidden", "true");
     iconSlot.appendChild(canvas);
@@ -694,9 +762,10 @@ export function createInspector(
 
     const alerts: string[] = [];
     const seenBuildings = new Set<string>();
+    const range = sensor?.variantId === "wide_radar" ? 2 : 1;
 
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
+    for (let dy = -range; dy <= range; dy++) {
+      for (let dx = -range; dx <= range; dx++) {
         if (dx === 0 && dy === 0) continue;
         const nx = coord.x + dx;
         const ny = coord.y + dy;
@@ -740,11 +809,16 @@ export function createInspector(
     sensorAlertInfo.textContent = alerts.length > 0 ? alerts.join(", ") : "異常なし";
   }
 
+  function safeVariantDef(type: BuildingState["type"], variantId?: string): BuildingVariantDef | undefined {
+    return findVariantDef(type, variantId) ?? findVariantDef(type, "standard");
+  }
+
   function computeLedStatus(
     building: BuildingState,
     deposit: ResourceDeposit | null
   ): "ok" | "warn" | "fault" {
     if (building.faulted) return "fault";
+    const variantDef = safeVariantDef(building.type, building.variantId);
     if (
       building.load >= threshold55Value ||
       building.blockedTicks >= JAM_ALERT_THRESHOLD ||
@@ -753,7 +827,9 @@ export function createInspector(
         (deposit.remaining <= 0 ||
           (deposit.initialAmount > 0 &&
             deposit.remaining / deposit.initialAmount < SENSOR_LOW_DEPOSIT_RATIO))) ||
-      (building.type === "coal_generator" && (building.fuelTicksRemaining ?? 0) <= 0)
+      (building.type === "coal_generator" &&
+        !variantDef?.fuelFree &&
+        (building.fuelTicksRemaining ?? 0) <= 0)
     ) {
       return "warn";
     }
@@ -788,9 +864,10 @@ export function createInspector(
       setDisplay(depositMeter, "none");
     }
 
-    const coordText = coord ? ` (${coord.x}, ${coord.y})` : "";
-    if (coord) {
-      coordEl.textContent = `(${coord.x}, ${coord.y})`;
+    const displayCoord = building ? { x: building.x, y: building.y } : coord;
+    const coordText = displayCoord ? ` (${displayCoord.x}, ${displayCoord.y})` : "";
+    if (displayCoord) {
+      coordEl.textContent = `(${displayCoord.x}, ${displayCoord.y})`;
       setDisplay(coordEl, "");
     } else {
       coordEl.textContent = "";
@@ -802,9 +879,13 @@ export function createInspector(
       titleEl.textContent = deposit ? "鉱脈" : LABELS.none;
       dirBadgeEl.textContent = "";
       setDisplay(dirBadgeEl, "none");
+      footprintBadgeEl.textContent = "";
+      setDisplay(footprintBadgeEl, "none");
       setDisplay(ledEl, "none");
 
       infoDiv.textContent = deposit && coord ? `${LABELS.none}${coordText}` : LABELS.none;
+      infoDiv.removeAttribute?.("data-lakeside");
+      setDisplay(utilizationDiv, "none");
       updateBuffersDisplay(null);
       setDisplay(craftMeter, "none");
       setDisplay(loadMeter, "none");
@@ -813,28 +894,86 @@ export function createInspector(
       setDisplay(recipeSection, "none");
       setDisplay(filterSection, "none");
       setDisplay(undergroundSection, "none");
+      setDisplay(outputSplitSection, "none");
       setDisplay(sensorAlertSection, "none");
       setDisplay(actionsBar, "none");
       setDisplay(repairBtn, "none");
       return;
     }
 
-    const displayName = getBuildingDisplayName(building.type);
-    updateHeaderIcon(building.type, building.direction);
+    const variantId = normalizeVariantId(building.variantId);
+    const variantDef = safeVariantDef(building.type, variantId);
+    const footprint = variantDef ? getBuildingFootprint(building.type, variantId) : { width: 1, height: 1 };
+    const displayName = getVariantDisplayName(building.type, variantId);
+    const hubStage = building.type === "hub" ? getHubEvolutionStage(world) : undefined;
+    updateHeaderIcon(building.type, building.direction, variantId, hubStage);
     titleEl.textContent = displayName;
     dirBadgeEl.textContent = building.direction;
     setDisplay(dirBadgeEl, "");
+
+    if (footprint.width > 1 || footprint.height > 1) {
+      footprintBadgeEl.textContent = `${footprint.width}×${footprint.height}`;
+      setDisplay(footprintBadgeEl, "");
+    } else {
+      footprintBadgeEl.textContent = "";
+      setDisplay(footprintBadgeEl, "none");
+    }
 
     setLedStatus(ledEl, computeLedStatus(building, deposit));
     setDisplay(ledEl, "");
 
     let infoText = displayName + coordText + (building.faulted ? ` ${LABELS.faulted}` : "");
+    infoDiv.removeAttribute?.("data-lakeside");
     if (building.type === "coal_generator") {
-      const fuelTicks = Math.max(0, Math.round(building.fuelTicksRemaining ?? 0));
-      const fuelSeconds = (fuelTicks / TICKS_PER_SECOND).toFixed(1);
-      infoText += ` | 残り燃料: ${fuelTicks}t (${fuelSeconds}秒)`;
+      if (variantDef?.fuelFree) {
+        infoText += ` | 燃料不要 (+${variantDef.powerSupplyKw ?? 45} kW)`;
+      } else {
+        const fuelTicks = Math.max(0, Math.round(building.fuelTicksRemaining ?? 0));
+        const fuelSeconds = (fuelTicks / TICKS_PER_SECOND).toFixed(1);
+        if (variantId === "steam_turbine") {
+          const lakeside = isSteamTurbineLakeside(world, building);
+          infoDiv.setAttribute?.("data-lakeside", lakeside ? "true" : "false");
+          infoText += lakeside ? " | 湖畔 +720 kW" : " | 内陸 +480 kW";
+        }
+        infoText += ` | 残り燃料: ${fuelTicks}t (${fuelSeconds}秒)`;
+      }
+    } else if (building.type === "sensor") {
+      infoText +=
+        variantId === "wide_radar"
+          ? " | 5×5 監視 / 熱負荷 -20% (クランプなし)"
+          : " | 3×3 監視 / 熱負荷 -50% (上限55%)";
+    } else if (building.type === "underground_belt") {
+      infoText +=
+        variantId === "long_bridge"
+          ? " | 最大 8 マス / 10/s (3kW/端)"
+          : " | 最大 4 マス / 6/s";
+    } else if (building.type === "recycler") {
+      if (variantId === "refining_separator") {
+        const processed = building.recycleExtractCounter ?? 0;
+        const extractedPlates = Math.floor(processed / 4);
+        const mod4 = processed % 4;
+        const nextBonus = processed % 8 >= 4 ? "銅板" : "鉄板";
+        infoText += ` | 60/分 · 抽出済: ${extractedPlates}枚 (${mod4}/4 → 次:${nextBonus})`;
+      } else {
+        infoText += " | 120/分";
+      }
+    } else if (building.type === "hub") {
+      infoText += ` | Stage ${(hubStage ?? 0) + 1}/5`;
     }
     infoDiv.textContent = infoText;
+
+    // 600-tick rolling utilization readout (omitted for sensor/hub)
+    const util = getBuildingUtilization(world, building);
+    if (util) {
+      utilizationRateEl.textContent = `稼働率: ${util.utilizationPct}% (不足 ${util.starvedPct}% / 詰まり ${util.blockedPct}%)`;
+      utilizationOutputEl.textContent =
+        building.type === "coal_generator"
+          ? `理論出力: ${util.theoreticalPerMin}kW (実効 ${util.actualPerMin}kW)`
+          : `理論出力: ${util.theoreticalPerMin}/分 (実効 ${util.actualPerMin}/分)`;
+      setDisplay(utilizationDiv, "flex");
+    } else {
+      setDisplay(utilizationDiv, "none");
+    }
 
     // Input/output buffers
     updateBuffersDisplay(building);
@@ -884,8 +1023,8 @@ export function createInspector(
       setDisplay(loadMeter, "none");
     }
 
-    // Fuel remaining bar (coal_generator)
-    if (building.type === "coal_generator") {
+    // Fuel remaining bar (fuel-consuming coal_generator / steam_turbine)
+    if (building.type === "coal_generator" && !variantDef?.fuelFree) {
       const fuelTicks = Math.max(0, Math.round(building.fuelTicksRemaining ?? 0));
       const fuelSeconds = (fuelTicks / TICKS_PER_SECOND).toFixed(1);
       const pct = Math.max(0, Math.min(100, Math.round((fuelTicks / COAL_FUEL_TICKS) * 100)));
@@ -906,8 +1045,9 @@ export function createInspector(
       setDisplay(undergroundSection, "none");
       setDisplay(sensorAlertSection, "none");
 
-      if (building.type !== lastPopulatedRecipeType) {
-        populateRecipeChips(building.type);
+      const expectedRecipeKey = `${building.type}:${variantId}`;
+      if (expectedRecipeKey !== lastPopulatedRecipeKey) {
+        populateRecipeChips(building.type, variantId);
       }
       const activeRecipe =
         building.recipeId && Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, building.recipeId)
@@ -915,7 +1055,7 @@ export function createInspector(
           : undefined;
       if (activeRecipe && activeRecipe.building === building.type) {
         const activeSpec = formatRecipeSpec(activeRecipe);
-        const powerKw = getRecipePowerKw(activeRecipe.id, building.type);
+        const powerKw = getRecipePowerKw(activeRecipe.id, building.type, variantId);
         recipeSpecEl.textContent = `${activeRecipe.nameJa}: ${activeSpec.summaryText} · ${powerKw}kW`;
         setDisplay(recipeSpecEl, "block");
       } else {
@@ -928,11 +1068,27 @@ export function createInspector(
           : false;
         setButtonActive(entry.btn, "inspector-chip", building.recipeId === entry.id);
       }
+
+      if (supportsOutputSplit(building)) {
+        setDisplay(outputSplitSection, "block");
+        const activeSplit: OutputSplitMode = building.outputSplit ?? "balanced";
+        outputSplitSection.setAttribute?.("data-output-split", activeSplit);
+        for (const entry of outputSplitChipEntries) {
+          setButtonActive(
+            entry.btn,
+            "inspector-chip inspector-output-split-btn",
+            entry.mode === activeSplit
+          );
+        }
+      } else {
+        setDisplay(outputSplitSection, "none");
+      }
     } else if (building.type === "filter_splitter") {
       setDisplay(chipsContainer, "flex");
       setDisplay(recipeSection, "none");
       setDisplay(filterSection, "block");
       setDisplay(undergroundSection, "none");
+      setDisplay(outputSplitSection, "none");
       setDisplay(sensorAlertSection, "none");
 
       if (!filterChipsPopulated) {
@@ -947,6 +1103,7 @@ export function createInspector(
       setDisplay(recipeSection, "none");
       setDisplay(filterSection, "none");
       setDisplay(undergroundSection, "block");
+      setDisplay(outputSplitSection, "none");
       setDisplay(sensorAlertSection, "none");
 
       const activeMode: UndergroundMode = building.undergroundMode ?? "in";
@@ -958,12 +1115,14 @@ export function createInspector(
       setDisplay(recipeSection, "none");
       setDisplay(filterSection, "none");
       setDisplay(undergroundSection, "none");
+      setDisplay(outputSplitSection, "none");
       setDisplay(sensorAlertSection, "block");
     } else {
       setDisplay(chipsContainer, "none");
       setDisplay(recipeSection, "none");
       setDisplay(filterSection, "none");
       setDisplay(undergroundSection, "none");
+      setDisplay(outputSplitSection, "none");
       setDisplay(sensorAlertSection, "none");
     }
 
@@ -976,7 +1135,7 @@ export function createInspector(
 
     // Repair button (shown when faulted) with repair cost
     if (building.faulted) {
-      const repairCostText = formatRepairCostText(building.type);
+      const repairCostText = formatRepairCostText(building.type, building.variantId);
       repairLabelSpan.textContent = `${LABELS.repair} (${repairCostText})`;
       repairBtn.title = `修理に必要: ${repairCostText}`;
     } else {
@@ -998,9 +1157,26 @@ export function createInspector(
       coord.y >= 0 &&
       coord.y < world.height
     ) {
+      building = resolveBuildingAt(world, coord.x, coord.y) ?? null;
       const tile = world.tiles[coord.y]?.[coord.x];
-      if (tile?.buildingId) building = world.buildings[tile.buildingId] ?? null;
-      if (tile?.deposit) deposit = tile.deposit;
+      if (tile?.deposit) {
+        deposit = tile.deposit;
+      } else if (building?.type === "miner") {
+        const fpTiles = getFootprintTiles(
+          building.x,
+          building.y,
+          building.type,
+          building.variantId
+        );
+        for (const ft of fpTiles) {
+          const candidate = world.tiles[ft.y]?.[ft.x]?.deposit;
+          if (candidate) {
+            if (!deposit || (deposit.remaining <= 0 && candidate.remaining > 0)) {
+              deposit = candidate;
+            }
+          }
+        }
+      }
     }
 
     updateBuildingInfo(world, building, coord, deposit);

@@ -13,28 +13,46 @@ import type {
   WorldState,
   MaterialId,
   BeltItem,
+  RecipeId,
 } from "../sim/types";
-import { BELT_MOVE_INTERVAL, RECIPE_CATALOG } from "../sim/catalog";
-import { canAcceptBeltItem, canAcceptFromDirection } from "../sim/buffers";
+import {
+  BELT_MOVE_INTERVAL,
+  MAX_OUTPUT_BUFFER,
+  MATERIAL_CATALOG,
+  RECIPE_CATALOG,
+  getBeltCapacity,
+  getBeltMoveInterval,
+  getUndergroundTransitCapacity,
+} from "../sim/catalog";
+import { canAcceptBeltItem, canAcceptFromDirection, countBufferItems } from "../sim/buffers";
 import {
   OVERLOAD_THRESHOLD,
   HIGH_LOAD_WARNING_RATIO,
   MAX_UNDERGROUND_TRANSIT,
+  SENSOR_MIN_POWER_RATIO,
   type UndergroundPair,
 } from "../sim/reliability";
+import {
+  countActiveMinerDeposits,
+  getBuildingFootprint,
+  isSteamTurbineLakeside,
+} from "../sim/variants";
 import { directionDelta, inBounds } from "../sim/world";
 import {
   tileToScreen,
   directionToIsoDelta,
   STATUS_DEPTH,
+  getMultiTileBuildingDepth,
   getParticleDepth,
   getHubDepth,
 } from "./iso";
-import { SHADING_PALETTE, SC2K_PALETTE, UI_PALETTE, getMaterialColor } from "./palette";
+import { SHADING_PALETTE, UI_PALETTE, getMaterialColor } from "./palette";
+import { ITEM_SHADOW_TEXTURE_KEY } from "./textures";
 import type { BeltCurve } from "./sprites/buildings";
 import { sampleBeltBezier } from "./sprites/logistics";
 import type { GameObjects, Scene } from "phaser";
 type Graphics = GameObjects.Graphics;
+type Sprite = GameObjects.Sprite;
 
 // ============================================================================
 // Constants
@@ -50,6 +68,7 @@ export const TERMINAL_STOP_FRONT_U = 0.92;
 export const SLOT_SPACING_U = 1 / 3;
 export const UNDERGROUND_DIVE_SCALE = 0.35;
 export const UNDERGROUND_TRANSIT_EDGE_TICKS = 5;
+export const MAX_BELT_VISUAL_STEP_TICKS = 5;
 export { HIGH_LOAD_WARNING_RATIO } from "../sim/reliability";
 
 const TALL_BUILDINGS: ReadonlySet<BuildingType> = new Set([
@@ -61,6 +80,49 @@ const TALL_BUILDINGS: ReadonlySet<BuildingType> = new Set([
   "hub",
 ]);
 
+const TALL_VARIANTS: ReadonlySet<string> = new Set([
+  "strip_excavator",
+  "arc_smelter",
+  "press_assembler",
+  "steam_turbine",
+  "recuperative_kiln",
+  "cleanroom_fab",
+  "wide_radar",
+  "refining_separator",
+]);
+
+const FLAT_VARIANTS: ReadonlySet<string> = new Set([
+  "solar_array",
+  "deep_bore",
+  "express_belt",
+  "buffer_belt",
+  "long_bridge",
+]);
+
+const FOUR_FRAME_VARIANTS: ReadonlySet<string> = new Set([
+  "strip_excavator",
+  "deep_bore",
+  "arc_smelter",
+  "recuperative_kiln",
+  "press_assembler",
+  "cleanroom_fab",
+  "steam_turbine",
+  "solar_array",
+  "express_belt",
+  "buffer_belt",
+  "wide_radar",
+  "refining_separator",
+]);
+
+const RECIPE_CORE_GLOW_COLORS: Partial<Record<RecipeId, number>> = {
+  iron_plate: 0xe86f1a,
+  iron_plate_high: 0xe86f1a,
+  copper_plate: 0x34b89a,
+  copper_plate_high: 0x34b89a,
+  steel_plate: 0xffe8b3,
+  silicon_wafer: 0x9ee6eb,
+};
+
 // ============================================================================
 // Overlay Map Types
 // ============================================================================
@@ -68,7 +130,8 @@ const TALL_BUILDINGS: ReadonlySet<BuildingType> = new Set([
 export type FaultOverlayMap = Map<string, Graphics>;
 export type DepletedOverlayMap = Map<string, Graphics>;
 export type StatusOverlayMap = Map<string, Graphics>;
-export type ItemShadowMap = Map<string, Graphics>;
+export type ItemShadowMap = Map<string, Sprite>;
+export type VisualAnimPhaseMap = Map<string, number>;
 export type BuildingAnimFrame = 0 | 1 | 2 | 3;
 
 // ============================================================================
@@ -76,16 +139,24 @@ export type BuildingAnimFrame = 0 | 1 | 2 | 3;
 // ============================================================================
 
 /** Returns true for tall 3D buildings that can occlude belts/ports behind them. */
-export function isTallBuilding(type: BuildingType): boolean {
+export function isTallBuilding(
+  type: BuildingType,
+  variantId?: string
+): boolean {
+  if (variantId && variantId !== "standard") {
+    if (FLAT_VARIANTS.has(variantId)) return false;
+    if (TALL_VARIANTS.has(variantId)) return true;
+  }
   return TALL_BUILDINGS.has(type);
 }
 
 /** Returns display alpha for a building when X-Ray mode is toggled on/off. */
 export function getBuildingDisplayAlpha(
   type: BuildingType,
-  xRayEnabled: boolean
+  xRayEnabled: boolean,
+  variantId?: string
 ): number {
-  return xRayEnabled && isTallBuilding(type) ? XRAY_TALL_ALPHA : 1;
+  return xRayEnabled && isTallBuilding(type, variantId) ? XRAY_TALL_ALPHA : 1;
 }
 
 // ============================================================================
@@ -93,63 +164,182 @@ export function getBuildingDisplayAlpha(
 // ============================================================================
 
 /**
- * Compute the animation frame for a building based on its state and world tick.
- * - `belt` uses 4-frame directional scroll synced to BELT_MOVE_INTERVAL (10 ticks):
- *   Math.floor(((world.tick % BELT_MOVE_INTERVAL) / BELT_MOVE_INTERVAL) * 4) % 4 (0..3)
- * - Other animated buildings use 2 frames (0 | 1)
+ * Returns true if the building is currently able to actively operate
+ * (not faulted, adequately powered, supplied with required inputs/deposit/fuel, and not blocked).
  */
-export function computeBuildingAnimFrame(
+export function isBuildingActivelyOperating(
   building: BuildingState,
   world: WorldState
-): BuildingAnimFrame {
+): boolean {
   if (building.faulted) {
-    return 0;
+    return false;
   }
 
-  if (building.type === "belt") {
-    const normalizedTick =
-      ((world.tick % BELT_MOVE_INTERVAL) + BELT_MOVE_INTERVAL) % BELT_MOVE_INTERVAL;
-    return (Math.floor((normalizedTick / BELT_MOVE_INTERVAL) * 4) % 4) as BuildingAnimFrame;
-  }
-
-  const frameFromTick = (Math.floor(world.tick / 5) % 2) as 0 | 1;
+  const powerRatio = world.power?.powerRatio ?? 1;
 
   switch (building.type) {
+    case "belt":
     case "underground_belt":
     case "splitter":
     case "filter_splitter":
-      return frameFromTick;
+      return true;
+
+    case "hub":
+      return powerRatio > 0;
+
+    case "sensor":
+      return powerRatio >= SENSOR_MIN_POWER_RATIO;
+
+    case "coal_generator":
+      if (building.variantId === "solar_array") {
+        return true;
+      }
+      return (building.fuelTicksRemaining ?? 0) > 0;
 
     case "miner": {
-      const tile = world.tiles[building.y]?.[building.x];
-      if (!tile?.deposit || tile.deposit.remaining <= 0) {
-        return 0;
+      if (countActiveMinerDeposits(world, building) <= 0) {
+        return false;
       }
-      return frameFromTick;
+      if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) {
+        return false;
+      }
+      if (building.blockedTicks > 0) {
+        return false;
+      }
+      return true;
     }
 
     case "smelter":
     case "assembler": {
-      const hasInputBuffer = Object.values(building.inputBuffer).some(
-        (v) => (v ?? 0) > 0
-      );
-      if (building.craftProgress > 0 || hasInputBuffer) {
-        return frameFromTick;
+      if (powerRatio <= 0 || !building.recipeId) {
+        return false;
       }
-      return 0;
+      const recipe = Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, building.recipeId)
+        ? RECIPE_CATALOG[building.recipeId]
+        : undefined;
+      if (!recipe || recipe.building !== building.type) {
+        return false;
+      }
+      if (building.blockedTicks > 0) {
+        return false;
+      }
+      const outputCount = countBufferItems(building.outputBuffer);
+      const baseOutputCount = Object.values(recipe.outputs).reduce((s, v) => s + (v || 0), 0);
+      if (outputCount >= MAX_OUTPUT_BUFFER || outputCount + baseOutputCount > MAX_OUTPUT_BUFFER) {
+        return false;
+      }
+      for (const [mat, amount] of Object.entries(recipe.inputs)) {
+        const available = building.inputBuffer[mat as MaterialId] ?? 0;
+        if (available < (amount ?? 0)) {
+          return false;
+        }
+      }
+      return true;
     }
 
-    case "recycler":
-    case "sensor":
-    case "hub":
-      return frameFromTick;
-
-    case "coal_generator":
-      return (building.fuelTicksRemaining ?? 0) > 0 ? frameFromTick : 0;
+    case "recycler": {
+      if (powerRatio <= 0) {
+        return false;
+      }
+      if ((building.inputBuffer.slag ?? 0) < 1) {
+        return false;
+      }
+      if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) {
+        return false;
+      }
+      if (building.blockedTicks > 0) {
+        return false;
+      }
+      return true;
+    }
 
     default:
-      return 0;
+      return false;
   }
+}
+
+export function getBuildingFrameCount(
+  type: BuildingType,
+  variantId?: string
+): 2 | 4 {
+  if (type === "belt" || type === "splitter" || type === "filter_splitter") {
+    return 4;
+  }
+  if (variantId && variantId !== "standard" && FOUR_FRAME_VARIANTS.has(variantId)) {
+    return 4;
+  }
+  return 2;
+}
+
+export function getEffectiveAnimPowerRatio(
+  building: BuildingState,
+  world: WorldState
+): number {
+  const powerRatio = world.power?.powerRatio ?? 1;
+  switch (building.type) {
+    case "miner":
+      return Math.max(0.25, powerRatio);
+    case "smelter":
+    case "assembler":
+    case "recycler":
+    case "sensor":
+      return Math.max(0, powerRatio);
+    default:
+      return 1;
+  }
+}
+
+/**
+ * Advance per-building visualAnimPhase proportionally to effective powerRatio when actively operating.
+ */
+export function advanceVisualAnimPhases(
+  phases: VisualAnimPhaseMap,
+  world: WorldState,
+  tickDelta: number
+): void {
+  const dt = Math.max(0, tickDelta);
+  for (const building of Object.values(world.buildings)) {
+    const prev = phases.get(building.id) ?? 0;
+    if (dt > 0 && isBuildingActivelyOperating(building, world)) {
+      const ratio = getEffectiveAnimPowerRatio(building, world);
+      phases.set(building.id, prev + ratio * dt);
+    } else if (!phases.has(building.id)) {
+      phases.set(building.id, prev);
+    }
+  }
+  for (const id of phases.keys()) {
+    if (!(id in world.buildings)) {
+      phases.delete(id);
+    }
+  }
+}
+
+/**
+ * Compute the animation frame for a building based on its state, world tick, and optional visualAnimPhase.
+ * - `belt` uses 4-frame directional scroll synced to getBeltMoveInterval(building) (6/10/15 ticks):
+ *   Math.floor(((world.tick % interval) / interval) * 4) % 4 (0..3)
+ * - 4-frame variants use 4 frames (0..3) scaled by visualAnimPhase / 5.
+ * - Standard 2-frame buildings use 2 frames (0 | 1) when actively operating, or 0 when stalled/faulted.
+ */
+export function computeBuildingAnimFrame(
+  building: BuildingState,
+  world: WorldState,
+  visualAnimPhase?: number
+): BuildingAnimFrame {
+  if (!isBuildingActivelyOperating(building, world)) {
+    return 0;
+  }
+
+  if (building.type === "belt") {
+    const interval = getBeltMoveInterval(building);
+    const normalizedTick = ((world.tick % interval) + interval) % interval;
+    return (Math.floor((normalizedTick / interval) * 4) % 4) as BuildingAnimFrame;
+  }
+
+  const frameCount = getBuildingFrameCount(building.type, building.variantId);
+  const phase = visualAnimPhase !== undefined ? visualAnimPhase : world.tick;
+  const normalized = ((Math.floor(phase / 5) % frameCount) + frameCount) % frameCount;
+  return normalized as BuildingAnimFrame;
 }
 
 // ============================================================================
@@ -213,7 +403,7 @@ function getBeltDownstreamState(
     const transitCount = building.undergroundTransit?.length ?? 0;
     return {
       hasReceiver: true,
-      canAcceptNow: transitCount < MAX_UNDERGROUND_TRANSIT,
+      canAcceptNow: transitCount < getUndergroundTransitCapacity(building),
     };
   }
 
@@ -296,10 +486,11 @@ export class BeltVisualTracker {
 
     const clampedAlpha = clampRange(subTickAlpha, 0, 0.999);
     const effectiveTick = world.tick + clampedAlpha;
-    const dt =
+    const rawDt =
       this.lastEffectiveTick >= 0
         ? Math.max(0, effectiveTick - this.lastEffectiveTick)
         : 0;
+    const dt = Math.min(rawDt, MAX_BELT_VISUAL_STEP_TICKS);
 
     const pendingHandoffs = new Map<string, number>();
     const shiftOffsets = new Map<string, number>();
@@ -340,7 +531,8 @@ export class BeltVisualTracker {
           building.type === "underground_belt" &&
           (building.undergroundMode ?? "in") === "in";
         if (!isUgIn) {
-          const projectedPrevU = prev.slots[0]!.u + dt / BELT_MOVE_INTERVAL;
+          const moveInterval = getBeltMoveInterval(building);
+          const projectedPrevU = prev.slots[0]!.u + dt / moveInterval;
           const handoffU = Math.max(0, projectedPrevU - 1);
           const { dx, dy } = directionDelta(building.direction);
           const nx = building.x + dx;
@@ -386,6 +578,9 @@ export class BeltVisualTracker {
         continue;
       }
 
+      const moveInterval = getBeltMoveInterval(building);
+      const capacity = Math.max(1, getBeltCapacity(building));
+      const slotSpacingU = 1 / capacity;
       const prev = this.belts.get(building.id);
       const shiftOffset = shiftOffsets.get(building.id) ?? 0;
       const frontItem = items[0]!;
@@ -437,11 +632,11 @@ export class BeltVisualTracker {
       for (let i = 0; i < items.length; i++) {
         const item = items[i]!;
         const prevSlot = matchedPrev[i];
-        const naturalU = clampUnit((effectiveTick - item.movedAtTick) / BELT_MOVE_INTERVAL);
+        const naturalU = clampUnit((effectiveTick - item.movedAtTick) / moveInterval);
         const maxAllowedU =
           i === 0
             ? frontMaxU
-            : Math.max(0, nextSlots[i - 1]!.u - SLOT_SPACING_U);
+            : Math.max(0, nextSlots[i - 1]!.u - slotSpacingU);
 
         let nextU: number;
         if (prevSlot) {
@@ -450,14 +645,14 @@ export class BeltVisualTracker {
             // Never snap backward while item remains on the same belt
             nextU = prevSlot.u;
           } else {
-            nextU = Math.min(targetU, prevSlot.u + dt / BELT_MOVE_INTERVAL);
+            nextU = Math.min(targetU, prevSlot.u + dt / moveInterval);
           }
         } else {
           const groupTotal = batchCounts.get(item.movedAtTick) ?? 1;
           const groupIndex = batchSeen.get(item.movedAtTick) ?? 0;
           batchSeen.set(item.movedAtTick, groupIndex + 1);
           const batchOffset =
-            groupTotal > 1 ? (groupTotal - 1 - groupIndex) * SLOT_SPACING_U : 0;
+            groupTotal > 1 ? (groupTotal - 1 - groupIndex) * slotSpacingU : 0;
 
           const startU =
             i === items.length - 1
@@ -506,12 +701,14 @@ export function computeBeltItemPosition(
   if (overrideU !== undefined) {
     u = clampUnit(overrideU);
   } else {
-    const naturalU = clampUnit((effectiveTick - item.movedAtTick) / BELT_MOVE_INTERVAL);
+    const moveInterval = getBeltMoveInterval(building);
+    const slotSpacingU = 1 / Math.max(1, getBeltCapacity(building));
+    const naturalU = clampUnit((effectiveTick - item.movedAtTick) / moveInterval);
     if (total <= 1) {
       u = naturalU;
     } else {
-      const slotMaxU = Math.max(0, STOP_FRONT_U - index * SLOT_SPACING_U);
-      const batchOffset = Math.max(0, total - 1 - index) * SLOT_SPACING_U;
+      const slotMaxU = Math.max(0, STOP_FRONT_U - index * slotSpacingU);
+      const batchOffset = Math.max(0, total - 1 - index) * slotSpacingU;
       u = Math.min(slotMaxU, naturalU + batchOffset);
     }
   }
@@ -554,12 +751,14 @@ export function computeUndergroundEntryItemPosition(
   if (overrideU !== undefined) {
     u = clampUnit(overrideU);
   } else {
-    const naturalU = clampUnit((effectiveTick - item.movedAtTick) / BELT_MOVE_INTERVAL);
+    const moveInterval = getBeltMoveInterval(building);
+    const slotSpacingU = 1 / Math.max(1, getBeltCapacity(building));
+    const naturalU = clampUnit((effectiveTick - item.movedAtTick) / moveInterval);
     if (total <= 1) {
       u = naturalU;
     } else {
-      const slotMaxU = Math.max(0, STOP_FRONT_U - index * SLOT_SPACING_U);
-      const batchOffset = Math.max(0, total - 1 - index) * SLOT_SPACING_U;
+      const slotMaxU = Math.max(0, STOP_FRONT_U - index * slotSpacingU);
+      const batchOffset = Math.max(0, total - 1 - index) * slotSpacingU;
       u = Math.min(slotMaxU, naturalU + batchOffset);
     }
   }
@@ -658,12 +857,14 @@ export function computeUndergroundExitItemPosition(
   if (overrideU !== undefined) {
     u = clampUnit(overrideU);
   } else {
-    const naturalU = clampUnit((effectiveTick - item.movedAtTick) / BELT_MOVE_INTERVAL);
+    const moveInterval = getBeltMoveInterval(exitBelt);
+    const slotSpacingU = 1 / Math.max(1, getBeltCapacity(exitBelt));
+    const naturalU = clampUnit((effectiveTick - item.movedAtTick) / moveInterval);
     if (total <= 1) {
       u = naturalU;
     } else {
-      const slotMaxU = Math.max(0, STOP_FRONT_U - index * SLOT_SPACING_U);
-      const batchOffset = Math.max(0, total - 1 - index) * SLOT_SPACING_U;
+      const slotMaxU = Math.max(0, STOP_FRONT_U - index * slotSpacingU);
+      const batchOffset = Math.max(0, total - 1 - index) * slotSpacingU;
       u = Math.min(slotMaxU, naturalU + batchOffset);
     }
   }
@@ -719,6 +920,8 @@ export const FAULT_BADGE_COLOR = 0xef4444;
 export const DEPLETED_BADGE_BG = 0x1e242e;
 export const DEPLETED_BADGE_STROKE = 0x94a3b8;
 export const JAM_BADGE_COLOR = 0xf59e0b;
+
+const statusOverlaySigCache = new WeakMap<Graphics, string>();
 
 /**
  * Sync fault overlay for a building. Only draws if building.faulted is true.
@@ -865,6 +1068,16 @@ export function syncBuildingStatusOverlay(
     statusOverlays.set(building.id, overlay);
   }
 
+  const hasHighLoad =
+    !building.faulted && building.load >= OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO;
+  const loadKey = hasHighLoad ? Math.min(OVERLOAD_THRESHOLD, Math.round(building.load)) : 0;
+  const hasJam = !building.faulted && building.blockedTicks >= BLOCKED_TICKS_THRESHOLD;
+  const sig = `${posX}|${posY}|${building.recipeId ?? ""}|${building.filterMaterial ?? ""}|${Math.round(building.craftProgress * 100)}|${hasJam ? 1 : 0}|${loadKey}|${building.faulted ? 1 : 0}|${isUnpairedUnderground ? 1 : 0}`;
+  if (statusOverlaySigCache.get(overlay) === sig) {
+    return;
+  }
+  statusOverlaySigCache.set(overlay, sig);
+
   overlay.x = posX;
   overlay.y = posY;
   overlay.setDepth(STATUS_DEPTH + 1);
@@ -970,10 +1183,10 @@ export function syncBuildingStatusOverlay(
 }
 
 /**
- * Sync item shadow for a belt item (elliptical isometric shadow).
+ * Sync item shadow for a belt item using the pooled `item_shadow` Sprite texture.
  */
 export function syncItemShadow(
-  createGraphics: () => Graphics,
+  createSprite: (x: number, y: number, texture: string) => Sprite,
   itemShadows: ItemShadowMap,
   shadowKey: string,
   x: number,
@@ -982,27 +1195,93 @@ export function syncItemShadow(
   depth: number,
   alpha: number = 1
 ): void {
+  const clampedAlpha = Math.max(0, Math.min(1, alpha));
+  const shadowY = y + 3;
   let shadow = itemShadows.get(shadowKey);
 
   if (!shadow) {
-    shadow = createGraphics();
+    shadow = createSprite(x, shadowY, ITEM_SHADOW_TEXTURE_KEY);
+    shadow.setOrigin?.(0.5, 0.5);
+    if (shadow.texture?.key !== ITEM_SHADOW_TEXTURE_KEY) {
+      shadow.setTexture?.(ITEM_SHADOW_TEXTURE_KEY);
+    }
+    shadow.setPosition?.(x, shadowY);
     itemShadows.set(shadowKey, shadow);
+  } else {
+    shadow.setPosition?.(x, shadowY);
+    if (shadow.texture?.key && shadow.texture.key !== ITEM_SHADOW_TEXTURE_KEY) {
+      shadow.setTexture?.(ITEM_SHADOW_TEXTURE_KEY);
+    }
   }
 
-  shadow.x = x;
-  shadow.y = y;
-  shadow.setDepth(depth);
+  shadow.setScale?.(scale);
+  shadow.setDepth?.(depth);
+  shadow.setAlpha?.(0.38 * clampedAlpha);
+}
 
-  shadow.clear();
+/** Return hex core glow color for an active smelter recipeId, or null if none. */
+export function getRecipeCoreGlowColor(recipeId?: RecipeId): number | null {
+  if (!recipeId) return null;
+  return Object.prototype.hasOwnProperty.call(RECIPE_CORE_GLOW_COLORS, recipeId)
+    ? (RECIPE_CORE_GLOW_COLORS[recipeId] ?? null)
+    : null;
+}
 
-  const shadowColor = parseInt(SC2K_PALETTE.bg.substring(1), 16);
+/** Return subtle warm red heat tint when active/unfaulted building loadRatio >= 0.60. */
+export function getBuildingHeatTint(building: BuildingState): number | undefined {
+  if (building.faulted) return undefined;
+  const loadRatio = building.load / OVERLOAD_THRESHOLD;
+  if (loadRatio < HIGH_LOAD_WARNING_RATIO) return undefined;
+  return loadRatio >= 0.8 ? 0xff7b6b : 0xffaa99;
+}
 
-  const ellipseRadiusX = 6 * scale;
-  const ellipseRadiusY = 3 * scale;
-  const clampedAlpha = Math.max(0, Math.min(1, alpha));
+/**
+ * Render dynamic 2px glowing recipe hearth cores on a shared Graphics layer
+ * for all actively operating smelters (standard, arc_smelter, recuperative_kiln).
+ * Zero extra textures allocated.
+ */
+export function renderRecipeCoreGlows(
+  graphics: Graphics | null | undefined,
+  world: WorldState,
+  xRayEnabled: boolean = false
+): void {
+  if (!graphics) return;
+  graphics.clear?.();
 
-  shadow.fillStyle(shadowColor, 0.38 * clampedAlpha);
-  shadow.fillEllipse(0, 3, ellipseRadiusX * 2, ellipseRadiusY * 2);
+  let anyDrawn = false;
+  const pulse =
+    0.78 + 0.22 * (0.5 + 0.5 * Math.sin(((world.tick % 30) / 30) * Math.PI * 2));
+  const alpha = (xRayEnabled ? 0.5 : 1) * pulse;
+
+  for (const building of Object.values(world.buildings)) {
+    if (building.type !== "smelter") continue;
+    if (!isBuildingActivelyOperating(building, world)) continue;
+
+    const color = getRecipeCoreGlowColor(building.recipeId);
+    if (color === null) continue;
+
+    let gx: number;
+    let gy: number;
+    if (building.variantId === "arc_smelter") {
+      const pos = tileToScreen(building.x + 0.5, building.y + 0.5);
+      gx = pos.x - 22;
+      gy = pos.y - 16;
+    } else if (building.variantId === "recuperative_kiln") {
+      const pos = tileToScreen(building.x, building.y);
+      gx = pos.x - 10;
+      gy = pos.y - 4;
+    } else {
+      const pos = tileToScreen(building.x, building.y);
+      gx = pos.x - 11;
+      gy = pos.y - 2;
+    }
+
+    graphics.fillStyle?.(color, alpha);
+    graphics.fillRect?.(gx - 1, gy - 1, 2, 2);
+    anyDrawn = true;
+  }
+
+  graphics.setVisible?.(anyDrawn);
 }
 
 // ============================================================================
@@ -1056,6 +1335,7 @@ export class ParticlePool {
   private readonly pool: PooledParticle[] = [];
   private lastTickSeen = -1;
   private lastDeliveryCount = 0;
+  private lastDeliveredByMaterial: Partial<Record<MaterialId, number>> = {};
 
   constructor(
     sceneOrFactory: Scene | (() => Graphics),
@@ -1290,69 +1570,201 @@ export class ParticlePool {
   }
 
   /**
+   * Returns true if (prevTick, curTick] crossed a multiple of `interval` shifted by `phase`.
+   */
+  private crossedInterval(
+    prevTick: number,
+    curTick: number,
+    phase: number,
+    interval: number
+  ): boolean {
+    if (prevTick < 0) return (curTick + phase) % interval === 0;
+    if (curTick <= prevTick) return false;
+    return (
+      Math.floor((prevTick + phase) / interval) <
+      Math.floor((curTick + phase) / interval)
+    );
+  }
+
+  /**
    * Emit smoke, steam, and hub delivery sparkles for the given world state,
    * and advance existing particles when ticks progress.
    */
   emitForWorld(world: WorldState): void {
     if (!this.createGraphics) return;
 
+    if (this.lastTickSeen >= 0 && world.tick < this.lastTickSeen) {
+      this.reset();
+    }
+
     const totalDelivered = Object.values(world.delivered).reduce(
       (sum, count) => sum + (count ?? 0),
       0
     );
 
-    const tickAdvanced =
-      this.lastTickSeen >= 0 && world.tick > this.lastTickSeen;
+    const prevTick = this.lastTickSeen;
+    const tickAdvanced = prevTick >= 0 && world.tick > prevTick;
     const tickDelta = tickAdvanced
-      ? Math.min(world.tick - this.lastTickSeen, 4)
+      ? Math.min(world.tick - prevTick, 4)
       : 1;
 
-    if (this.lastTickSeen !== world.tick) {
+    if (prevTick !== world.tick) {
       this.update(tickDelta);
 
       for (const building of Object.values(world.buildings)) {
-        if (building.faulted) continue;
+        const phase = building.x + building.y;
 
-        if (building.type === "smelter") {
-          const hasInput = Object.values(building.inputBuffer).some(
-            (v) => (v ?? 0) > 0
-          );
-          if ((building.craftProgress > 0 || hasInput) && (world.tick + building.x + building.y) % 12 === 0) {
-            const pos = tileToScreen(building.x, building.y);
-            this.spawn("smoke", pos.x + 7, pos.y - 41, getParticleDepth(building.x, building.y));
+        if (building.faulted) {
+          if (this.crossedInterval(prevTick, world.tick, phase, 18)) {
+            const fp = getBuildingFootprint(building.type, building.variantId);
+            const pos = tileToScreen(
+              building.x + (fp.width - 1) * 0.5,
+              building.y + (fp.height - 1) * 0.5
+            );
+            const depth = getMultiTileBuildingDepth(building.x, building.y, fp.width, fp.height) + 2;
+            this.spawn("spark", pos.x, pos.y - (fp.height > 1 ? 28 : 16), depth, {
+              vx: phase % 2 === 0 ? 0.55 : -0.55,
+              vy: -1.05,
+              gravity: 0.14,
+              maxAge: 12,
+              size: 3,
+              color: 0xffd166,
+            });
           }
-        } else if (building.type === "coal_generator") {
-          if ((building.fuelTicksRemaining ?? 0) > 0 && (world.tick + building.x + building.y) % 10 === 0) {
-            const pos = tileToScreen(building.x, building.y);
-            const depth = getParticleDepth(building.x, building.y);
+          continue;
+        }
+
+        if (!isBuildingActivelyOperating(building, world)) continue;
+
+        const fp = getBuildingFootprint(building.type, building.variantId);
+        const isMultiTile = fp.width > 1 || fp.height > 1;
+        const pos = tileToScreen(
+          building.x + (fp.width - 1) * 0.5,
+          building.y + (fp.height - 1) * 0.5
+        );
+        const depth = isMultiTile
+          ? getMultiTileBuildingDepth(building.x, building.y, fp.width, fp.height) + 2
+          : getParticleDepth(building.x, building.y);
+        const loadRatio = building.load / OVERLOAD_THRESHOLD;
+        const isHighHeat = loadRatio >= HIGH_LOAD_WARNING_RATIO;
+
+        if (
+          building.type === "smelter" &&
+          this.crossedInterval(prevTick, world.tick, phase, 12)
+        ) {
+          const sx = isMultiTile ? pos.x - 4 : pos.x + 7;
+          const sy = isMultiTile ? pos.y - 54 : pos.y - 41;
+          this.spawn(
+            "smoke",
+            sx,
+            sy,
+            depth,
+            isHighHeat ? { color: 0x3b3f46, size: 4.2, vy: -0.65 } : undefined
+          );
+        } else if (
+          isHighHeat &&
+          this.crossedInterval(prevTick, world.tick, phase, 14)
+        ) {
+          this.spawn("smoke", pos.x, pos.y - (isMultiTile ? 52 : 34), depth, {
+            color: 0x3b3f46,
+            size: 4.0,
+            vy: -0.6,
+          });
+        } else if (
+          building.type === "coal_generator" &&
+          this.crossedInterval(prevTick, world.tick, phase, 10)
+        ) {
+          if (building.variantId === "solar_array") {
+            // Photovoltaic solar array emits zero steam
+          } else if (building.variantId === "steam_turbine") {
+            if (isSteamTurbineLakeside(world, building)) {
+              this.spawn("steam", pos.x + 14, pos.y - 68, depth, { size: 4.5 });
+            }
+          } else {
             this.spawn("steam", pos.x - 7, pos.y - 39, depth);
             this.spawn("steam", pos.x + 7, pos.y - 39, depth);
           }
         }
       }
 
-      if (this.lastTickSeen >= 0 && totalDelivered > this.lastDeliveryCount) {
+      if (prevTick >= 0 && totalDelivered > this.lastDeliveryCount) {
+        let highestTier: "basic" | "electronic" | "final" = "basic";
+        for (const [mat, count] of Object.entries(world.delivered)) {
+          const cur = count ?? 0;
+          const prev = this.lastDeliveredByMaterial[mat as MaterialId] ?? 0;
+          if (cur <= prev) continue;
+          const category = MATERIAL_CATALOG[mat as MaterialId]?.category;
+          if (category === "final") {
+            highestTier = "final";
+            break;
+          }
+          if (category === "electronic") {
+            highestTier = "electronic";
+          }
+        }
+
         const ox = world.hubOrigin.x;
         const oy = world.hubOrigin.y;
         const hubPos = tileToScreen(ox + 0.5, oy + 0.5);
         const sparkleDepth = getHubDepth(ox, oy) + 2;
-        const offsets = [
-          { dx: -10, dy: -66, vx: -0.25, vy: -0.55 },
-          { dx: 0, dy: -70, vx: 0, vy: -0.65 },
-          { dx: 10, dy: -66, vx: 0.25, vy: -0.55 },
-        ];
-        for (const off of offsets) {
-          this.spawn("sparkle", hubPos.x + off.dx, hubPos.y + off.dy, sparkleDepth, {
-            vx: off.vx,
-            vy: off.vy,
-            color: off.dx === 0 ? 0xffd166 : 0x7fd4ff,
+
+        if (highestTier === "final") {
+          this.spawn("ring", hubPos.x, hubPos.y - 66, sparkleDepth, {
+            size: 6,
+            endSize: 24,
+            maxAge: 22,
+            color: 0xffd166,
           });
+          const offsets = [
+            { dx: -12, dy: -66, vx: -0.35, vy: -0.6 },
+            { dx: -4, dy: -72, vx: -0.1, vy: -0.75 },
+            { dx: 4, dy: -72, vx: 0.1, vy: -0.75 },
+            { dx: 12, dy: -66, vx: 0.35, vy: -0.6 },
+          ];
+          for (const off of offsets) {
+            this.spawn("sparkle", hubPos.x + off.dx, hubPos.y + off.dy, sparkleDepth, {
+              vx: off.vx,
+              vy: off.vy,
+              size: 4,
+              color: 0xffd166,
+            });
+          }
+        } else if (highestTier === "electronic") {
+          const offsets = [
+            { dx: -11, dy: -66, vx: -0.3, vy: -0.58 },
+            { dx: -3, dy: -71, vx: -0.08, vy: -0.68 },
+            { dx: 3, dy: -71, vx: 0.08, vy: -0.68 },
+            { dx: 11, dy: -66, vx: 0.3, vy: -0.58 },
+          ];
+          for (const off of offsets) {
+            this.spawn("sparkle", hubPos.x + off.dx, hubPos.y + off.dy, sparkleDepth, {
+              vx: off.vx,
+              vy: off.vy,
+              size: 3.5,
+              color: 0x7fd4ff,
+            });
+          }
+        } else {
+          const offsets = [
+            { dx: -10, dy: -66, vx: -0.25, vy: -0.55 },
+            { dx: 0, dy: -70, vx: 0, vy: -0.65 },
+            { dx: 10, dy: -66, vx: 0.25, vy: -0.55 },
+          ];
+          for (const off of offsets) {
+            this.spawn("sparkle", hubPos.x + off.dx, hubPos.y + off.dy, sparkleDepth, {
+              vx: off.vx,
+              vy: off.vy,
+              size: 2.5,
+              color: off.dx === 0 ? 0xffffff : 0x93c5fd,
+            });
+          }
         }
       }
     }
 
     this.lastTickSeen = world.tick;
     this.lastDeliveryCount = totalDelivered;
+    this.lastDeliveredByMaterial = { ...world.delivered };
   }
 
   /** Reset active particles and edge caches without destroying pooled Graphics. */
@@ -1365,6 +1777,7 @@ export class ParticlePool {
     }
     this.lastTickSeen = -1;
     this.lastDeliveryCount = 0;
+    this.lastDeliveredByMaterial = {};
   }
 
   /** Destroy all pooled Graphics and release memory. */
@@ -1377,5 +1790,6 @@ export class ParticlePool {
     this.pool.length = 0;
     this.lastTickSeen = -1;
     this.lastDeliveryCount = 0;
+    this.lastDeliveredByMaterial = {};
   }
 }

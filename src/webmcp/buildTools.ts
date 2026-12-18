@@ -6,14 +6,14 @@ import type {
   ActionResult,
   AnyTechId,
   BuildingType,
+  BuildingVariantId,
   Direction,
   MaterialId,
+  OutputSplitMode,
   RecipeId,
   UndergroundMode,
-  Tile,
-  BuildingState,
-  EndlessResearchState,
   RepairAllChanges,
+  BatchActionItem,
 } from "../sim/types";
 import type { MutateToolName } from "./types";
 import {
@@ -21,7 +21,9 @@ import {
   ALL_MATERIAL_IDS,
   ALL_RECIPE_IDS,
   ALL_TECH_IDS,
+  ALL_VARIANT_IDS,
   DIRECTIONS,
+  OUTPUT_SPLIT_MODES,
   UNDERGROUND_MODES,
 } from "./schemas";
 import {
@@ -32,74 +34,8 @@ import {
   rotateBuilding,
   repairAllBuildings,
   unlockTechAction,
+  batchActions,
 } from "../sim/actions";
-
-interface WorldSnapshot {
-  tiles: Tile[][];
-  buildings: Record<string, BuildingState>;
-  nextBuildingId: number;
-  stockpile: Partial<Record<MaterialId, number>> | undefined;
-  researchPoints: number | undefined;
-  unlockedTechs: string[];
-  endlessResearch: EndlessResearchState | undefined;
-}
-
-function createWorldSnapshot(world: WorldState): WorldSnapshot {
-  const tilesClone = world.tiles.map((row) =>
-    row.map((tile) => ({
-      ...tile,
-      deposit: tile.deposit ? { ...tile.deposit } : null,
-    }))
-  );
-
-  const buildingsClone: Record<string, BuildingState> = {};
-  for (const [id, b] of Object.entries(world.buildings)) {
-    buildingsClone[id] = {
-      ...b,
-      inputBuffer: { ...b.inputBuffer },
-      outputBuffer: { ...b.outputBuffer },
-      beltItems: b.beltItems.map((item) => ({ ...item })),
-      ...(b.lastSentTick !== undefined ? { lastSentTick: b.lastSentTick } : {}),
-      ...(b.undergroundMode !== undefined ? { undergroundMode: b.undergroundMode } : {}),
-      ...(b.undergroundTransit !== undefined
-        ? { undergroundTransit: b.undergroundTransit.map((t) => ({ ...t })) }
-        : {}),
-      ...(b.fuelTicksRemaining !== undefined ? { fuelTicksRemaining: b.fuelTicksRemaining } : {}),
-    };
-  }
-
-  return {
-    tiles: tilesClone,
-    buildings: buildingsClone,
-    nextBuildingId: world.nextBuildingId,
-    stockpile: world.stockpile ? { ...world.stockpile } : undefined,
-    researchPoints: world.researchPoints,
-    unlockedTechs: [...(world.unlockedTechs || [])],
-    endlessResearch: world.endlessResearch ? { ...world.endlessResearch } : undefined,
-  };
-}
-
-function restoreWorldSnapshot(world: WorldState, snapshot: WorldSnapshot): void {
-  world.tiles = snapshot.tiles;
-  world.buildings = snapshot.buildings;
-  world.nextBuildingId = snapshot.nextBuildingId;
-  if (snapshot.stockpile !== undefined) {
-    world.stockpile = snapshot.stockpile;
-  } else {
-    delete world.stockpile;
-  }
-  if (snapshot.researchPoints !== undefined) {
-    world.researchPoints = snapshot.researchPoints;
-  } else {
-    delete world.researchPoints;
-  }
-  world.unlockedTechs = snapshot.unlockedTechs;
-  if (snapshot.endlessResearch !== undefined) {
-    world.endlessResearch = snapshot.endlessResearch;
-  } else {
-    delete world.endlessResearch;
-  }
-}
 
 function isPlaceableBuildingType(type: string): type is Exclude<BuildingType, "hub"> {
   return (PLACEABLE_BUILDING_TYPES as readonly string[]).includes(type);
@@ -121,6 +57,14 @@ function isValidUndergroundMode(mode: unknown): mode is UndergroundMode {
   return typeof mode === "string" && (UNDERGROUND_MODES as readonly string[]).includes(mode);
 }
 
+function isValidOutputSplitMode(mode: unknown): mode is OutputSplitMode {
+  return typeof mode === "string" && (OUTPUT_SPLIT_MODES as readonly string[]).includes(mode);
+}
+
+function isValidVariantId(id: unknown): id is BuildingVariantId {
+  return typeof id === "string" && (ALL_VARIANT_IDS as readonly string[]).includes(id);
+}
+
 function isValidTechId(id: unknown): id is AnyTechId {
   return typeof id === "string" && (ALL_TECH_IDS as readonly string[]).includes(id);
 }
@@ -138,7 +82,7 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "input must be an object" } };
     }
 
-    const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, replace } = input;
+    const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, outputSplit, variantId, replace } = input;
 
     if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
       return { success: false, error: { code: "INVALID_INPUT", message: "x and y must be integers" } };
@@ -171,6 +115,12 @@ export function createBuildToolHandlers(
     if (undergroundMode !== undefined && !isValidUndergroundMode(undergroundMode)) {
       return { success: false, error: { code: "INVALID_INPUT", message: "undergroundMode must be 'in' or 'out'" } };
     }
+    if (outputSplit !== undefined && !isValidOutputSplitMode(outputSplit)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: "outputSplit must be 'balanced' or 'slag_right'" } };
+    }
+    if (variantId !== undefined && !isValidVariantId(variantId)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Unknown variantId: ${String(variantId)}` } };
+    }
     if (replace !== undefined && typeof replace !== "boolean") {
       return { success: false, error: { code: "INVALID_INPUT", message: "replace must be a boolean" } };
     }
@@ -184,6 +134,8 @@ export function createBuildToolHandlers(
       recipeId,
       filterMaterial,
       undergroundMode,
+      outputSplit,
+      variantId,
       replace,
     });
 
@@ -199,7 +151,7 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "input must be an object" } };
     }
 
-    const { startX, startY, endX, endY, cornerFirst } = input;
+    const { startX, startY, endX, endY, cornerFirst, direction, variantId } = input;
 
     if (
       typeof startX !== "number" ||
@@ -218,8 +170,16 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "cornerFirst must be 'x' or 'y'" } };
     }
 
+    if (direction !== undefined && !isValidDirection(direction)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: "direction must be N, E, S, or W" } };
+    }
+
+    if (variantId !== undefined && variantId !== "standard" && variantId !== "express_belt" && variantId !== "buffer_belt") {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Invalid belt variantId: ${String(variantId)}` } };
+    }
+
     const world = getWorld();
-    const result = placeBeltLine(world, { startX, startY, endX, endY, cornerFirst });
+    const result = placeBeltLine(world, { startX, startY, endX, endY, cornerFirst, direction, variantId });
 
     if (result.success) {
       world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
@@ -267,7 +227,7 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "input must be an object" } };
     }
 
-    const { x, y, recipeId, filterMaterial, undergroundMode, repair } = input;
+    const { x, y, recipeId, filterMaterial, undergroundMode, outputSplit, repair } = input;
 
     if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
       return { success: false, error: { code: "INVALID_INPUT", message: "x and y must be integers" } };
@@ -281,6 +241,9 @@ export function createBuildToolHandlers(
     if (undergroundMode !== undefined && !isValidUndergroundMode(undergroundMode)) {
       return { success: false, error: { code: "INVALID_INPUT", message: "undergroundMode must be 'in' or 'out'" } };
     }
+    if (outputSplit !== undefined && !isValidOutputSplitMode(outputSplit)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: "outputSplit must be 'balanced' or 'slag_right'" } };
+    }
     if (repair !== undefined && typeof repair !== "boolean") {
       return { success: false, error: { code: "INVALID_INPUT", message: "repair must be a boolean" } };
     }
@@ -292,6 +255,7 @@ export function createBuildToolHandlers(
       recipeId,
       filterMaterial: filterMaterial === null ? null : filterMaterial,
       undergroundMode,
+      outputSplit,
       repair,
     });
 
@@ -400,7 +364,7 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "atomic must be a boolean" } };
     }
 
-    const validatedActions: Array<{ kind: string; input: Record<string, unknown> }> = [];
+    const validatedActions: BatchActionItem[] = [];
 
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i];
@@ -418,7 +382,7 @@ export function createBuildToolHandlers(
 
       switch (typedAction.kind) {
         case "place_building": {
-          const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, replace } = inp;
+          const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, outputSplit, variantId, replace } = inp;
           if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: x and y must be integers` } };
           }
@@ -447,13 +411,34 @@ export function createBuildToolHandlers(
           if (undergroundMode !== undefined && !isValidUndergroundMode(undergroundMode)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid undergroundMode` } };
           }
+          if (outputSplit !== undefined && !isValidOutputSplitMode(outputSplit)) {
+            return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid outputSplit` } };
+          }
+          if (variantId !== undefined && !isValidVariantId(variantId)) {
+            return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid variantId` } };
+          }
           if (replace !== undefined && typeof replace !== "boolean") {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: replace must be a boolean` } };
           }
+          validatedActions.push({
+            kind: "place_building",
+            input: {
+              x,
+              y,
+              type,
+              direction,
+              recipeId,
+              filterMaterial,
+              undergroundMode,
+              outputSplit,
+              variantId,
+              replace,
+            },
+          });
           break;
         }
         case "place_belt_line": {
-          const { startX, startY, endX, endY, cornerFirst, direction } = inp;
+          const { startX, startY, endX, endY, cornerFirst, direction, variantId } = inp;
           if (
             typeof startX !== "number" ||
             typeof startY !== "number" ||
@@ -472,6 +457,21 @@ export function createBuildToolHandlers(
           if (direction !== undefined && !isValidDirection(direction)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid direction` } };
           }
+          if (variantId !== undefined && variantId !== "standard" && variantId !== "express_belt" && variantId !== "buffer_belt") {
+            return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid variantId` } };
+          }
+          validatedActions.push({
+            kind: "place_belt_line",
+            input: {
+              startX,
+              startY,
+              endX,
+              endY,
+              cornerFirst,
+              direction,
+              variantId,
+            },
+          });
           break;
         }
         case "remove_area": {
@@ -491,10 +491,14 @@ export function createBuildToolHandlers(
           if (width < 0 || height < 0) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: width and height must be >= 0` } };
           }
+          validatedActions.push({
+            kind: "remove_area",
+            input: { x, y, width, height },
+          });
           break;
         }
         case "set_recipe": {
-          const { x, y, recipeId, filterMaterial, undergroundMode, repair } = inp;
+          const { x, y, recipeId, filterMaterial, undergroundMode, outputSplit, repair } = inp;
           if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: x and y must be integers` } };
           }
@@ -507,9 +511,24 @@ export function createBuildToolHandlers(
           if (undergroundMode !== undefined && !isValidUndergroundMode(undergroundMode)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid undergroundMode` } };
           }
+          if (outputSplit !== undefined && !isValidOutputSplitMode(outputSplit)) {
+            return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid outputSplit` } };
+          }
           if (repair !== undefined && typeof repair !== "boolean") {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: repair must be a boolean` } };
           }
+          validatedActions.push({
+            kind: "set_recipe",
+            input: {
+              x,
+              y,
+              recipeId,
+              filterMaterial: filterMaterial === null ? null : filterMaterial,
+              undergroundMode,
+              outputSplit,
+              repair,
+            },
+          });
           break;
         }
         case "rotate_building": {
@@ -520,6 +539,10 @@ export function createBuildToolHandlers(
           if (direction !== undefined && !isValidDirection(direction)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid direction` } };
           }
+          validatedActions.push({
+            kind: "rotate_building",
+            input: { x, y, direction },
+          });
           break;
         }
         case "unlock_tech": {
@@ -530,6 +553,10 @@ export function createBuildToolHandlers(
           if (!isValidTechId(techId)) {
             return { success: false, error: { code: "INVALID_TECH", message: `Action ${i}: unknown techId ${techId}`, details: { techId } } };
           }
+          validatedActions.push({
+            kind: "unlock_tech",
+            input: { techId },
+          });
           break;
         }
         default:
@@ -538,143 +565,22 @@ export function createBuildToolHandlers(
             error: { code: "INVALID_INPUT", message: `Action ${i}: unknown kind ${typedAction.kind}` },
           };
       }
-
-      validatedActions.push({ kind: typedAction.kind, input: inp });
     }
 
     const world = getWorld();
+    const result = batchActions(world, { actions: validatedActions, atomic });
 
-    const executeBatchItem = (kind: string, inp: Record<string, unknown>): ActionResult => {
-      switch (kind) {
-        case "place_building":
-          return placeBuilding(world, {
-            x: inp.x as number,
-            y: inp.y as number,
-            type: inp.type as BuildingType,
-            direction: inp.direction as Direction,
-            recipeId: inp.recipeId as RecipeId | undefined,
-            filterMaterial: inp.filterMaterial as MaterialId | undefined,
-            undergroundMode: inp.undergroundMode as UndergroundMode | undefined,
-            replace: inp.replace as boolean | undefined,
-          });
-        case "place_belt_line":
-          return placeBeltLine(world, {
-            startX: inp.startX as number,
-            startY: inp.startY as number,
-            endX: inp.endX as number,
-            endY: inp.endY as number,
-            cornerFirst: inp.cornerFirst as "x" | "y" | undefined,
-            direction: inp.direction as Direction | undefined,
-          });
-        case "remove_area":
-          return removeArea(world, {
-            x: inp.x as number,
-            y: inp.y as number,
-            width: inp.width as number,
-            height: inp.height as number,
-          });
-        case "set_recipe":
-          return setRecipe(world, {
-            x: inp.x as number,
-            y: inp.y as number,
-            recipeId: inp.recipeId as RecipeId | undefined,
-            filterMaterial: inp.filterMaterial as MaterialId | null | undefined,
-            undergroundMode: inp.undergroundMode as UndergroundMode | undefined,
-            repair: inp.repair as boolean | undefined,
-          });
-        case "rotate_building":
-          return rotateBuilding(world, {
-            x: inp.x as number,
-            y: inp.y as number,
-            direction: inp.direction as Direction | undefined,
-          });
-        case "unlock_tech":
-          return unlockTechAction(world, inp.techId as AnyTechId);
-        default:
-          return {
-            success: false,
-            error: { code: "UNKNOWN_ACTION", message: `Unknown action kind ${kind}` },
-          };
-      }
-    };
+    const succeededCount =
+      result.changes && typeof result.changes === "object" && "succeededCount" in result.changes
+        ? ((result.changes as { succeededCount?: number }).succeededCount ?? 0)
+        : 0;
 
-    if (atomic === true) {
-      const snapshot = createWorldSnapshot(world);
-      const results: ActionResult[] = [];
-
-      for (let i = 0; i < validatedActions.length; i++) {
-        const action = validatedActions[i]!;
-        const res = executeBatchItem(action.kind, action.input);
-        results.push(res);
-
-        if (!res.success) {
-          restoreWorldSnapshot(world, snapshot);
-          return {
-            success: false,
-            error: {
-              code: "BATCH_FAILED",
-              message: `Action ${i} failed`,
-              details: { failedIndex: i, cause: res.error },
-            },
-          };
-        }
-      }
-
-      if (validatedActions.length > 0) {
-        world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
-        onWorldMutated?.();
-      }
-
-      return {
-        success: true,
-        worldTick: world.tick,
-        changes: {
-          succeededCount: validatedActions.length,
-          failedCount: 0,
-          results,
-        },
-      };
-    }
-
-    // Non-atomic mode: execute all actions without aborting on failure
-    const results: ActionResult[] = [];
-    let succeededCount = 0;
-    let failedCount = 0;
-
-    for (let i = 0; i < validatedActions.length; i++) {
-      const action = validatedActions[i]!;
-      const res = executeBatchItem(action.kind, action.input);
-      results.push(res);
-      if (res.success) {
-        succeededCount++;
-      } else {
-        failedCount++;
-      }
-    }
-
-    if (succeededCount > 0) {
+    if (succeededCount > 0 || result.success) {
       world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
       onWorldMutated?.();
     }
 
-    if (failedCount > 0) {
-      return {
-        success: false,
-        worldTick: world.tick,
-        changes: { succeededCount, failedCount, results },
-        error: {
-          code: "BATCH_FAILED",
-          message: `${failedCount} action(s) failed`,
-          details: { succeededCount, failedCount, results },
-        },
-      } as ActionResult;
-    }
-
-    return {
-      success: true,
-      worldTick: world.tick,
-      changes: { succeededCount, failedCount, results },
-    };
+    return result;
   };
 
   return {

@@ -1,6 +1,6 @@
 // Unit tests for simulation query layer
 import { describe, it, expect } from "vitest";
-import { createWorld } from "../../src/sim/world";
+import { createWorld, getHubCenter } from "../../src/sim/world";
 import { stepTicks } from "../../src/sim/engine";
 import { placeBuilding } from "../../src/sim/actions";
 import { grantTestStockpile } from "../helpers";
@@ -200,14 +200,16 @@ describe("Query Functions", () => {
       expect(limited.length).toBeLessThanOrEqual(5);
     });
 
-    it("computes correct distances from hub", () => {
+    it("computes correct distances from hubCenter (31.5, 31.5)", () => {
       const world = createWorld(12345);
+      const hc = getHubCenter(world);
+      expect(hc).toEqual({ x: 31.5, y: 31.5 });
       const resources = findResources(world, { limit: 10 });
 
       for (const r of resources) {
-        const expectedManhattan = Math.abs(r.x - world.hubOrigin.x) + Math.abs(r.y - world.hubOrigin.y);
+        const expectedManhattan = Math.abs(r.x - hc.x) + Math.abs(r.y - hc.y);
         const expectedEuclidean = Math.sqrt(
-          Math.pow(r.x - world.hubOrigin.x, 2) + Math.pow(r.y - world.hubOrigin.y, 2)
+          Math.pow(r.x - hc.x, 2) + Math.pow(r.y - hc.y, 2)
         );
         expect(r.distanceManhattan).toBe(expectedManhattan);
         expect(r.distanceEuclidean).toBeCloseTo(expectedEuclidean);
@@ -795,6 +797,59 @@ describe("Query Functions", () => {
       // Deduplicated alerts: monitored miner has 1 depleted, unmonitored faultB has 1 faulted
       expect(metrics.alerts.filter((a) => a.buildingId === minerId && a.type === "depleted")).toHaveLength(1);
       expect(metrics.alerts.filter((a) => a.buildingId === faultB.id && a.type === "faulted")).toHaveLength(1);
+    });
+
+    it("exposes agentCapabilities on summary, per-building utilization (excluding hub/sensor) on inspectRegion, and aggregate utilization on getMetrics", () => {
+      const world = createWorld(2026);
+      grantTestStockpile(world, 500);
+      world.unlockedTechs.push("sensor");
+
+      world.tiles[31]![30]!.terrain = "grass";
+      world.tiles[31]![30]!.deposit = { material: "iron_ore", remaining: 500, initialAmount: 500 };
+      const minerRes = placeBuilding(world, { x: 30, y: 31, type: "miner", direction: "E" });
+      expect(minerRes.success).toBe(true);
+      expect(placeBuilding(world, { x: 30, y: 30, type: "sensor", direction: "N" }).success).toBe(true);
+
+      stepTicks(world, 60);
+
+      const summary = getFactorySummary(world);
+      expect(summary.agentCapabilities).toMatchObject({
+        unlockedToolNodes: [],
+        ap: { current: 12, max: 12, regenPerMinute: 20, nextApInTicks: 0 },
+        telemetryScope: "none",
+      });
+
+      const region = inspectRegion(world, { x: 30, y: 30, width: 2, height: 2 });
+      const minerTile = region.find((t) => t.x === 30 && t.y === 31)!;
+      const sensorTile = region.find((t) => t.x === 30 && t.y === 30)!;
+      const hubTile = region.find((t) => t.x === 31 && t.y === 31)!;
+
+      expect(minerTile.building?.utilization).toEqual({
+        windowTicks: 60,
+        utilizationPct: 100,
+        starvedPct: 0,
+        blockedPct: 0,
+        theoreticalPerMin: 60,
+        actualPerMin: 60,
+      });
+      expect(sensorTile.building?.utilization).toBeUndefined();
+      expect(hubTile.building?.utilization).toBeUndefined();
+
+      const metrics = getMetrics(world);
+      expect(metrics.utilization).toEqual({
+        trackedBuildings: 1,
+        avgUtilizationPct: 100,
+        avgStarvedPct: 0,
+        avgBlockedPct: 0,
+        byType: {
+          miner: {
+            count: 1,
+            avgUtilizationPct: 100,
+            avgStarvedPct: 0,
+            avgBlockedPct: 0,
+          },
+        },
+      });
     });
   });
 });

@@ -1,10 +1,15 @@
 // Icon Canvas & Catalog Name Helpers - Pure TypeScript, ZERO Phaser dependencies
 // 100% safe in Node Vitest DOM stubs where Canvas2D or style properties may be partial
 
-import type { BuildingType, Direction, MaterialId } from "../sim/types";
+import type { BuildingType, BuildingVariantId, Direction, MaterialId } from "../sim/types";
 import { BUILDING_CATALOG } from "../sim/catalog";
+import { findVariantDef, normalizeVariantId } from "../sim/variants";
 import { drawItemSprite } from "../game/sprites/items";
-import { drawBuilding } from "../game/sprites/buildings";
+import {
+  drawBuildingSprite,
+  getVariantSpriteDimensions,
+  type BuildingKeyExtra,
+} from "../game/sprites/buildings";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -115,13 +120,16 @@ export function createMaterialIconCanvas(
 
 /**
  * Create a crisp isometric building preview canvas (default 32x32).
- * Handles 128x128 hub (0.25x) and 64x64 standard buildings (0.5x) cleanly.
+ * Handles 128x128 hub & 2x2 variants (0.25x) and 64x64 1x1 variants (0.5x) cleanly.
+ * Routes through `drawBuildingSprite(..., variantId)` so palette chips show true SC2K variant sprites.
  */
 export function createBuildingIconCanvas(
   doc: Document,
   buildingType: BuildingType,
   direction: Direction = "E",
-  size: number = 32
+  size: number = 32,
+  variantId?: BuildingVariantId,
+  extra?: BuildingKeyExtra
 ): HTMLCanvasElement {
   const canvas = doc.createElement("canvas") as HTMLCanvasElement;
   const safeSize = Number.isFinite(size) && size > 0 ? Math.round(size) : 32;
@@ -129,6 +137,10 @@ export function createBuildingIconCanvas(
   canvas.height = safeSize;
   if (canvas.style) {
     canvas.style.imageRendering = "pixelated";
+  }
+  const normalizedVariant = normalizeVariantId(variantId);
+  if (variantId !== undefined) {
+    canvas.setAttribute?.("data-variant-id", normalizedVariant);
   }
 
   try {
@@ -138,20 +150,20 @@ export function createBuildingIconCanvas(
         : null;
     if (ctx) {
       ctx.clearRect?.(0, 0, safeSize, safeSize);
-      const nativeSize = buildingType === "hub" ? 128 : 64;
+      const { width: nativeSize } = getVariantSpriteDimensions(buildingType, normalizedVariant);
       const isHandledByDrawBuilding =
         safeSize === 32 &&
         ctx.canvas?.width === 32 &&
         ctx.canvas?.height === 32;
 
       if (isHandledByDrawBuilding) {
-        drawBuilding(ctx, buildingType, direction, 0, false);
+        drawBuildingSprite(ctx, buildingType, direction, 0, false, undefined, normalizedVariant, extra);
       } else {
         ctx.save?.();
         const scale = safeSize / nativeSize;
         ctx.scale?.(scale, scale);
         try {
-          drawBuilding(ctx, buildingType, direction, 0, false);
+          drawBuildingSprite(ctx, buildingType, direction, 0, false, undefined, normalizedVariant, extra);
         } finally {
           ctx.restore?.();
         }
@@ -169,4 +181,15 @@ export function createBuildingIconCanvas(
  */
 export function getBuildingDisplayName(type: BuildingType): string {
   return BUILDING_CATALOG[type]?.nameJa ?? type;
+}
+
+/**
+ * Canonical Japanese display name for a building variant.
+ */
+export function getVariantDisplayName(type: BuildingType, variantId?: string): string {
+  if (!variantId || variantId === "standard") {
+    return getBuildingDisplayName(type);
+  }
+  const def = findVariantDef(type, variantId);
+  return def?.nameJa ?? getBuildingDisplayName(type);
 }

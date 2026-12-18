@@ -13,6 +13,8 @@ import {
 import { RECIPE_CATALOG } from "../sim/catalog";
 import { TICKS_PER_MINUTE } from "../sim/constants";
 import { HIGH_LOAD_RECIPES } from "../sim/reliability";
+import { getHubCenter } from "../sim/world";
+import { getBuildingVariants } from "../sim/variants";
 import type { ReadToolName } from "./types";
 import { ORE_MATERIALS } from "./schemas";
 
@@ -27,11 +29,19 @@ export interface ResourceClusterInfo {
   distanceEuclidean: number;
 }
 
+export interface VariantRecipeRateInfo {
+  speedMultiplier: number;
+  outputsPerMin: Partial<Record<MaterialId, number>>;
+  slagChance: number;
+  inputRebateRate?: number;
+}
+
 export interface EnrichedRecipeInfo extends RecipeInfo {
   slagChance: number;
   inputsPerMin: Partial<Record<MaterialId, number>>;
   outputsPerMin: Partial<Record<MaterialId, number>>;
   highLoad: boolean;
+  variantRates: Record<string, VariantRecipeRateInfo>;
 }
 
 function findResourceClusters(
@@ -44,6 +54,7 @@ function findResourceClusters(
   const visited = new Uint8Array(width * height);
   const clusters: ResourceClusterInfo[] = [];
   let nextClusterNum = 0;
+  const hc = getHubCenter(world);
 
   const dirs: readonly (readonly [number, number])[] = [
     [1, 0],
@@ -70,8 +81,8 @@ function findResourceClusters(
       let sumY = 0;
       let totalRemaining = 0;
       let nearestTile = { x, y };
-      let nearestManhattan = Math.abs(x - world.hubOrigin.x) + Math.abs(y - world.hubOrigin.y);
-      let nearestEuclidean = Math.hypot(x - world.hubOrigin.x, y - world.hubOrigin.y);
+      let nearestManhattan = Math.abs(x - hc.x) + Math.abs(y - hc.y);
+      let nearestEuclidean = Math.hypot(x - hc.x, y - hc.y);
 
       while (head < queue.length) {
         const cur = queue[head++]!;
@@ -83,8 +94,8 @@ function findResourceClusters(
         sumY += cur.y;
         totalRemaining += curTile.deposit.remaining;
 
-        const dx = cur.x - world.hubOrigin.x;
-        const dy = cur.y - world.hubOrigin.y;
+        const dx = cur.x - hc.x;
+        const dy = cur.y - hc.y;
         const manhattan = Math.abs(dx) + Math.abs(dy);
         const euclidean = Math.sqrt(dx * dx + dy * dy);
         if (
@@ -286,12 +297,30 @@ export function createReadToolHandlers(
           }
         }
         const catalogEntry = RECIPE_CATALOG[r.id as RecipeId];
+        const baseSlag = catalogEntry?.slagChance ?? 0;
+        const variantRates: Record<string, VariantRecipeRateInfo> = {};
+        for (const vDef of getBuildingVariants(r.building)) {
+          const speedMult = vDef.speedMultiplier ?? 1.0;
+          const vOutputsPerMin: Partial<Record<MaterialId, number>> = {};
+          for (const [mat, amount] of Object.entries(outputsPerMin)) {
+            if (amount !== undefined) {
+              vOutputsPerMin[mat as MaterialId] = Math.round(amount * speedMult * 100) / 100;
+            }
+          }
+          variantRates[vDef.id] = {
+            speedMultiplier: speedMult,
+            outputsPerMin: vOutputsPerMin,
+            slagChance: Math.round((baseSlag * (vDef.slagMultiplier ?? 1.0) + (vDef.slagBonus ?? 0)) * 1000) / 1000,
+            ...(vDef.inputRebateRate !== undefined ? { inputRebateRate: vDef.inputRebateRate } : {}),
+          };
+        }
         return {
           ...r,
-          slagChance: catalogEntry?.slagChance ?? 0,
+          slagChance: baseSlag,
           inputsPerMin,
           outputsPerMin,
           highLoad: HIGH_LOAD_RECIPES.has(r.id),
+          variantRates,
         };
       });
     },

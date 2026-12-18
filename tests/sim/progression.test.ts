@@ -4,9 +4,12 @@ import {
   awardResearchPoints, calculateTotalResearchPoints, unlockTech, getMissingPrerequisites,
   getMissingDeliveries, isEndlessTechId, getEndlessResearchLevel, getEndlessResearchCost,
   getMiningSpeedMultiplier, getCraftingSpeedMultiplier,
-  isBuildingUnlocked, isRecipeUnlocked, getTechTreeStatus,
+  isBuildingUnlocked, isRecipeUnlocked, getTechTreeStatus, getHubEvolutionStage,
   startTutorial, getCurrentTutorialStep, completeTutorialStep, getTutorialProgress,
 } from "../../src/sim/progression";
+import { createWorld as createFullWorld } from "../../src/sim/world";
+import { getFactorySummary } from "../../src/sim/query";
+import { applyPolicyToSummary, createDefaultAgentPolicy } from "../../src/sim/agentPolicy";
 import type { WorldState, MaterialId, BuildingState } from "../../src/sim/types";
 
 const emptyBs: BuildingState = {
@@ -131,6 +134,10 @@ describe("Tech Tree Unlocks", () => {
     expect(s.sensor).toBe(false);
     expect(s.recycler).toBe(false);
     expect(s.electronics.assembler).toBe(true);
+    expect(s.heavyIndustry).toBe(false);
+    expect(s.precisionEngineering).toBe(false);
+    expect(s.expressLogistics).toBe(false);
+    expect(s.wideTelemetry).toBe(false);
     w.researchPoints = 1000;
     w.delivered = { iron_gear: 20, steel_plate: 10, silicon_wafer: 10 };
     expect(unlockTech(w, "filter_splitter")).toBe(true);
@@ -140,6 +147,113 @@ describe("Tech Tree Unlocks", () => {
     expect(s.electronics.assembler).toBe(true);
     expect(s.electronics.microchip).toBe(true);
     expect(s.endlessResearch).toEqual({ miningLevel: 0, craftingLevel: 0 });
+  });
+
+  it("should unlock heavy_industry, precision_engineering, and express_logistics with gates", () => {
+    const w = createWorld();
+    w.researchPoints = 1000;
+
+    // heavy_industry requires sensor + iron_gear >= 15
+    expect(unlockTech(w, "heavy_industry")).toBe(false);
+    expect(unlockTech(w, "sensor")).toBe(true);
+    expect(getMissingDeliveries(w, "heavy_industry")).toEqual([
+      { material: "iron_gear", required: 15, delivered: 0 },
+    ]);
+    expect(unlockTech(w, "heavy_industry")).toBe(false);
+    w.delivered = { iron_gear: 15, copper_wire: 24 };
+    expect(unlockTech(w, "heavy_industry")).toBe(true);
+
+    // precision_engineering requires filter_splitter + copper_wire >= 24
+    expect(unlockTech(w, "precision_engineering")).toBe(false);
+    expect(unlockTech(w, "filter_splitter")).toBe(true);
+    expect(unlockTech(w, "precision_engineering")).toBe(true);
+
+    // express_logistics requires underground_belt
+    expect(unlockTech(w, "express_logistics")).toBe(false);
+    expect(unlockTech(w, "underground_belt")).toBe(true);
+    expect(unlockTech(w, "express_logistics")).toBe(true);
+
+    const status = getTechTreeStatus(w);
+    expect(status.heavyIndustry).toBe(true);
+    expect(status.precisionEngineering).toBe(true);
+    expect(status.expressLogistics).toBe(true);
+    expect(status.wideTelemetry).toBe(false);
+
+    // wide_telemetry requires sensor + advanced_smelting (170 RP)
+    expect(unlockTech(w, "wide_telemetry")).toBe(false);
+    expect(getMissingPrerequisites(w, "wide_telemetry")).toEqual(["advanced_smelting"]);
+    w.researchPoints = 1000;
+    w.delivered.iron_gear = 20;
+    expect(unlockTech(w, "advanced_smelting")).toBe(true);
+    expect(unlockTech(w, "wide_telemetry")).toBe(true);
+    expect(getTechTreeStatus(w).wideTelemetry).toBe(true);
+  });
+
+  it("computes 5-stage Hub evolution across thresholds 0/3/6/10/15 and exposes it on FactorySummary", () => {
+    const w = createFullWorld(7);
+    const techPool = [
+      "filter_splitter",
+      "underground_belt",
+      "sensor",
+      "recycler",
+      "high_efficiency",
+      "advanced_smelting",
+      "electronics",
+      "automation",
+      "heavy_industry",
+      "precision_engineering",
+      "express_logistics",
+      "wide_telemetry",
+    ];
+    const nodePool = [
+      "tool_survey",
+      "tool_telemetry",
+      "tool_wide_scan",
+      "tool_belt_line",
+      "tool_batch_small",
+      "tool_batch_atomic",
+      "tool_ops_control",
+      "tool_auto_repair",
+    ] as const;
+
+    const setTotalUnlocks = (total: number) => {
+      const techCount = Math.min(techPool.length, total);
+      const nodeCount = Math.max(0, total - techCount);
+      w.unlockedTechs = techPool.slice(0, techCount);
+      w.agentPolicy = {
+        ...createDefaultAgentPolicy(w.tick),
+        unlockedToolNodes: [...nodePool.slice(0, nodeCount)],
+      };
+    };
+
+    const expected: Array<[number, 0 | 1 | 2 | 3 | 4]> = [
+      [0, 0],
+      [2, 0],
+      [3, 1],
+      [5, 1],
+      [6, 2],
+      [9, 2],
+      [10, 3],
+      [14, 3],
+      [15, 4],
+      [20, 4],
+    ];
+
+    for (const [count, stage] of expected) {
+      setTotalUnlocks(count);
+      expect(getHubEvolutionStage(w)).toBe(stage);
+      const summary = getFactorySummary(w);
+      expect(summary.hubEvolutionStage).toBe(stage);
+      expect(applyPolicyToSummary(w, summary).hubEvolutionStage).toBe(stage);
+    }
+
+    // Mix of factory techs + AI tool nodes
+    w.unlockedTechs = ["filter_splitter", "sensor", "underground_belt"]; // 3
+    w.agentPolicy = {
+      ...createDefaultAgentPolicy(w.tick),
+      unlockedToolNodes: ["tool_survey", "tool_belt_line", "tool_ops_control"], // +3 = 6
+    };
+    expect(getHubEvolutionStage(w)).toBe(2);
   });
 
   it("should fail-fast: recipe not unlocked if building is locked", () => {

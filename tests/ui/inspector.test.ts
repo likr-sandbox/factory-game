@@ -4,6 +4,7 @@ import { createInspector } from "../../src/ui/inspector";
 import { createWorld } from "../../src/sim/world";
 import { MATERIAL_CATALOG, RECIPE_CATALOG } from "../../src/sim/catalog";
 import { OVERLOAD_THRESHOLD, SENSOR_NORMAL_CLAMP_RATIO } from "../../src/sim/reliability";
+import { appendUtilizationSample, ensureBuildingUtilizationHistory, UTILIZATION_STATE_ACTIVE, UTILIZATION_STATE_BLOCKED, UTILIZATION_STATE_STARVED } from "../../src/sim/utilization";
 import type { BuildingState, WorldState } from "../../src/sim/types";
 
 async function readInspectorSource(): Promise<string> {
@@ -509,5 +510,189 @@ describe("createInspector", () => {
     expect(source).not.toMatch(/createElement\(["']select["']\)/);
     expect(source).not.toMatch(/from\s+["']phaser["']/);
     expect(source).not.toMatch(/BUILDING_NAMES/);
+  });
+
+  it("displays 600-tick rolling utilization and theoretical output for tracked buildings and omits it for sensor/hub", () => {
+    const handle = createInspector(container as unknown as HTMLElement, {
+      onRepair: vi.fn(),
+      onSetRecipe: vi.fn(),
+    });
+    const world = createWorld(42);
+    const smelter = addBuilding(world, 8, 8, "smelter", { recipeId: "iron_plate" });
+    const history = ensureBuildingUtilizationHistory(smelter);
+    for (let i = 0; i < 6; i++) appendUtilizationSample(history, UTILIZATION_STATE_ACTIVE);
+    for (let i = 0; i < 3; i++) appendUtilizationSample(history, UTILIZATION_STATE_STARVED);
+    appendUtilizationSample(history, UTILIZATION_STATE_BLOCKED);
+
+    handle.update(world, { x: 8, y: 8 });
+    const panel = container.children[0]!;
+    const utilEl = panel.querySelector('[data-testid="inspector-utilization"]')!;
+    expect(utilEl.style.display).not.toBe("none");
+    expect(utilEl.querySelector(".inspector-utilization-rate")!.textContent).toBe(
+      "稼働率: 60% (不足 30% / 詰まり 10%)"
+    );
+    expect(utilEl.querySelector(".inspector-utilization-output")!.textContent).toContain("理論出力: 60/分");
+
+    addBuilding(world, 9, 9, "coal_generator", { fuelTicksRemaining: 120 });
+    handle.update(world, { x: 9, y: 9 });
+    expect(utilEl.style.display).not.toBe("none");
+    expect(utilEl.querySelector(".inspector-utilization-output")!.textContent).toContain("理論出力: 150kW");
+
+    // Sensor and hub omit utilization
+    addBuilding(world, 10, 10, "sensor");
+    handle.update(world, { x: 10, y: 10 });
+    expect(utilEl.style.display).toBe("none");
+
+    handle.update(world, { x: world.hubOrigin.x, y: world.hubOrigin.y });
+    expect(utilEl.style.display).toBe("none");
+
+    handle.destroy();
+  });
+
+  it("resolves 2x2 buildings from any of 4 tiles, shows variant name, 2x2 footprint, outputSplit toggle, steam_turbine lakeside/inland, and solar_array fuel-free status", () => {
+    const onSetOutputSplit = vi.fn();
+    const handle = createInspector(container as unknown as HTMLElement, {
+      onRepair: vi.fn(),
+      onSetRecipe: vi.fn(),
+      onSetOutputSplit,
+    });
+
+    const world = createWorld(42);
+    for (let y = 8; y <= 20; y++) {
+      for (let x = 8; x <= 20; x++) {
+        world.tiles[y]![x]!.terrain = "grass";
+        world.tiles[y]![x]!.deposit = null;
+      }
+    }
+
+    // Place 2x2 arc_smelter occupying (10,10)..(11,11)
+    const arc = addBuilding(world, 10, 10, "smelter", {
+      variantId: "arc_smelter",
+      recipeId: "iron_plate",
+      outputSplit: "balanced",
+    });
+    world.tiles[10]![11]!.buildingId = arc.id;
+    world.tiles[11]![10]!.buildingId = arc.id;
+    world.tiles[11]![11]!.buildingId = arc.id;
+
+    // Inspect bottom-right corner (11, 11) -> resolves origin (10, 10)
+    handle.update(world, { x: 11, y: 11 });
+    const panel = container.children[0]!;
+    expect(panel.style.display).not.toBe("none");
+    expect(panel.querySelector(".inspector-title")!.textContent).toBe("アーク電気炉");
+    expect(panel.querySelector(".inspector-coord")!.textContent).toBe("(10, 10)");
+    const fpBadge = panel.querySelector('[data-testid="inspector-footprint"]')!;
+    expect(fpBadge.style.display).not.toBe("none");
+    expect(fpBadge.textContent).toBe("2×2");
+
+    // Output split toggle chips
+    const splitSection = panel.querySelector('[data-testid="inspector-output-split"]')!;
+    expect(splitSection.style.display).not.toBe("none");
+    const slagRightBtn = splitSection.querySelector('[data-output-split="slag_right"]')!;
+    expect(slagRightBtn.textContent).toBe("右口スラグ");
+    slagRightBtn.dispatchEvent("click");
+    expect(onSetOutputSplit).toHaveBeenCalledWith(11, 11, "slag_right");
+
+    // 2x2 steam_turbine lakeside vs inland
+    const turbine = addBuilding(world, 14, 10, "coal_generator", {
+      variantId: "steam_turbine",
+      fuelTicksRemaining: 120,
+    });
+    world.tiles[10]![15]!.buildingId = turbine.id;
+    world.tiles[11]![14]!.buildingId = turbine.id;
+    world.tiles[11]![15]!.buildingId = turbine.id;
+
+    handle.update(world, { x: 15, y: 11 });
+    const infoDiv = panel.querySelector(".inspector-info")!;
+    expect(panel.querySelector(".inspector-title")!.textContent).toBe("大型蒸気タービン");
+    expect(infoDiv.textContent).toContain("内陸 +480 kW");
+    expect(panel.querySelector(".inspector-fuel-bar")!.parentNode!.style.display).toBe("flex");
+
+    // Make adjacent water tile at (13, 10) -> lakeside
+    world.tiles[10]![13]!.terrain = "water";
+    handle.update(world, { x: 14, y: 10 });
+    expect(infoDiv.textContent).toContain("湖畔 +720 kW");
+
+    // 1x1 solar_array: fuel-free status, no fuel bar, OK LED even with fuelTicksRemaining=0
+    addBuilding(world, 18, 10, "coal_generator", {
+      variantId: "solar_array",
+      fuelTicksRemaining: 0,
+    });
+    handle.update(world, { x: 18, y: 10 });
+    expect(panel.querySelector(".inspector-title")!.textContent).toBe("太陽光発電アレイ");
+    expect(infoDiv.textContent).toContain("燃料不要");
+    expect(panel.querySelector(".inspector-fuel-bar")!.parentNode!.style.display).toBe("none");
+    expect(panel.querySelector('[data-testid="inspector-led"]')!.getAttribute("data-status")).toBe("ok");
+
+    handle.destroy();
+  });
+
+  it("displays Wave 2 variant details (wide_radar 5x5/-20%, long_bridge 8-tile/10/s, refining_separator 60/min & extracted plates) and 5-stage Hub evolution", () => {
+    const handle = createInspector(container as unknown as HTMLElement, {
+      onRepair: vi.fn(),
+      onSetRecipe: vi.fn(),
+    });
+
+    const world = createWorld(42);
+    const panel = container.children[0]!;
+    const infoDiv = panel.querySelector(".inspector-info")!;
+
+    // 1. wide_radar: info readout + 5x5 Chebyshev alert scan (dx=2, dy=2)
+    addBuilding(world, 10, 10, "sensor", { variantId: "wide_radar" });
+    addBuilding(world, 12, 12, "smelter", { load: 5000 }); // distance 2 -> covered by wide_radar 5x5!
+    handle.update(world, { x: 10, y: 10 });
+    expect(infoDiv.textContent).toContain("5×5 監視 / 熱負荷 -20%");
+    expect(panel.querySelector('[data-testid="inspector-sensor-alert"]')!.textContent).toContain("高負荷");
+
+    // 2. long_bridge: max 8 tiles / 10/s
+    addBuilding(world, 14, 10, "underground_belt", { variantId: "long_bridge", undergroundMode: "in" });
+    handle.update(world, { x: 14, y: 10 });
+    expect(infoDiv.textContent).toContain("最大 8 マス / 10/s");
+
+    // 3. refining_separator: 60/分 + recycleExtractCounter extracted plates info
+    addBuilding(world, 16, 10, "recycler", {
+      variantId: "refining_separator",
+      recycleExtractCounter: 6,
+    });
+    handle.update(world, { x: 16, y: 10 });
+    expect(infoDiv.textContent).toContain("60/分");
+    expect(infoDiv.textContent).toContain("抽出済: 1枚");
+    expect(infoDiv.textContent).toContain("2/4");
+    expect(infoDiv.textContent).toContain("銅板");
+
+    // 4. hub evolution stage: Stage 1/5 -> Stage 3/5 -> Stage 5/5
+    handle.update(world, { x: world.hubOrigin.x, y: world.hubOrigin.y });
+    expect(infoDiv.textContent).toContain("Stage 1/5");
+
+    world.unlockedTechs = [
+      "filter_splitter",
+      "underground_belt",
+      "sensor",
+      "recycler",
+      "high_efficiency",
+      "advanced_smelting",
+    ];
+    handle.update(world, { x: world.hubOrigin.x, y: world.hubOrigin.y });
+    expect(infoDiv.textContent).toContain("Stage 3/5");
+
+    world.unlockedTechs.push(
+      "electronics",
+      "automation",
+      "heavy_industry",
+      "precision_engineering",
+      "express_logistics",
+      "wide_telemetry"
+    );
+    world.agentPolicy = {
+      unlockedToolNodes: ["tool_survey", "tool_telemetry", "tool_wide_scan"],
+      ap: 12,
+      maxAp: 12,
+      apRegenPerMinute: 20,
+      lastApTick: world.tick,
+    };
+    handle.update(world, { x: world.hubOrigin.x, y: world.hubOrigin.y });
+    expect(infoDiv.textContent).toContain("Stage 5/5");
+
+    handle.destroy();
   });
 });

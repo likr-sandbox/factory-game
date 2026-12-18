@@ -6,6 +6,7 @@ export const HUB_ORIGIN = { x: 31, y: 31 };
 import type { WorldState, Tile, ResourceDeposit, BuildingState, Direction } from "./types";
 import { INITIAL_STOCKPILE, HUB_POWER_SUPPLY_KW } from "./catalog";
 import { generateTieredResources } from "./worldResources";
+import { createDefaultAgentPolicy } from "./agentPolicy";
 
 export function nextRandom(state: number): { value: number; nextState: number } {
   let t = (state += 0x6d2b79f5);
@@ -54,6 +55,10 @@ export function oppositeDirection(dir: Direction): Direction {
 export function isHubTile(world: WorldState, x: number, y: number): boolean {
   const ox = world.hubOrigin.x, oy = world.hubOrigin.y;
   return (x === ox || x === ox + 1) && (y === oy || y === oy + 1);
+}
+
+export function getHubCenter(world: WorldState): { x: number; y: number } {
+  return { x: world.hubOrigin.x + 0.5, y: world.hubOrigin.y + 0.5 };
 }
 
 const HUB_SAFE_RADIUS = 4;
@@ -270,5 +275,7 @@ export function createWorld(seed: number = 12345): WorldState {
     // Phase 3 sensor events & cooldown tracking
     sensorEvents: [],
     sensorEventCooldowns: {},
+    // Overhaul Phase 1: Agent capability policy & AP state
+    agentPolicy: createDefaultAgentPolicy(0),
   };
 }

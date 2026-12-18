@@ -3,12 +3,17 @@
 
 import type { GameObjects } from "phaser";
 import type { BuildingType, Direction, WorldState } from "../sim/types";
+import { getBuildingFootprint } from "../sim/variants";
 import type { SoundEffect } from "./audio";
 import {
+  ISO_HALF_H,
   ISO_HALF_W,
-  getParticleDepth,
+  ISO_ORIGIN_X,
+  ISO_ORIGIN_Y,
+  getMultiTileBuildingDepth,
   getTileDiamondPoints,
   tileToScreen,
+  type Point,
 } from "./iso";
 import type { ParticlePool } from "./statusRenderer";
 
@@ -17,6 +22,7 @@ export type PlacementEffectKind = "place" | "replace" | "demolish";
 
 export interface BuildingSnapshot {
   type: BuildingType;
+  variantId?: string;
   x: number;
   y: number;
   direction: Direction;
@@ -35,6 +41,9 @@ export interface PlacementAnimationState {
   kind: "place" | "replace";
   source: EffectSource;
   type: BuildingType;
+  variantId?: string;
+  width: number;
+  height: number;
   x: number;
   y: number;
   startMs: number;
@@ -43,6 +52,27 @@ export interface PlacementAnimationState {
   landed: boolean;
   impactSpawned: boolean;
   batchId?: number;
+}
+
+function getFootprintDiamondPoints(
+  x: number,
+  y: number,
+  width: number,
+  height: number
+): [Point, Point, Point, Point] {
+  if (width <= 1 && height <= 1) {
+    return getTileDiamondPoints(x, y);
+  }
+  const corner = (tx: number, ty: number): Point => ({
+    x: ISO_ORIGIN_X + (tx - ty) * ISO_HALF_W,
+    y: ISO_ORIGIN_Y + (tx + ty) * ISO_HALF_H,
+  });
+  return [
+    corner(x, y),
+    corner(x + width, y),
+    corner(x + width, y + height),
+    corner(x, y + height),
+  ];
 }
 
 interface AiBatchState {
@@ -147,6 +177,7 @@ export class PlacementEffectsController {
       for (const [id, b] of Object.entries(world.buildings)) {
         this.knownBuildings.set(id, {
           type: b.type,
+          variantId: b.variantId,
           x: b.x,
           y: b.y,
           direction: b.direction,
@@ -184,6 +215,9 @@ export class PlacementEffectsController {
       id: string;
       kind: "place" | "replace";
       type: BuildingType;
+      variantId?: string;
+      width: number;
+      height: number;
       x: number;
       y: number;
     }> = [];
@@ -194,12 +228,16 @@ export class PlacementEffectsController {
         const coordKey = `${b.x},${b.y}`;
         const candidates = removedByCoord.get(coordKey);
         const paired = candidates?.shift();
+        const fp = getBuildingFootprint(b.type, b.variantId);
         if (paired) {
           matchedRemovedIds.add(paired.id);
           placedEntries.push({
             id,
             kind: "replace",
             type: b.type,
+            variantId: b.variantId,
+            width: fp.width,
+            height: fp.height,
             x: b.x,
             y: b.y,
           });
@@ -208,6 +246,9 @@ export class PlacementEffectsController {
             id,
             kind: "place",
             type: b.type,
+            variantId: b.variantId,
+            width: fp.width,
+            height: fp.height,
             x: b.x,
             y: b.y,
           });
@@ -224,6 +265,7 @@ export class PlacementEffectsController {
     for (const [id, b] of Object.entries(world.buildings)) {
       this.knownBuildings.set(id, {
         type: b.type,
+        variantId: b.variantId,
         x: b.x,
         y: b.y,
         direction: b.direction,
@@ -258,6 +300,9 @@ export class PlacementEffectsController {
           kind: entry.kind,
           source: "ai",
           type: entry.type,
+          variantId: entry.variantId,
+          width: entry.width,
+          height: entry.height,
           x: entry.x,
           y: entry.y,
           startMs: nowMs,
@@ -275,6 +320,9 @@ export class PlacementEffectsController {
           kind: entry.kind,
           source: "manual",
           type: entry.type,
+          variantId: entry.variantId,
+          width: entry.width,
+          height: entry.height,
           x: entry.x,
           y: entry.y,
           startMs: nowMs,
@@ -395,7 +443,7 @@ export class PlacementEffectsController {
     const scanT = ((nowMs * 0.004) % 1 + 1) % 1;
 
     for (const anim of holograms) {
-      const diamond = getTileDiamondPoints(anim.x, anim.y);
+      const diamond = getFootprintDiamondPoints(anim.x, anim.y, anim.width, anim.height);
       graphics.fillStyle?.(AI_CYAN_COLOR, 0.12);
       graphics.beginPath?.();
       graphics.moveTo?.(diamond[0].x, diamond[0].y);
@@ -415,16 +463,21 @@ export class PlacementEffectsController {
       graphics.strokePath?.();
 
       // Animated horizontal scanline across isometric diamond
-      const topY = diamond[0].y;
-      const bottomY = diamond[2].y;
-      const scanY = topY + (bottomY - topY) * scanT;
-      const halfSpan = ISO_HALF_W * (1 - Math.abs(scanT - 0.5) * 2);
-      const cx = diamond[0].x;
-      if (halfSpan > 1) {
+      const [topPt, rightPt, bottomPt, leftPt] = diamond;
+      const scanY = topPt.y + (bottomPt.y - topPt.y) * scanT;
+      const leftX =
+        scanY <= leftPt.y
+          ? topPt.x + (leftPt.x - topPt.x) * ((scanY - topPt.y) / Math.max(1, leftPt.y - topPt.y))
+          : leftPt.x + (bottomPt.x - leftPt.x) * ((scanY - leftPt.y) / Math.max(1, bottomPt.y - leftPt.y));
+      const rightX =
+        scanY <= rightPt.y
+          ? topPt.x + (rightPt.x - topPt.x) * ((scanY - topPt.y) / Math.max(1, rightPt.y - topPt.y))
+          : rightPt.x + (bottomPt.x - rightPt.x) * ((scanY - rightPt.y) / Math.max(1, bottomPt.y - rightPt.y));
+      if (rightX - leftX > 2) {
         graphics.lineStyle?.(2, 0x93e2ff, 0.9);
         graphics.beginPath?.();
-        graphics.moveTo?.(cx - halfSpan, scanY);
-        graphics.lineTo?.(cx + halfSpan, scanY);
+        graphics.moveTo?.(leftX, scanY);
+        graphics.lineTo?.(rightX, scanY);
         graphics.strokePath?.();
       }
     }
@@ -453,18 +506,36 @@ export class PlacementEffectsController {
     }
   }
 
-  private getScreenPos(type: BuildingType, x: number, y: number): { x: number; y: number } {
-    return type === "hub" ? tileToScreen(x + 0.5, y + 0.5) : tileToScreen(x, y);
+  private getScreenPos(
+    type: BuildingType,
+    x: number,
+    y: number,
+    variantId?: string
+  ): { x: number; y: number } {
+    const { width, height } = getBuildingFootprint(type, variantId);
+    return tileToScreen(x + (width - 1) * 0.5, y + (height - 1) * 0.5);
+  }
+
+  private getParticleDepthForBuilding(
+    type: BuildingType,
+    x: number,
+    y: number,
+    variantId?: string
+  ): number {
+    const { width, height } = getBuildingFootprint(type, variantId);
+    return getMultiTileBuildingDepth(x, y, width, height) + 2;
   }
 
   private spawnManualImpactParticles(anim: PlacementAnimationState): void {
     if (!this.particlePool) return;
-    const pos = this.getScreenPos(anim.type, anim.x, anim.y);
-    const depth = getParticleDepth(anim.x, anim.y);
+    const pos = this.getScreenPos(anim.type, anim.x, anim.y, anim.variantId);
+    const depth = this.getParticleDepthForBuilding(anim.type, anim.x, anim.y, anim.variantId);
+    const isMultiTile = anim.width > 1 || anim.height > 1;
+    const ringScale = isMultiTile ? 1.6 : 1;
 
     this.particlePool.spawn("ring", pos.x, pos.y, depth, {
-      size: 6,
-      endSize: 20,
+      size: 6 * ringScale,
+      endSize: 20 * ringScale,
       maxAge: 14,
       color: AMBER_ACCENT_COLOR,
       timeMode: "wall",
@@ -482,7 +553,7 @@ export class PlacementEffectsController {
     ];
     for (const v of velocities) {
       this.particlePool.spawn(kind, pos.x, pos.y, depth, {
-        vx: v.vx,
+        vx: v.vx * (isMultiTile ? 1.3 : 1),
         vy: v.vy,
         gravity: 0.12,
         maxAge: 15,
@@ -498,13 +569,16 @@ export class PlacementEffectsController {
     source: EffectSource
   ): void {
     if (!this.particlePool) return;
-    const pos = this.getScreenPos(snapshot.type, snapshot.x, snapshot.y);
-    const depth = getParticleDepth(snapshot.x, snapshot.y);
+    const pos = this.getScreenPos(snapshot.type, snapshot.x, snapshot.y, snapshot.variantId);
+    const depth = this.getParticleDepthForBuilding(snapshot.type, snapshot.x, snapshot.y, snapshot.variantId);
+    const { width, height } = getBuildingFootprint(snapshot.type, snapshot.variantId);
+    const isMultiTile = width > 1 || height > 1;
+    const ringScale = isMultiTile ? 1.6 : 1;
     const maxAge = Math.round(MANUAL_DEMOLISH_DURATION_MS / WALL_FRAME_MS);
 
     this.particlePool.spawn("ring", pos.x, pos.y, depth, {
-      size: 16,
-      endSize: 3,
+      size: 16 * ringScale,
+      endSize: 3 * ringScale,
       maxAge,
       color: source === "ai" ? AI_CYAN_COLOR : 0xd9303e,
       timeMode: "wall",
@@ -519,7 +593,7 @@ export class PlacementEffectsController {
     ];
     for (const p of rubbleVelocities) {
       this.particlePool.spawn(p.kind, pos.x, pos.y, depth, {
-        vx: p.vx,
+        vx: p.vx * (isMultiTile ? 1.3 : 1),
         vy: p.vy,
         gravity: 0.14,
         maxAge: maxAge + 4,
@@ -537,28 +611,30 @@ export class PlacementEffectsController {
 
   private spawnAiLandingParticles(anim: PlacementAnimationState): void {
     if (!this.particlePool) return;
-    const pos = this.getScreenPos(anim.type, anim.x, anim.y);
-    const depth = getParticleDepth(anim.x, anim.y);
+    const pos = this.getScreenPos(anim.type, anim.x, anim.y, anim.variantId);
+    const depth = this.getParticleDepthForBuilding(anim.type, anim.x, anim.y, anim.variantId);
+    const isMultiTile = anim.width > 1 || anim.height > 1;
+    const ringScale = isMultiTile ? 1.6 : 1;
 
     // Vertical cyan beam (140ms)
     this.particlePool.spawn("beam", pos.x, pos.y, depth, {
       maxAge: AI_BEAM_DURATION_MS / WALL_FRAME_MS,
-      size: 44,
+      size: isMultiTile ? 56 : 44,
       color: AI_CYAN_COLOR,
       timeMode: "wall",
     });
 
     // Double expanding cyan ring
     this.particlePool.spawn("ring", pos.x, pos.y, depth, {
-      size: 6,
-      endSize: 22,
+      size: 6 * ringScale,
+      endSize: 22 * ringScale,
       maxAge: 14,
       color: AI_CYAN_COLOR,
       timeMode: "wall",
     });
     this.particlePool.spawn("ring", pos.x, pos.y, depth, {
-      size: 3,
-      endSize: 14,
+      size: 3 * ringScale,
+      endSize: 14 * ringScale,
       maxAge: 11,
       color: 0x93e2ff,
       timeMode: "wall",
@@ -573,7 +649,7 @@ export class PlacementEffectsController {
     ];
     for (const v of sparkVelocities) {
       this.particlePool.spawn("spark", pos.x, pos.y, depth, {
-        vx: v.vx,
+        vx: v.vx * (isMultiTile ? 1.3 : 1),
         vy: v.vy,
         gravity: 0.13,
         maxAge: 13,

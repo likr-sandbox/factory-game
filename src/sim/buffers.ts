@@ -2,7 +2,7 @@
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
 import type { BuildingState, Direction, MaterialId, RecipeId } from "./types";
-import { RECIPE_CATALOG, MAX_OUTPUT_BUFFER, MIN_INPUT_BUFFER_PER_MATERIAL, INPUT_BUFFER_MULTIPLIER, BELT_CAPACITY } from "./catalog";
+import { RECIPE_CATALOG, MAX_OUTPUT_BUFFER, MIN_INPUT_BUFFER_PER_MATERIAL, INPUT_BUFFER_MULTIPLIER, getBeltCapacity } from "./catalog";
 import { oppositeDirection } from "./world";
 
 // ============================================================================
@@ -18,7 +18,10 @@ export function canAcceptFromDirection(target: BuildingState, moveDirection: Dir
   if (target.type === "miner" || target.type === "sensor") {
     return false;
   }
-  if (target.type === "hub" || target.type === "coal_generator") {
+  if (target.type === "coal_generator") {
+    return target.variantId !== "solar_array";
+  }
+  if (target.type === "hub") {
     return true;
   }
   if (target.type === "underground_belt" && target.undergroundMode === "out") {
@@ -90,14 +93,14 @@ export function canAcceptItem(
   }
 
   if (building.type === "belt") {
-    return building.beltItems.length < BELT_CAPACITY;
+    return building.beltItems.length < getBeltCapacity(building);
   }
 
   if (building.type === "underground_belt") {
     if (building.undergroundMode === "out") {
       return false;
     }
-    return building.beltItems.length < BELT_CAPACITY;
+    return building.beltItems.length < getBeltCapacity(building);
   }
 
   if (building.type === "smelter" || building.type === "assembler") {
@@ -114,8 +117,11 @@ export function canAcceptItem(
     return material === "slag" && countBufferItems(building.inputBuffer) < MAX_OUTPUT_BUFFER;
   }
 
-  // Coal generators only accept coal
+  // Coal generators only accept coal (solar_array is fuel-free and rejects all inputs)
   if (building.type === "coal_generator") {
+    if (building.variantId === "solar_array") {
+      return false;
+    }
     return material === "coal" && countBufferItems(building.inputBuffer) < MAX_OUTPUT_BUFFER;
   }
 
@@ -169,6 +175,9 @@ export function addItemToBuilding(
     return;
   }
   if (building.type === "coal_generator") {
+    if (building.variantId === "solar_array") {
+      return;
+    }
     if (material === "coal" && countBufferItems(building.inputBuffer) < MAX_OUTPUT_BUFFER) {
       addToBuffer(building.inputBuffer, material, 1);
     }
@@ -236,7 +245,7 @@ export function transferItem(
   // For belts and underground_belt ("in" / undefined)
   if (targetBuilding.type === "belt" || (targetBuilding.type === "underground_belt" && targetBuilding.undergroundMode !== "out")) {
     const sourceAmount = sourceBuffer[material] || 0;
-    const actualTransfer = Math.min(maxAmount, sourceAmount, BELT_CAPACITY - targetBuilding.beltItems.length);
+    const actualTransfer = Math.min(maxAmount, sourceAmount, getBeltCapacity(targetBuilding) - targetBuilding.beltItems.length);
     if (actualTransfer <= 0) {
       return 0;
     }
@@ -265,9 +274,9 @@ export function transferItem(
     return actualTransfer;
   }
 
-  // Coal generators only accept coal
+  // Coal generators only accept coal (solar_array rejects all inputs)
   if (targetBuilding.type === "coal_generator") {
-    if (material !== "coal") {
+    if (targetBuilding.variantId === "solar_array" || material !== "coal") {
       return 0;
     }
     const currentTotal = countBufferItems(targetBuilding.inputBuffer);

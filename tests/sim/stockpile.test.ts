@@ -179,21 +179,22 @@ describe("Stockpile Economy (Phase 2)", () => {
     const snapTechs = [...world.unlockedTechs];
     const snapEndless = { ...world.endlessResearch };
 
-    // First unlock endless_mining (600 RP) and place a building, then fail on out-of-bounds placement
+    // Unlock underground_belt (80 RP -> unlockedTechs), endless_mining (600 RP -> endlessResearch), and place a building (stockpile), then fail on out-of-bounds placement
     const res = batchActions(world, {
       actions: [
         { kind: "place_building", input: { x: 10, y: 10, type: "smelter", direction: "E", recipeId: "iron_plate" } },
-        { kind: "unlock_tech", input: { techId: "endless_mining" } } as never,
+        { kind: "unlock_tech", input: { techId: "underground_belt" } },
+        { kind: "unlock_tech", input: { techId: "endless_mining" } },
+        { kind: "place_building", input: { x: -1, y: 10, type: "belt", direction: "E" } },
       ],
       atomic: true,
     });
-    // Wait: check if batchActions supports unlock_tech or just place_building/remove_area/set_recipe; let's test direct rollback on place_building + remove_area + manual RP/tech/endless mutation via failure!
-    // Even if unlock_tech isn't a BatchActionItem kind, invalid action fails atomically and restores snapshot:
     expect(res.success).toBe(false);
     expect(world.stockpile).toEqual(snapStockpile);
     expect(world.researchPoints).toBe(snapRp);
     expect(world.unlockedTechs).toEqual(snapTechs);
     expect(world.endlessResearch).toEqual(snapEndless);
+    expect(world.tiles[10]![10]!.buildingId).toBeNull();
 
     // Also test valid place_building followed by out-of-bounds place_building restores stockpile cost
     const res2 = batchActions(world, {

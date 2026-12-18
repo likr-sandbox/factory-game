@@ -2,9 +2,11 @@
 import { Scene, GameObjects } from "phaser";
 import type { WorldState, BuildingType, BuildingState, MaterialId, TileHoverInfo } from "../sim/types";
 import type { InputState } from "./input";
-import { removeArea, rotateBuilding } from "../sim/actions";
-import { BELT_MOVE_INTERVAL, RECIPE_CATALOG } from "../sim/catalog";
+import { removeArea, resolveBuildingAt, rotateBuilding } from "../sim/actions";
+import { RECIPE_CATALOG, getBeltMoveInterval, getUndergroundTransitTicks } from "../sim/catalog";
+import { getHubEvolutionStage } from "../sim/progression";
 import { findUndergroundPairs } from "../sim/reliability";
+import { getBuildingFootprint, isSteamTurbineLakeside } from "../sim/variants";
 import { inBounds, getTile, isHubTile } from "../sim/world";
 import { registerAllTextures } from "./textures";
 import {
@@ -12,13 +14,15 @@ import {
   getDepositTextureKey,
   getTerrainVariant,
   getDepositStage,
+  TERRAIN_VARIANT_COUNTS,
   type DepositStage,
 } from "./sprites/terrain";
-import { getBuildingTextureKey, computeBeltCurve, type BuildingVariant } from "./sprites/buildings";
+import { getBuildingTextureKey, computeBeltCurve, type BuildingKeyExtra } from "./sprites/buildings";
 import { getItemTextureKey } from "./sprites/items";
 import {
   BELT_SURFACE_Z,
   BeltVisualTracker,
+  advanceVisualAnimPhases,
   computeBuildingAnimFrame,
   computeBeltItemPosition,
   computeUndergroundEntryItemPosition,
@@ -26,12 +30,15 @@ import {
   computeUndergroundEmergePosition,
   computeUndergroundExitItemPosition,
   getBuildingDisplayAlpha,
+  getBuildingHeatTint,
   ParticlePool,
+  renderRecipeCoreGlows,
   syncFaultOverlay,
   syncDepletedOverlay,
   syncBuildingStatusOverlay,
   syncItemShadow,
   type BeltItemScreenPos,
+  type VisualAnimPhaseMap,
 } from "./statusRenderer";
 import {
   computeExposedEdgeMask,
@@ -53,6 +60,7 @@ import {
   demolishDragEnd,
   cancelDemolishDrag,
   computeDemolishRect,
+  getSelectedVariant,
 } from "./input";
 import {
   ISO_HALF_W,
@@ -60,6 +68,7 @@ import {
   ISO_WORLD_WIDTH,
   ISO_WORLD_HEIGHT,
   DIORAMA_DEPTH,
+  OVERLAY_DEPTH,
   GHOST_DEPTH,
   tileToScreen,
   screenToTile,
@@ -69,7 +78,7 @@ import {
   getFloorLogisticsDepth,
   getItemShadowDepth,
   getItemDepth,
-  getBuildingDepth,
+  getMultiTileBuildingDepth,
   getHubDepth,
   type Point,
 } from "./iso";
@@ -162,7 +171,9 @@ export class FactoryScene extends Scene {
 
   // Explicit sprite tracking to prevent leaks
   private buildingSprites: Map<string, GameObjects.Sprite> = new Map();
+  private buildingTextureKeys: Map<string, string> = new Map();
   private itemSprites: Map<string, GameObjects.Sprite> = new Map();
+  private itemTextureKeys: Map<string, string> = new Map();
 
   // Terrain/edge/deposit/diorama tracking for tilemap rendering
   private dioramaGraphics: GameObjects.Graphics | null = null;
@@ -170,18 +181,35 @@ export class FactoryScene extends Scene {
   private edgeObjects: Map<string, GameObjects.Image> = new Map();
   private depositSprites: Map<string, GameObjects.Sprite> = new Map();
   private depositStageCache: Map<string, DepositStage> = new Map();
+  private depositTextureKeys: Map<string, string> = new Map();
+  private depositCoords: Array<{ x: number; y: number }> = [];
+  private depositCoordsCached = false;
+  private waterCoords: Array<{
+    x: number;
+    y: number;
+    image: GameObjects.Image;
+    baseVariant: number;
+    lastVariant: number;
+  }> = [];
+  private waterRippleElapsedMs = 0;
+  private waterRippleStep = 0;
 
   // Status overlay tracking for faulted buildings and depleted deposits
   private faultOverlays: Map<string, GameObjects.Graphics> = new Map();
   private depletedOverlays: Map<string, GameObjects.Graphics> = new Map();
-  private itemShadows: Map<string, GameObjects.Graphics> = new Map();
+  private itemShadows: Map<string, GameObjects.Sprite> = new Map();
   private statusOverlays: Map<string, GameObjects.Graphics> = new Map();
+  private coreGlowGraphics: GameObjects.Graphics | null = null;
+  private visualAnimPhase: VisualAnimPhaseMap = new Map();
+  private lastAnimWorldTick = -1;
 
   // Pooled particle emitter (smelter smoke, coal_generator steam, hub delivery sparkles, placement effects)
   private particlePool: ParticlePool | null = null;
   // Placement & AI batch construction effects controller
   private placementEffects: PlacementEffectsController = new PlacementEffectsController({ playSfx });
   private hologramGraphics: GameObjects.Graphics | null = null;
+  private lastUpdateCallMs = -1;
+  private lastHologramRenderMs = -1;
   // 2-regime belt item visual tracker (queuing, full-belt discharge handoffs)
   private beltVisualTracker: BeltVisualTracker = new BeltVisualTracker();
 
@@ -217,11 +245,23 @@ export class FactoryScene extends Scene {
   setContext(world: WorldState, inputState: InputState): void {
     this.world = world;
     this.inputState = inputState;
+    this.depositCoords = [];
+    this.depositCoordsCached = false;
+    this.waterCoords = [];
+    this.waterRippleElapsedMs = 0;
+    this.waterRippleStep = 0;
+    this.visualAnimPhase.clear();
+    this.lastAnimWorldTick = -1;
+    this.lastUpdateCallMs = -1;
+    this.lastHologramRenderMs = -1;
     this.particlePool?.reset();
     this.beltVisualTracker.reset();
     this.placementEffects.reset();
     this.hologramGraphics?.clear?.();
     this.hologramGraphics?.setVisible?.(false);
+    this.coreGlowGraphics?.clear?.();
+    this.coreGlowGraphics?.setVisible?.(false);
+    this.modeOverlay?.setWorld(world);
     this.syncAudioEdgeCache(world);
   }
 
@@ -293,6 +333,16 @@ export class FactoryScene extends Scene {
     width: number = 1,
     height: number = 1
   ): void {
+    if (width === 1 && height === 1 && this.world) {
+      const building = resolveBuildingAt(this.world, x, y);
+      if (building) {
+        const fp = getBuildingFootprint(building.type, building.variantId);
+        if (fp.width > 1 || fp.height > 1) {
+          this.modeOverlay?.highlightRect(building.x, building.y, fp.width, fp.height);
+          return;
+        }
+      }
+    }
     this.modeOverlay?.highlightRect(x, y, width, height);
   }
 
@@ -576,6 +626,7 @@ export class FactoryScene extends Scene {
     this.beltDragPreview = new BeltDragPreview(this);
     // Initialize mode overlay
     this.modeOverlay = new ModeOverlay(this);
+    this.modeOverlay.setWorld(this.world);
     // Initialize particle pool & placement effects
     this.particlePool = new ParticlePool(this);
     this.placementEffects.setParticlePool(this.particlePool);
@@ -584,6 +635,9 @@ export class FactoryScene extends Scene {
       this.hologramGraphics = this.add.graphics();
       this.hologramGraphics.setDepth?.(GHOST_DEPTH + 2);
       this.hologramGraphics.setVisible?.(false);
+      this.coreGlowGraphics = this.add.graphics();
+      this.coreGlowGraphics.setDepth?.(OVERLAY_DEPTH - 50);
+      this.coreGlowGraphics.setVisible?.(false);
     }
     // Initialize touch controls
     this.touchControls = new TouchControls(this);
@@ -772,6 +826,12 @@ export class FactoryScene extends Scene {
     }
     this.depositSprites.clear();
     this.depositStageCache.clear();
+    this.depositTextureKeys.clear();
+    this.depositCoords = [];
+    this.depositCoordsCached = false;
+    this.waterCoords = [];
+    this.waterRippleElapsedMs = 0;
+    this.waterRippleStep = 0;
 
     const worldWidth = 64;
     const worldHeight = 64;
@@ -797,6 +857,15 @@ export class FactoryScene extends Scene {
           terrainObj.setOrigin?.(0.5, 0.5);
           terrainObj.setDepth?.(getTerrainDepth(x, y));
           this.terrainObjects.push(terrainObj);
+          if (tile.terrain === "water") {
+            this.waterCoords.push({
+              x,
+              y,
+              image: terrainObj,
+              baseVariant: variant,
+              lastVariant: variant,
+            });
+          }
 
           // Compute and render edge overlays for water and rock
           const mask = computeExposedEdgeMask(terrainTypesGrid, x, y, tile.terrain);
@@ -817,6 +886,7 @@ export class FactoryScene extends Scene {
 
           // Render ore deposit with stage
           if (tile.deposit) {
+            this.depositCoords.push({ x, y });
             const stage = getDepositStage(
               tile.deposit.remaining,
               tile.deposit.initialAmount
@@ -828,9 +898,11 @@ export class FactoryScene extends Scene {
             const depositKeyWithPos = `${tile.deposit.material}_${x}_${y}`;
             this.depositSprites.set(depositKeyWithPos, depositSprite);
             this.depositStageCache.set(depositKeyWithPos, stage);
+            this.depositTextureKeys.set(depositKeyWithPos, depositKey);
           }
         }
       }
+      this.depositCoordsCached = true;
     } else {
       this.renderDioramaRim(worldWidth, worldHeight);
       // Fallback: render placeholder grass grid when world not yet bound
@@ -848,7 +920,6 @@ export class FactoryScene extends Scene {
   }
 
   private syncItemRenderObject(
-    createGraphics: () => GameObjects.Graphics,
     activeItemKeys: Set<string>,
     activeShadowKeys: Set<string>,
     spriteKey: string,
@@ -866,7 +937,10 @@ export class FactoryScene extends Scene {
     const existingItemSprite = this.itemSprites.get(spriteKey);
     if (existingItemSprite) {
       existingItemSprite.setPosition(itemPos.x, itemPos.y);
-      existingItemSprite.setTexture(itemKey);
+      if (this.itemTextureKeys.get(spriteKey) !== itemKey) {
+        existingItemSprite.setTexture(itemKey);
+        this.itemTextureKeys.set(spriteKey, itemKey);
+      }
       existingItemSprite.setScale(itemPos.scale);
       existingItemSprite.setDepth(sortedDepth);
       existingItemSprite.setOrigin?.(0.5, 0.5);
@@ -878,10 +952,11 @@ export class FactoryScene extends Scene {
       itemSprite.setDepth(sortedDepth);
       itemSprite.setAlpha?.(itemPos.alpha);
       this.itemSprites.set(spriteKey, itemSprite);
+      this.itemTextureKeys.set(spriteKey, itemKey);
     }
 
     syncItemShadow(
-      createGraphics,
+      (sx, sy, tex) => this.add.sprite(sx, sy, tex),
       this.itemShadows,
       spriteKey,
       itemPos.x,
@@ -951,7 +1026,17 @@ export class FactoryScene extends Scene {
     this.placementEffects.setParticlePool(this.particlePool);
     const nowMs = Date.now();
     this.placementEffects.sync(world, nowMs);
-    this.placementEffects.update(nowMs);
+
+    this.modeOverlay?.setWorld(world);
+
+    let animTickDelta = 0;
+    if (this.lastAnimWorldTick < 0 || world.tick < this.lastAnimWorldTick) {
+      this.visualAnimPhase.clear();
+    } else {
+      animTickDelta = world.tick - this.lastAnimWorldTick;
+    }
+    advanceVisualAnimPhases(this.visualAnimPhase, world, animTickDelta);
+    this.lastAnimWorldTick = world.tick;
 
     const undergroundPairs = findUndergroundPairs(world);
     const exitToInPair = new Map<string, { inBelt: BuildingState; step: number }>();
@@ -966,55 +1051,73 @@ export class FactoryScene extends Scene {
     for (const building of Object.values(world.buildings)) {
       activeBuildingIds.add(building.id);
 
-      const isHub = building.type === "hub";
-      const frame = computeBuildingAnimFrame(building, world);
+      const fp = getBuildingFootprint(building.type, building.variantId);
+      const isMultiTile = fp.width > 1 || fp.height > 1;
+      const phase = this.visualAnimPhase.get(building.id);
+      const frame = computeBuildingAnimFrame(building, world, phase);
       const beltCurve =
         building.type === "belt" ? computeBeltCurve(world, building) : "straight";
 
-      let variant: BuildingVariant | undefined;
-      if (building.type === "belt") {
-        variant = beltCurve;
-      } else if (building.type === "underground_belt") {
-        variant = building.undergroundMode ?? "in";
-      }
+      const beltVariant = building.type === "belt" ? beltCurve : undefined;
+      const ugMode =
+        building.type === "underground_belt"
+          ? (building.undergroundMode ?? "in")
+          : undefined;
+      const keyExtra: BuildingKeyExtra | undefined =
+        building.type === "hub"
+          ? { hubStage: getHubEvolutionStage(world) }
+          : building.type === "coal_generator" && building.variantId === "steam_turbine"
+            ? { inland: !isSteamTurbineLakeside(world, building) }
+            : undefined;
 
-      const baseKey = getBuildingTextureKey(
+      const key = getBuildingTextureKey(
         building.type,
         building.direction,
         frame,
-        variant
+        beltVariant,
+        ugMode,
+        building.faulted,
+        building.variantId,
+        keyExtra
       );
-      const key = `${baseKey}_${building.faulted ? "faulted" : "ok"}`;
 
-      const screenPos = isHub
-        ? tileToScreen(building.x + 0.5, building.y + 0.5)
-        : tileToScreen(building.x, building.y);
+      const screenPos = tileToScreen(
+        building.x + (fp.width - 1) * 0.5,
+        building.y + (fp.height - 1) * 0.5
+      );
       const posX = screenPos.x;
       const posY = screenPos.y;
 
-      const depth = isHub
-        ? getHubDepth(building.x, building.y)
-        : building.type === "belt" || building.type === "underground_belt"
+      const depth =
+        building.type === "belt" || building.type === "underground_belt"
           ? getFloorLogisticsDepth(building.x, building.y)
-          : getBuildingDepth(building.x, building.y);
+          : getMultiTileBuildingDepth(building.x, building.y, fp.width, fp.height);
 
-      const alpha = getBuildingDisplayAlpha(building.type, this.xRayEnabled);
+      const alpha = getBuildingDisplayAlpha(
+        building.type,
+        this.xRayEnabled,
+        building.variantId
+      );
       const override = this.placementEffects.getBuildingOverride(building.id, nowMs);
       const finalPosY = posY + (override?.offsetY ?? 0);
       const finalAlpha = override ? alpha * override.alpha : alpha;
       const scaleX = override?.scaleX ?? 1;
       const scaleY = override?.scaleY ?? 1;
+      const effectiveTint =
+        override?.tint !== undefined ? override.tint : getBuildingHeatTint(building);
 
       const existingSprite = this.buildingSprites.get(building.id);
       if (existingSprite) {
-        existingSprite.setTexture(key);
-        existingSprite.setOrigin?.(0.5, 0.75);
+        if (this.buildingTextureKeys.get(building.id) !== key) {
+          existingSprite.setTexture(key);
+          this.buildingTextureKeys.set(building.id, key);
+        }
         existingSprite.setPosition(posX, finalPosY);
         existingSprite.setDepth(depth);
         existingSprite.setAlpha?.(finalAlpha);
         existingSprite.setScale?.(scaleX, scaleY);
-        if (override?.tint !== undefined) {
-          existingSprite.setTint?.(override.tint);
+        if (effectiveTint !== undefined) {
+          existingSprite.setTint?.(effectiveTint);
         } else {
           existingSprite.clearTint?.();
         }
@@ -1024,12 +1127,13 @@ export class FactoryScene extends Scene {
         sprite.setDepth(depth);
         sprite.setAlpha?.(finalAlpha);
         sprite.setScale?.(scaleX, scaleY);
-        if (override?.tint !== undefined) {
-          sprite.setTint?.(override.tint);
+        if (effectiveTint !== undefined) {
+          sprite.setTint?.(effectiveTint);
         } else {
           sprite.clearTint?.();
         }
         this.buildingSprites.set(building.id, sprite);
+        this.buildingTextureKeys.set(building.id, key);
       }
 
       // Sync fault & status overlays
@@ -1039,7 +1143,7 @@ export class FactoryScene extends Scene {
         building,
         posX,
         posY,
-        isHub,
+        isMultiTile,
         world.tick
       );
       const isUnpairedUnderground =
@@ -1087,7 +1191,6 @@ export class FactoryScene extends Scene {
                   overrideU
                 );
           this.syncItemRenderObject(
-            createGraphics,
             activeItemKeys,
             activeShadowKeys,
             `${building.id}_item_${i}`,
@@ -1102,8 +1205,8 @@ export class FactoryScene extends Scene {
         if (ugMode === "in" && building.undergroundTransit) {
           const pair = undergroundPairs.get(building.id);
           const transitDuration = pair
-            ? Math.max(BELT_MOVE_INTERVAL, pair.step * 5)
-            : BELT_MOVE_INTERVAL;
+            ? getUndergroundTransitTicks(building, pair.step)
+            : getBeltMoveInterval(building);
           for (let idx = 0; idx < building.undergroundTransit.length; idx++) {
             const transit = building.undergroundTransit[idx]!;
             const divePos = computeUndergroundDivePosition(
@@ -1115,7 +1218,6 @@ export class FactoryScene extends Scene {
             );
             if (divePos) {
               this.syncItemRenderObject(
-                createGraphics,
                 activeItemKeys,
                 activeShadowKeys,
                 `${building.id}_ug_in_${idx}`,
@@ -1141,7 +1243,6 @@ export class FactoryScene extends Scene {
               );
               if (emergePos) {
                 this.syncItemRenderObject(
-                  createGraphics,
                   activeItemKeys,
                   activeShadowKeys,
                   `${building.id}_ug_out_${idx}`,
@@ -1170,7 +1271,6 @@ export class FactoryScene extends Scene {
             overrideU
           );
           this.syncItemRenderObject(
-            createGraphics,
             activeItemKeys,
             activeShadowKeys,
             `${building.id}_item_${i}`,
@@ -1184,52 +1284,57 @@ export class FactoryScene extends Scene {
       }
     }
 
-    // Sync depleted overlays for all tiles
-    for (let y = 0; y < world.height; y++) {
-      for (let x = 0; x < world.width; x++) {
-        const tile = world.tiles[y]?.[x];
-        if (!tile || !tile.deposit) continue;
+    // Sync depleted overlays & deposit sprite textures via depositCoords cache
+    const syncDepositAt = (x: number, y: number): void => {
+      const tile = world.tiles[y]?.[x];
+      if (!tile || !tile.deposit) return;
 
-        const key = `depleted_${x}_${y}`;
-        syncDepletedOverlay(
-          createGraphics,
-          this.depletedOverlays,
-          key,
-          x,
-          y,
-          tile.deposit.remaining <= 0
-        );
+      const depletedKey = `depleted_${x}_${y}`;
+      syncDepletedOverlay(
+        createGraphics,
+        this.depletedOverlays,
+        depletedKey,
+        x,
+        y,
+        tile.deposit.remaining <= 0
+      );
 
-        if (tile.deposit.remaining <= 0) {
-          activeDepletedKeys.add(key);
+      if (tile.deposit.remaining <= 0) {
+        activeDepletedKeys.add(depletedKey);
+      }
+
+      const depositKeyWithPos = `${tile.deposit.material}_${x}_${y}`;
+      const newStage = getDepositStage(
+        tile.deposit.remaining,
+        tile.deposit.initialAmount
+      );
+      const cachedStage = this.depositStageCache.get(depositKeyWithPos);
+
+      if (cachedStage !== newStage) {
+        const sprite = this.depositSprites.get(depositKeyWithPos);
+        if (sprite) {
+          const newTextureKey = getDepositTextureKey(
+            tile.deposit.material,
+            0,
+            newStage
+          );
+          if (this.depositTextureKeys.get(depositKeyWithPos) !== newTextureKey) {
+            sprite.setTexture(newTextureKey);
+            this.depositTextureKeys.set(depositKeyWithPos, newTextureKey);
+          }
+          this.depositStageCache.set(depositKeyWithPos, newStage);
         }
       }
-    }
+    };
 
-    // Update deposit sprite textures when stage changes
-    for (let y = 0; y < world.height; y++) {
-      for (let x = 0; x < world.width; x++) {
-        const tile = world.tiles[y]?.[x];
-        if (!tile || !tile.deposit) continue;
-
-        const depositKeyWithPos = `${tile.deposit.material}_${x}_${y}`;
-        const newStage = getDepositStage(
-          tile.deposit.remaining,
-          tile.deposit.initialAmount
-        );
-        const cachedStage = this.depositStageCache.get(depositKeyWithPos);
-
-        if (cachedStage !== newStage) {
-          const sprite = this.depositSprites.get(depositKeyWithPos);
-          if (sprite) {
-            const newTextureKey = getDepositTextureKey(
-              tile.deposit.material,
-              0,
-              newStage
-            );
-            sprite.setTexture(newTextureKey);
-            this.depositStageCache.set(depositKeyWithPos, newStage);
-          }
+    if (this.depositCoordsCached) {
+      for (const { x, y } of this.depositCoords) {
+        syncDepositAt(x, y);
+      }
+    } else {
+      for (let y = 0; y < world.height; y++) {
+        for (let x = 0; x < world.width; x++) {
+          syncDepositAt(x, y);
         }
       }
     }
@@ -1239,12 +1344,14 @@ export class FactoryScene extends Scene {
       if (!activeBuildingIds.has(id)) {
         sprite.destroy();
         this.buildingSprites.delete(id);
+        this.buildingTextureKeys.delete(id);
       }
     }
     for (const [key, sprite] of this.itemSprites.entries()) {
       if (!activeItemKeys.has(key)) {
         sprite.destroy();
         this.itemSprites.delete(key);
+        this.itemTextureKeys.delete(key);
       }
     }
     for (const [key, shadow] of this.itemShadows.entries()) {
@@ -1272,14 +1379,27 @@ export class FactoryScene extends Scene {
       }
     }
 
-    // Update pooled particles, AI holograms & WebMCP highlight expiration
+    // Update pooled particles, shared 2px recipe core glow layer, plus standalone fallback for AI holograms / highlights
     if (!this.hologramGraphics && typeof this.add.graphics === "function") {
       this.hologramGraphics = this.add.graphics();
       this.hologramGraphics.setDepth?.(GHOST_DEPTH + 2);
     }
-    this.placementEffects.renderHolograms(this.hologramGraphics, nowMs);
+    if (!this.coreGlowGraphics && typeof this.add.graphics === "function") {
+      this.coreGlowGraphics = this.add.graphics();
+      this.coreGlowGraphics.setDepth?.(OVERLAY_DEPTH - 50);
+    }
+    renderRecipeCoreGlows(this.coreGlowGraphics, world, this.xRayEnabled);
+    const needsStandaloneEffectsUpdate =
+      this.lastUpdateCallMs < 0 ||
+      nowMs < this.lastUpdateCallMs ||
+      nowMs - this.lastUpdateCallMs > 100;
+    if (needsStandaloneEffectsUpdate) {
+      this.placementEffects.update(nowMs);
+      this.placementEffects.renderHolograms(this.hologramGraphics, nowMs);
+      this.modeOverlay?.updateHighlight(nowMs);
+      this.lastHologramRenderMs = nowMs;
+    }
     this.particlePool.emitForWorld(world);
-    this.modeOverlay?.updateHighlight(nowMs);
     this.refreshModeOverlayDetails();
   }
 
@@ -1411,6 +1531,7 @@ export class FactoryScene extends Scene {
         {
           world: this.world ?? undefined,
           undergroundMode: this.inputState.selectedUndergroundMode,
+          variantId: getSelectedVariant(this.inputState, this.inputState.selectedBuilding),
         }
       );
     } else {
@@ -2536,10 +2657,30 @@ export class FactoryScene extends Scene {
 
   update(_time: number = 0, delta: number = 16.6667): void {
     const nowMs = Date.now();
+    this.lastUpdateCallMs = nowMs;
     this.particlePool?.updateWallClock(delta);
-    this.placementEffects.update(nowMs);
-    this.placementEffects.renderHolograms(this.hologramGraphics, nowMs);
-    this.modeOverlay?.updateHighlight(nowMs);
+    if (this.waterCoords.length > 0 && Number.isFinite(delta) && delta > 0) {
+      this.waterRippleElapsedMs += delta;
+      const step = Math.floor(this.waterRippleElapsedMs / 450);
+      if (step !== this.waterRippleStep) {
+        this.waterRippleStep = step;
+        const count = TERRAIN_VARIANT_COUNTS.water;
+        for (const entry of this.waterCoords) {
+          const phase = (entry.x * 3 + entry.y * 5) % count;
+          const nextVariant = (entry.baseVariant + step + phase) % count;
+          if (nextVariant !== entry.lastVariant) {
+            entry.image.setTexture?.(getTerrainTextureKey("water", nextVariant));
+            entry.lastVariant = nextVariant;
+          }
+        }
+      }
+    }
+    if (this.lastHologramRenderMs !== nowMs) {
+      this.placementEffects.update(nowMs);
+      this.placementEffects.renderHolograms(this.hologramGraphics, nowMs);
+      this.modeOverlay?.updateHighlight(nowMs);
+      this.lastHologramRenderMs = nowMs;
+    }
     this.events.emit("update");
   }
 }

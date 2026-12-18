@@ -1,7 +1,14 @@
 // HUD UI for Japanese industrial top bar with collapsible Tech Tree, Seed, Save, and Info popovers
 // Pure TypeScript - DOM elements via container.ownerDocument only, ZERO Phaser dependencies
 
-import type { WorldState, MaterialId, EndgameRank, EndlessTechId } from "../sim/types";
+import type {
+  WorldState,
+  MaterialId,
+  EndgameRank,
+  EndlessTechId,
+  ToolBranchId,
+  ToolNodeId,
+} from "../sim/types";
 import { getFactorySummary } from "../sim/query";
 import {
   getTutorialProgress,
@@ -19,6 +26,12 @@ import {
   formatRecipeSpec,
   getRepairCost,
 } from "../sim/catalog";
+import {
+  TOOL_NODE_CATALOG,
+  TOOL_NODE_ORDER,
+  getAgentCapabilities,
+  hasToolNode,
+} from "../sim/agentPolicy";
 import { TICKS_PER_MINUTE } from "../sim/constants";
 import { createMaterialIconCanvas, createPauseSvg } from "./iconHelpers";
 
@@ -26,6 +39,7 @@ export interface HudOptions {
   onSpeedChange?: (speed: number) => void;
   onPausedToggle?: (paused: boolean) => void;
   onUnlockTech?: (techId: string) => void;
+  onUnlockToolNode?: (nodeId: ToolNodeId) => void;
   onResetWorld?: (seed: number) => void;
   onRepairAll?: () => void;
   onToggleXRay?: () => void;
@@ -67,6 +81,11 @@ const TECH_TIERS: ReadonlyArray<{
     techIds: ["recycler", "high_efficiency", "advanced_smelting"],
   },
   {
+    id: "branches",
+    titleJa: "専門技術ブランチ — 重工業・精密・高速物流・広域計測",
+    techIds: ["heavy_industry", "precision_engineering", "express_logistics", "wide_telemetry"],
+  },
+  {
     id: "tier3",
     titleJa: "Tier 3 — 電子・自動化",
     techIds: ["electronics", "automation"],
@@ -81,6 +100,22 @@ const ENDLESS_TECH_ENTRIES: ReadonlyArray<{
   { id: "endless_mining", nameJa: "採掘効率強化", description: "採掘速度 +10% / Lv" },
   { id: "endless_crafting", nameJa: "加工速度強化", description: "加工速度 +10% / Lv" },
 ];
+
+const AI_TOOL_BRANCHES: ReadonlyArray<{
+  id: ToolBranchId;
+  titleJa: string;
+}> = [
+  { id: "recon", titleJa: "A. 偵察・計測 (Recon)" },
+  { id: "construction", titleJa: "B. 施工・展開 (Construction)" },
+  { id: "operations", titleJa: "C. 精密運用 (Operations)" },
+];
+
+function formatToolStockpileCostText(cost: Partial<Record<MaterialId, number>>): string {
+  const parts = Object.entries(cost)
+    .filter(([, amt]) => typeof amt === "number" && amt > 0)
+    .map(([mat, amt]) => `${MATERIAL_CATALOG[mat as MaterialId]?.nameJa ?? mat}×${amt}`);
+  return parts.length > 0 ? parts.join(" ") : "資材不要";
+}
 
 function formatRankLabel(rank: EndgameRank): string {
   switch (rank) {
@@ -117,6 +152,14 @@ interface EndlessCardRefs {
   statusEl: HTMLElement;
   costEl: HTMLElement;
   meta: (typeof ENDLESS_TECH_ENTRIES)[number];
+}
+
+interface AiToolCardRefs {
+  btn: HTMLButtonElement;
+  titleEl: HTMLElement;
+  statusEl: HTMLElement;
+  costEl: HTMLElement;
+  descEl: HTMLElement;
 }
 
 function blurIfPointerClick(btn: HTMLButtonElement, event?: unknown): void {
@@ -384,7 +427,63 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   techCloseBtn.addEventListener?.("click", () => {
     closeTechDrawer();
   });
-  techDrawerEl.appendChild?.(techCloseBtn);
+
+  const techDrawerTopRow = doc.createElement("div");
+  techDrawerTopRow.className = "tech-drawer-top-row";
+
+  const techDrawerTabs = doc.createElement("div");
+  techDrawerTabs.className = "tech-drawer-tabs";
+  techDrawerTabs.setAttribute?.("role", "tablist");
+
+  const factoryTabBtn = doc.createElement("button") as HTMLButtonElement;
+  factoryTabBtn.type = "button";
+  factoryTabBtn.className = "tech-tab-btn active";
+  factoryTabBtn.textContent = "工場テック";
+  factoryTabBtn.setAttribute?.("role", "tab");
+  factoryTabBtn.setAttribute?.("data-tab", "factory");
+  factoryTabBtn.setAttribute?.("aria-selected", "true");
+
+  const aiToolsTabBtn = doc.createElement("button") as HTMLButtonElement;
+  aiToolsTabBtn.type = "button";
+  aiToolsTabBtn.className = "tech-tab-btn";
+  aiToolsTabBtn.textContent = "AI ツール拡張（手動）";
+  aiToolsTabBtn.setAttribute?.("role", "tab");
+  aiToolsTabBtn.setAttribute?.("data-tab", "ai-tools");
+  aiToolsTabBtn.setAttribute?.("aria-selected", "false");
+
+  techDrawerTabs.appendChild?.(factoryTabBtn);
+  techDrawerTabs.appendChild?.(aiToolsTabBtn);
+  techDrawerTopRow.appendChild?.(techDrawerTabs);
+  techDrawerTopRow.appendChild?.(techCloseBtn);
+  techDrawerEl.appendChild?.(techDrawerTopRow);
+
+  const factoryTabPanel = doc.createElement("div");
+  factoryTabPanel.className = "tech-tab-panel";
+  factoryTabPanel.setAttribute?.("data-tab-panel", "factory");
+
+  const aiToolsTabPanel = doc.createElement("div");
+  aiToolsTabPanel.className = "tech-tab-panel ai-tools-panel";
+  aiToolsTabPanel.setAttribute?.("data-tab-panel", "ai-tools");
+  if (aiToolsTabPanel.style) {
+    aiToolsTabPanel.style.display = "none";
+  }
+
+  function setActiveTechTab(tab: "factory" | "ai-tools"): void {
+    const isFactory = tab === "factory";
+    factoryTabBtn.classList?.toggle?.("active", isFactory);
+    aiToolsTabBtn.classList?.toggle?.("active", !isFactory);
+    factoryTabBtn.setAttribute?.("aria-selected", isFactory ? "true" : "false");
+    aiToolsTabBtn.setAttribute?.("aria-selected", !isFactory ? "true" : "false");
+    if (factoryTabPanel.style) {
+      factoryTabPanel.style.display = isFactory ? "" : "none";
+    }
+    if (aiToolsTabPanel.style) {
+      aiToolsTabPanel.style.display = !isFactory ? "" : "none";
+    }
+  }
+
+  factoryTabBtn.addEventListener?.("click", () => setActiveTechTab("factory"));
+  aiToolsTabBtn.addEventListener?.("click", () => setActiveTechTab("ai-tools"));
 
   // Seed popover
   let latestWorldSeed = 0;
@@ -855,7 +954,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
     }
 
     section.appendChild?.(grid);
-    techDrawerEl.appendChild?.(section);
+    factoryTabPanel.appendChild?.(section);
   }
 
   // Endless research section
@@ -912,7 +1011,103 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
   }
 
   endlessSection.appendChild?.(endlessGrid);
-  techDrawerEl.appendChild?.(endlessSection);
+  factoryTabPanel.appendChild?.(endlessSection);
+  techDrawerEl.appendChild?.(factoryTabPanel);
+
+  // Build AI Tool Expansion (Manual-only) tab inside .tech-drawer
+  const aiApStatusEl = doc.createElement("div");
+  aiApStatusEl.className = "ai-ap-status";
+  aiApStatusEl.setAttribute?.("data-testid", "ai-ap-status");
+
+  const aiApGaugeBarEl = doc.createElement("div");
+  aiApGaugeBarEl.className = "ai-ap-bar";
+  const aiApGaugeFillEl = doc.createElement("div");
+  aiApGaugeFillEl.className = "ai-ap-fill";
+  if (aiApGaugeFillEl.style) {
+    aiApGaugeFillEl.style.width = "100%";
+  }
+  aiApGaugeBarEl.appendChild?.(aiApGaugeFillEl);
+
+  const aiApTextEl = doc.createElement("div");
+  aiApTextEl.className = "ai-ap-text";
+  aiApTextEl.textContent = "AP: 12 / 12 (+20/分)";
+
+  const aiToolsNoticeEl = doc.createElement("div");
+  aiToolsNoticeEl.className = "ai-tools-notice";
+  aiToolsNoticeEl.textContent = "AI (WebMCP) ツール拡張は手動解放専用です（同じ RP・資材備蓄を消費）";
+
+  aiApStatusEl.appendChild?.(aiApTextEl);
+  aiApStatusEl.appendChild?.(aiApGaugeBarEl);
+  aiApStatusEl.appendChild?.(aiToolsNoticeEl);
+  aiToolsTabPanel.appendChild?.(aiApStatusEl);
+
+  const aiToolButtonMap = {} as Record<ToolNodeId, AiToolCardRefs>;
+
+  for (const branch of AI_TOOL_BRANCHES) {
+    const section = doc.createElement("div");
+    section.className = "ai-tool-branch-section";
+    section.setAttribute?.("data-branch", branch.id);
+
+    const branchTitle = doc.createElement("div");
+    branchTitle.className = "ai-tool-branch-title";
+    branchTitle.textContent = branch.titleJa;
+    section.appendChild?.(branchTitle);
+
+    const grid = doc.createElement("div");
+    grid.className = "ai-tool-grid";
+
+    for (const nodeId of TOOL_NODE_ORDER) {
+      const node = TOOL_NODE_CATALOG[nodeId];
+      if (!node || node.branch !== branch.id) continue;
+
+      const btn = doc.createElement("button") as HTMLButtonElement;
+      btn.type = "button";
+      btn.className = "ai-tool-card ai-tool-btn";
+      btn.setAttribute?.("data-tool-node-id", nodeId);
+      btn.setAttribute?.("data-unlocked", "false");
+      btn.setAttribute?.("data-unlockable", "false");
+
+      const header = doc.createElement("div");
+      header.className = "ai-tool-card-header";
+
+      const titleEl = doc.createElement("span");
+      titleEl.className = "ai-tool-card-title";
+      titleEl.textContent = node.nameJa;
+
+      const statusEl = doc.createElement("span");
+      statusEl.className = "ai-tool-card-status";
+      statusEl.textContent = `${node.rpCost}RP`;
+
+      header.appendChild?.(titleEl);
+      header.appendChild?.(statusEl);
+
+      const costText = formatToolStockpileCostText(node.stockpileCost);
+      const costEl = doc.createElement("div");
+      costEl.className = "ai-tool-card-cost";
+      costEl.textContent = `${node.rpCost}RP · ${costText}`;
+
+      const descEl = doc.createElement("div");
+      descEl.className = "ai-tool-card-desc";
+      descEl.textContent = node.descriptionJa;
+
+      btn.title = `${node.nameJa} (${node.rpCost}RP · ${costText}) — ${node.descriptionJa}`;
+      btn.appendChild?.(header);
+      btn.appendChild?.(costEl);
+      btn.appendChild?.(descEl);
+
+      btn.addEventListener?.("click", () => {
+        options.onUnlockToolNode?.(nodeId);
+      });
+
+      aiToolButtonMap[nodeId] = { btn, titleEl, statusEl, costEl, descEl };
+      grid.appendChild?.(btn);
+    }
+
+    section.appendChild?.(grid);
+    aiToolsTabPanel.appendChild?.(section);
+  }
+
+  techDrawerEl.appendChild?.(aiToolsTabPanel);
 
   // Append popovers to container
   container.appendChild?.(techDrawerEl);
@@ -1222,7 +1417,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
         const totalCost: Partial<Record<MaterialId, number>> = {};
         for (const b of Object.values(world.buildings)) {
           if (!b.faulted) continue;
-          const bCost = getRepairCost(b.type);
+          const bCost = getRepairCost(b.type, b.variantId);
           for (const [mat, amt] of Object.entries(bCost)) {
             if (typeof amt === "number" && amt > 0) {
               const matId = mat as MaterialId;
@@ -1373,6 +1568,73 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
           statusEl.textContent = "研究可";
           costEl.textContent = `${cost}RP — ${entry.description}`;
           btn.title = `${entry.nameJa} Lv.${level} → Lv.${level + 1} - RP コスト：${cost}`;
+        }
+      }
+
+      // Update AI tool expansion cards & AP gauge
+      const caps = getAgentCapabilities(world);
+      const apPct =
+        caps.ap.max > 0 ? Math.max(0, Math.min(100, Math.round((caps.ap.current / caps.ap.max) * 100))) : 0;
+      if (aiApGaugeFillEl.style) {
+        aiApGaugeFillEl.style.width = `${apPct}%`;
+      }
+      const nextApLabel =
+        caps.ap.nextApInTicks > 0 ? `次AP: ${caps.ap.nextApInTicks}t` : "満タン";
+      const zeroApLabel = hasToolNode(world, "tool_auto_repair")
+        ? ` | 0-AP操作残: ${caps.ap.zeroApOpsRemainingThisTick}/10`
+        : "";
+      aiApTextEl.textContent = `AP: ${caps.ap.current}/${caps.ap.max} (+${caps.ap.regenPerMinute}/分 | ${nextApLabel}${zeroApLabel})`;
+
+      for (const nodeId of TOOL_NODE_ORDER) {
+        const mapped = aiToolButtonMap[nodeId];
+        const node = TOOL_NODE_CATALOG[nodeId];
+        if (!mapped || !node) continue;
+
+        const { btn, titleEl, statusEl, costEl, descEl } = mapped;
+        const isUnlocked = hasToolNode(world, nodeId);
+        const missingPrereqs = node.prerequisites.filter((p) => !hasToolNode(world, p));
+        const hasRp = (world.researchPoints ?? 0) >= node.rpCost;
+        const missingMats = Object.entries(node.stockpileCost)
+          .filter(([mat, req]) => typeof req === "number" && req > 0 && (world.stockpile?.[mat as MaterialId] ?? 0) < req)
+          .map(([mat, req]) => `${MATERIAL_CATALOG[mat as MaterialId]?.nameJa ?? mat} ${world.stockpile?.[mat as MaterialId] ?? 0}/${req}`);
+        const costText = formatToolStockpileCostText(node.stockpileCost);
+
+        titleEl.textContent = node.nameJa;
+        descEl.textContent = node.descriptionJa;
+
+        if (isUnlocked) {
+          btn.disabled = true;
+          btn.setAttribute?.("data-unlocked", "true");
+          btn.setAttribute?.("data-unlockable", "false");
+          statusEl.textContent = "済";
+          costEl.textContent = `解放済み (${node.rpCost}RP · ${costText})`;
+        } else if (missingPrereqs.length > 0) {
+          btn.disabled = true;
+          btn.setAttribute?.("data-unlocked", "false");
+          btn.setAttribute?.("data-unlockable", "false");
+          const prereqLabels = missingPrereqs
+            .map((p) => TOOL_NODE_CATALOG[p]?.nameJa ?? p)
+            .join(", ");
+          statusEl.textContent = "要前提";
+          costEl.textContent = `${node.rpCost}RP · ${costText} / 要:${prereqLabels}`;
+        } else if (!hasRp) {
+          btn.disabled = true;
+          btn.setAttribute?.("data-unlocked", "false");
+          btn.setAttribute?.("data-unlockable", "false");
+          statusEl.textContent = "RP不足";
+          costEl.textContent = `${node.rpCost}RP (現在:${world.researchPoints ?? 0}) · ${costText}`;
+        } else if (missingMats.length > 0) {
+          btn.disabled = true;
+          btn.setAttribute?.("data-unlocked", "false");
+          btn.setAttribute?.("data-unlockable", "false");
+          statusEl.textContent = "資材不足";
+          costEl.textContent = `${node.rpCost}RP · 不足:${missingMats.join(" ")}`;
+        } else {
+          btn.disabled = false;
+          btn.setAttribute?.("data-unlocked", "false");
+          btn.setAttribute?.("data-unlockable", "true");
+          statusEl.textContent = "解放可";
+          costEl.textContent = `${node.rpCost}RP · ${costText}`;
         }
       }
 

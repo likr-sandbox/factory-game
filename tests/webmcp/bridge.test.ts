@@ -2,6 +2,7 @@
 import { describe, it, expect, vi } from "vitest";
 import { detectModelContext, RingBufferLogHistory, registerFactoryWebMcpTools } from "../../src/webmcp/bridge";
 import { ALL_TOOL_NAMES } from "../../src/webmcp/schemas";
+import { BASELINE_TOOLS, TOOL_NODE_ORDER, manualUnlockToolNode } from "../../src/sim/agentPolicy";
 import type { ModelContextLike, ModelContextToolDefinition } from "../../src/webmcp/types";
 import { createWorld } from "../../src/sim/world";
 
@@ -109,15 +110,35 @@ describe("RingBufferLogHistory", () => {
 describe("registerFactoryWebMcpTools", () => {
   const getWorld = () => createWorld(42);
 
-  it("should register all 13 tools when detection.context exists", () => {
-    const mockContext = { registerTool: vi.fn() };
+  it("should register baseline 7 tools initially and all 13 tools after unlocking all nodes", () => {
+    const world = createWorld(42);
+    world.researchPoints = 5000;
+    world.stockpile = {
+      iron_plate: 500,
+      copper_plate: 500,
+      iron_gear: 500,
+      copper_wire: 500,
+      steel_plate: 500,
+      circuit_board: 500,
+    };
+    const unregisterTool = vi.fn();
+    const mockContext = { registerTool: vi.fn(), unregisterTool };
     const env = { document: { modelContext: mockContext } };
-    const handle = registerFactoryWebMcpTools({ getWorld, env });
-    
+    const handle = registerFactoryWebMcpTools({ getWorld: () => world, env });
+
     expect(handle.detected).toBe(true);
+    expect(handle.registeredTools).toHaveLength(7);
+    expect(handle.registeredTools).toEqual(BASELINE_TOOLS);
+    expect(mockContext.registerTool).toHaveBeenCalledTimes(7);
+
+    for (const nodeId of TOOL_NODE_ORDER) {
+      expect(manualUnlockToolNode(world, nodeId).success).toBe(true);
+    }
+    handle.syncTools?.();
+
+    expect(unregisterTool).toHaveBeenCalledTimes(7);
     expect(handle.registeredTools).toHaveLength(13);
     expect(handle.registeredTools).toEqual(ALL_TOOL_NAMES);
-    expect(mockContext.registerTool).toHaveBeenCalledTimes(13);
   });
 
   it("should be a safe no-op when detection.context is absent", () => {
@@ -169,7 +190,7 @@ describe("registerFactoryWebMcpTools", () => {
     expect(logs[0]?.durationMs).toBeGreaterThanOrEqual(0);
   });
 
-  it("should register unlock_tech tool", () => {
+  it("should register unlock_tech tool with AbortSignal option", () => {
     const mockContext = { registerTool: vi.fn() };
     const env = { document: { modelContext: mockContext } };
     const handle = registerFactoryWebMcpTools({ getWorld, env });
@@ -180,6 +201,9 @@ describe("registerFactoryWebMcpTools", () => {
         name: "unlock_tech",
         description: expect.any(String),
         inputSchema: expect.any(Object),
+      }),
+      expect.objectContaining({
+        signal: expect.any(AbortSignal),
       })
     );
   });

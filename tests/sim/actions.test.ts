@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { createWorld } from "../../src/sim/world";
-import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, batchActions, unlockTechAction, repairAllBuildings, resolveTerminalBeltDirection } from "../../src/sim/actions";
-import { getRepairCost, formatRecipeSpec, RECIPE_CATALOG } from "../../src/sim/catalog";
+import { placeBuilding, placeBeltLine, removeArea, setRecipe, rotateBuilding, batchActions, unlockTechAction, repairAllBuildings, resolveTerminalBeltDirection, createWorldSnapshot, restoreWorldSnapshot } from "../../src/sim/actions";
+import { getRepairCost, getDismantleDeduction, HIGH_HEAT_DISMANTLE_RATIO, OVERLOAD_THRESHOLD, formatRecipeSpec, RECIPE_CATALOG, getBeltMoveInterval, getBeltCapacity, getUndergroundRange, getUndergroundTransitCapacity, getUndergroundTransitTicks } from "../../src/sim/catalog";
 import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, type TechId } from "../../src/sim/progression";
 import { grantTestStockpile } from "../helpers";
 import type { WorldState, Direction, BatchActionItem, ActionResult, ActionResultSuccess, ActionResultFailure, BuildingState, RepairAllChanges } from "../../src/sim/types";
@@ -562,15 +562,25 @@ describe("batchActions", () => {
     expect(Object.keys(world.buildings).length).toBe(initialCount);
   });
 
-  it("should not rollback in non-atomic mode", () => {
+  it("should not rollback in non-atomic mode and executes all remaining actions without early abort", () => {
+    world.researchPoints = 200;
     const actions: BatchActionItem[] = [
       { kind: "place_building", input: { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" } },
       { kind: "place_building", input: { x: 10, y: 10, type: "assembler", direction: "N", recipeId: "iron_gear" } },
+      { kind: "rotate_building", input: { x: 10, y: 10, direction: "E" } },
+      { kind: "unlock_tech", input: { techId: "sensor" } },
     ];
     const r = batchActions(world, { actions, atomic: false });
     expect(r.success).toBe(false);
-    const nonHub = Object.keys(world.buildings).filter(id => id !== "hub");
-    expect(nonHub.length).toBe(1);
+    const f = getFailureResult(r);
+    expect(f.error.code).toBe("BATCH_FAILED");
+    expect((f.changes as { succeededCount: number; failedCount: number; results: ActionResult[] })).toMatchObject({
+      succeededCount: 3,
+      failedCount: 1,
+    });
+    expect((f.changes as { results: ActionResult[] }).results).toHaveLength(4);
+    expect(world.buildings[world.tiles[10]![10]!.buildingId!]!.direction).toBe("E");
+    expect(world.unlockedTechs).toContain("sensor");
   });
 
   it("should rollback set_recipe mutations when later action fails in atomic mode", () => {
@@ -642,6 +652,38 @@ describe("batchActions", () => {
     expect(restored).toBeDefined();
     expect(restored.lastSentTick).toBe(42);
     expect(restored.undergroundTransit).toEqual([{ material: "copper_plate", readyAtTick: 55 }]);
+  });
+
+  it("deep-clones tile.deposit and fuelTicksRemaining in createWorldSnapshot / restoreWorldSnapshot and atomic rollback", () => {
+    world.tiles[10]![10]!.terrain = "grass";
+    world.tiles[10]![10]!.deposit = { material: "iron_ore", remaining: 500, initialAmount: 1000 };
+    const genRes = getSuccessResult(placeBuilding(world, { x: 12, y: 10, type: "coal_generator", direction: "E" }));
+    const gen = world.buildings[genRes.buildingId!]!;
+    gen.fuelTicksRemaining = 123;
+
+    const snap = createWorldSnapshot(world);
+    world.tiles[10]![10]!.deposit!.remaining = 100;
+    gen.fuelTicksRemaining = 0;
+
+    restoreWorldSnapshot(world, snap);
+    expect(world.tiles[10]![10]!.deposit?.remaining).toBe(500);
+    expect(world.buildings[gen.id]!.fuelTicksRemaining).toBe(123);
+
+    // Atomic batch rollback with rotate_building & unlock_tech
+    world.researchPoints = 200;
+    const r = batchActions(world, {
+      actions: [
+        { kind: "rotate_building", input: { x: 12, y: 10, direction: "S" } },
+        { kind: "unlock_tech", input: { techId: "sensor" } },
+        { kind: "place_building", input: { x: -1, y: 10, type: "belt", direction: "E" } },
+      ],
+      atomic: true,
+    });
+    expect(r.success).toBe(false);
+    expect(getFailureResult(r).error.code).toBe("BATCH_FAILED");
+    expect(world.buildings[gen.id]!.direction).toBe("E");
+    expect(world.unlockedTechs).not.toContain("sensor");
+    expect(world.researchPoints).toBe(200);
   });
 });
 
@@ -1128,6 +1170,66 @@ describe("QA 2.4 repair cost & salvage refund parity", () => {
     // Removing faulted smelter refunds 8 - 2 = 6 iron_plate (total 18, net loss = 2 == repair cost)
     removeArea(world, { x: 10, y: 10, width: 1, height: 1 });
     expect(world.stockpile.iron_plate).toBe(18);
+  });
+
+  it("setRecipe({ repair: true }) on unfaulted building preserves load, blockedTicks, idleTicks and sets repaired: false", () => {
+    const p = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" }));
+    const smelter = world.buildings[p.buildingId!]!;
+    smelter.faulted = false;
+    smelter.load = OVERLOAD_THRESHOLD * 0.75;
+    smelter.blockedTicks = 88;
+    smelter.idleTicks = 33;
+
+    const r = getSuccessResult(setRecipe(world, { x: 10, y: 10, repair: true }));
+    expect((r.changes as { repaired?: boolean; unchanged?: boolean }).repaired).toBe(false);
+    expect((r.changes as { repaired?: boolean; unchanged?: boolean }).unchanged).toBe(true);
+    expect(smelter.load).toBe(OVERLOAD_THRESHOLD * 0.75);
+    expect(smelter.blockedTicks).toBe(88);
+    expect(smelter.idleTicks).toBe(33);
+  });
+
+  it("applies high-heat dismantling maintenance fee identically in removeArea and placeBuilding replacement", () => {
+    world.stockpile = { iron_plate: 40, iron_gear: 10 };
+    // Below 0.50 ratio -> 0 deduction
+    const lowHeatId = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" })).buildingId!;
+    const lowHeat = world.buildings[lowHeatId]!;
+    lowHeat.load = OVERLOAD_THRESHOLD * 0.49;
+    expect(getDismantleDeduction(lowHeat)).toEqual({});
+    removeArea(world, { x: 10, y: 10, width: 1, height: 1 });
+    expect(world.stockpile.iron_plate).toBe(40); // Full 8 refund
+
+    // At 0.50 ratio on smelter (cost 8, repair 2): deduction = max(1, floor(2 * 0.5)) = 1
+    const highHeatId = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "smelter", direction: "N", recipeId: "iron_plate" })).buildingId!;
+    const highHeat = world.buildings[highHeatId]!;
+    highHeat.load = OVERLOAD_THRESHOLD * HIGH_HEAT_DISMANTLE_RATIO;
+    expect(getDismantleDeduction(highHeat)).toEqual({ iron_plate: 1 });
+    removeArea(world, { x: 10, y: 10, width: 1, height: 1 });
+    expect(world.stockpile.iron_plate).toBe(39); // Lost 1 maintenance fee
+
+    // Same fee on placeBuilding replacement (miner -> belt not allowed, belt -> smelter has cost 1, repair 1)
+    // Test with underground_belt (cost: 6 iron_plate, 2 iron_gear; repair: 1, 1) replaced with belt (cost: 1 iron_plate)
+    world.unlockedTechs.push("underground_belt");
+    world.stockpile = { iron_plate: 20, iron_gear: 10 };
+    const ugId = getSuccessResult(placeBuilding(world, { x: 12, y: 10, type: "underground_belt", direction: "E" })).buildingId!;
+    // stockpile: 14 iron_plate, 8 iron_gear
+    world.buildings[ugId]!.load = OVERLOAD_THRESHOLD * 0.6;
+    expect(getDismantleDeduction(world.buildings[ugId]!)).toEqual({ iron_plate: 1, iron_gear: 1 });
+    const repRes = getSuccessResult(placeBuilding(world, { x: 12, y: 10, type: "belt", direction: "E" }));
+    expect(repRes.changes).toEqual({ replacedBuildingId: ugId, replacedType: "underground_belt" });
+    // refund = { iron_plate: 6-1=5, iron_gear: 2-1=1 }, belt cost = { iron_plate: 1 } -> net iron_plate +4, iron_gear +1
+    expect(world.stockpile.iron_plate).toBe(18);
+    expect(world.stockpile.iron_gear).toBe(9);
+  });
+
+  it("exposes parameterized logistics helpers returning standard defaults", () => {
+    const p = getSuccessResult(placeBuilding(world, { x: 10, y: 10, type: "belt", direction: "E" }));
+    const b = world.buildings[p.buildingId!]!;
+    expect(getBeltMoveInterval(b)).toBe(10);
+    expect(getBeltCapacity(b)).toBe(3);
+    expect(getUndergroundRange(b)).toBe(4);
+    expect(getUndergroundTransitCapacity(b)).toBe(4);
+    expect(getUndergroundTransitTicks(b, 1)).toBe(10);
+    expect(getUndergroundTransitTicks(b, 4)).toBe(20);
   });
 });
 

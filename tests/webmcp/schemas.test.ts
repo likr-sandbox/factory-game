@@ -5,7 +5,10 @@ import {
   READ_TOOL_NAMES,
   MUTATE_TOOL_NAMES,
   TOOL_SCHEMAS,
+  buildActiveToolSchemas,
 } from "../../src/webmcp/schemas";
+import { createWorld } from "../../src/sim/world";
+import { TOOL_NODE_ORDER, manualUnlockToolNode } from "../../src/sim/agentPolicy";
 import {
   BUILDING_CATALOG,
   MATERIAL_CATALOG,
@@ -153,17 +156,21 @@ describe("Mutate Tool Schemas", () => {
     expect(properties.replace?.type).toBe("boolean");
   });
 
-  it("place_belt_line should require startX, startY, endX, endY and document in-place belt updates", () => {
+  it("place_belt_line should require startX, startY, endX, endY, support optional direction, and document in-place belt updates", () => {
     const schema = TOOL_SCHEMAS.place_belt_line;
     const props = schema.inputSchema as Record<string, unknown>;
+    const properties = props.properties as Record<string, Record<string, unknown>>;
     expect(props.required).toEqual(["startX", "startY", "endX", "endY"]);
+    expect(properties.direction?.enum).toEqual(["N", "E", "S", "W"]);
     expect(schema.description).toContain("in-place");
   });
 
-  it("remove_area should require x, y, width, height", () => {
+  it("remove_area should require x, y, width, height and document repair/thermal maintenance deductions", () => {
     const schema = TOOL_SCHEMAS.remove_area;
     const props = schema.inputSchema as Record<string, unknown>;
     expect(props.required).toEqual(["x", "y", "width", "height"]);
+    expect(schema.description).toContain("faulted");
+    expect(schema.description).toContain("high-heat");
   });
 
   it("set_recipe should require x, y, support filterMaterial anyOf (all materials + null), recipeId dynamic enum, and undergroundMode", () => {
@@ -254,5 +261,77 @@ describe("Schema additionalProperties constraint", () => {
       const props = schema.inputSchema as Record<string, unknown>;
       expect(props.additionalProperties).toBe(false);
     }
+  });
+});
+
+describe("buildActiveToolSchemas", () => {
+  it("returns 7 baseline tools with 7x7 inspect limit on fresh world and expands dynamically as nodes unlock", () => {
+    const world = createWorld(42);
+    world.researchPoints = 5000;
+    world.stockpile = {
+      iron_plate: 500,
+      copper_plate: 500,
+      iron_gear: 500,
+      copper_wire: 500,
+      steel_plate: 500,
+      circuit_board: 500,
+    };
+
+    const baseline = buildActiveToolSchemas(world);
+    expect(baseline.map((s) => s.name)).toEqual([
+      "get_factory_summary",
+      "inspect_region",
+      "list_recipes",
+      "place_building",
+      "remove_area",
+      "set_recipe",
+      "unlock_tech",
+    ]);
+    const inspectBase = baseline.find((s) => s.name === "inspect_region")!;
+    expect(inspectBase.description).toContain("7x7");
+
+    expect(manualUnlockToolNode(world, "tool_survey").success).toBe(true);
+    const afterSurvey = buildActiveToolSchemas(world);
+    expect(afterSurvey.map((s) => s.name)).toContain("find_resources");
+    expect(afterSurvey.find((s) => s.name === "inspect_region")!.description).toContain("11x11");
+
+    for (const nodeId of TOOL_NODE_ORDER) {
+      manualUnlockToolNode(world, nodeId);
+    }
+    const allUnlocked = buildActiveToolSchemas(world);
+    expect(allUnlocked).toHaveLength(13);
+    expect(allUnlocked.find((s) => s.name === "inspect_region")!.description).toContain("24x24");
+    expect(allUnlocked.find((s) => s.name === "remove_area")!.description).toContain("16x16");
+    expect(allUnlocked.find((s) => s.name === "batch_actions")!.description).toContain("32");
+
+    for (const schema of allUnlocked) {
+      expect(schema.description).not.toMatch(/[\u3040-\u309F\u30A0-\u30FF]/);
+    }
+  });
+
+  it("includes Wave 1 variantId and outputSplit schemas on place_building, place_belt_line, and set_recipe", () => {
+    const pbProps = (TOOL_SCHEMAS.place_building.inputSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    expect(pbProps.variantId?.enum).toEqual(
+      expect.arrayContaining([
+        "standard",
+        "strip_excavator",
+        "deep_bore",
+        "arc_smelter",
+        "recuperative_kiln",
+        "press_assembler",
+        "cleanroom_fab",
+        "express_belt",
+        "buffer_belt",
+        "steam_turbine",
+        "solar_array",
+      ])
+    );
+    expect(pbProps.outputSplit?.enum).toEqual(["balanced", "slag_right"]);
+
+    const pblProps = (TOOL_SCHEMAS.place_belt_line.inputSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    expect(pblProps.variantId?.enum).toEqual(["standard", "express_belt", "buffer_belt"]);
+
+    const srProps = (TOOL_SCHEMAS.set_recipe.inputSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
+    expect(srProps.outputSplit?.enum).toEqual(["balanced", "slag_right"]);
   });
 });

@@ -11,19 +11,33 @@ import type {
   BeltItem,
   UndergroundMode,
   SensorEvent,
+  BuildingUtilization,
+  OutputSplitMode,
 } from "./types";
 import { RECIPE_CATALOG } from "./catalog";
-import { HUB_ORIGIN } from "./world";
+import { getHubCenter } from "./world";
 import {
   collectSensorAlerts,
   OVERLOAD_THRESHOLD,
   isSensorProtected,
 } from "./reliability";
 import { calculatePowerGrid } from "./power";
-import { isRecipeUnlocked, getTechTreeStatus, getTutorialProgress } from "./progression";
+import { isRecipeUnlocked, getTechTreeStatus, getTutorialProgress, getHubEvolutionStage, type HubEvolutionStage } from "./progression";
 import { getActiveQuests } from "./quests";
 import { TICKS_PER_MINUTE } from "./constants";
 import { calculateSpm } from "./stats";
+import { getAgentCapabilities, type AgentCapabilities } from "./agentPolicy";
+import {
+  computeAggregateUtilization,
+  getBuildingUtilization,
+  type AggregateUtilization,
+} from "./utilization";
+import {
+  getBuildingFootprint,
+  getFootprintTiles,
+  isMinerDepleted,
+  isSteamTurbineLakeside,
+} from "./variants";
 
 // ============================================================================
 // Query Function Results
@@ -49,9 +63,11 @@ export interface FactorySummary {
   unlockedTechs: string[];
   completedQuests: string[];
   researchPoints: number;
+  hubEvolutionStage: HubEvolutionStage;
   techTree: ReturnType<typeof getTechTreeStatus>;
   tutorialProgress: ReturnType<typeof getTutorialProgress>;
   activeQuests: ReturnType<typeof getActiveQuests>;
+  agentCapabilities: AgentCapabilities;
 }
 
 export interface TileEntry {
@@ -62,6 +78,9 @@ export interface TileEntry {
   building?: {
     id: string;
     type: string;
+    variantId?: string;
+    origin?: { x: number; y: number };
+    footprint?: { w: number; h: number };
     direction: string;
     recipeId?: RecipeId;
     faulted: boolean;
@@ -77,7 +96,10 @@ export interface TileEntry {
     sensorProtected: boolean;
     filterMaterial?: MaterialId;
     undergroundMode?: UndergroundMode;
+    outputSplit?: OutputSplitMode;
     fuelTicksRemaining?: number;
+    lakeside?: boolean;
+    utilization?: BuildingUtilization;
   };
 }
 
@@ -128,27 +150,18 @@ export interface Metrics {
   alerts: Alert[];
   sensorEvents: SensorEvent[];
   researchPoints: number;
+  utilization?: AggregateUtilization;
 }
-
-// ============================================================================
-// Query Functions
-// ============================================================================
 
 const MAX_REGION_DIM = 24;
 
-/**
- * Get factory summary statistics
- */
 export function getFactorySummary(world: WorldState): FactorySummary {
   const buildings = Object.values(world.buildings);
   const activeCount = buildings.filter(b => b.type !== "hub" && !b.faulted).length;
   const faultedCount = buildings.filter(b => b.faulted).length;
   const depletedMinerCount = buildings
     .filter(b => b.type === "miner")
-    .filter(b => {
-      const tile = world.tiles[b.y]?.[b.x];
-      return tile?.deposit?.remaining === undefined || tile.deposit.remaining <= 0;
-    }).length;
+    .filter(b => isMinerDepleted(world, b)).length;
 
   // Calculate SPM from delivery history using pure calculateSpm function
   const summary = calculateSpm(world.deliveryHistory, world.tick);
@@ -176,9 +189,11 @@ export function getFactorySummary(world: WorldState): FactorySummary {
     unlockedTechs: [...world.unlockedTechs],
     completedQuests: [...world.completedQuests],
     researchPoints: world.researchPoints ?? 0,
+    hubEvolutionStage: getHubEvolutionStage(world),
     techTree: getTechTreeStatus(world),
     tutorialProgress: getTutorialProgress(world),
     activeQuests: getActiveQuests(world),
+    agentCapabilities: getAgentCapabilities(world),
   };
 }
 
@@ -241,9 +256,14 @@ export function inspectRegion(
         if (building) {
           const inputCount = Object.values(building.inputBuffer).reduce((sum, v) => sum + (v || 0), 0);
           const outputCount = Object.values(building.outputBuffer).reduce((sum, v) => sum + (v || 0), 0);
+          const fp = getBuildingFootprint(building.type, building.variantId);
+          const utilization = getBuildingUtilization(world, building);
           entry.building = {
             id: building.id,
             type: building.type,
+            variantId: building.variantId ?? "standard",
+            origin: { x: building.x, y: building.y },
+            footprint: { w: fp.width, h: fp.height },
             direction: building.direction,
             recipeId: building.recipeId,
             faulted: building.faulted,
@@ -261,9 +281,16 @@ export function inspectRegion(
             ...(building.undergroundMode !== undefined && {
               undergroundMode: building.undergroundMode,
             }),
+            ...(building.outputSplit !== undefined && {
+              outputSplit: building.outputSplit,
+            }),
             ...(building.fuelTicksRemaining !== undefined && {
               fuelTicksRemaining: building.fuelTicksRemaining,
             }),
+            ...(building.type === "coal_generator" && building.variantId === "steam_turbine" && {
+              lakeside: isSteamTurbineLakeside(world, building),
+            }),
+            ...(utilization !== undefined && { utilization }),
           };
         }
       }
@@ -284,6 +311,7 @@ export function findResources(
 ): ResourceInfo[] {
   const { material, onlyAvailable = true, limit } = params || {};
   const results: ResourceInfo[] = [];
+  const hc = getHubCenter(world);
 
   for (let y = 0; y < world.height; y++) {
     for (let x = 0; x < world.width; x++) {
@@ -294,8 +322,8 @@ export function findResources(
       if (material && deposit.material !== material) continue;
       if (onlyAvailable && deposit.remaining <= 0) continue;
 
-      const dx = x - world.hubOrigin.x;
-      const dy = y - world.hubOrigin.y;
+      const dx = x - hc.x;
+      const dy = y - hc.y;
       const distanceManhattan = Math.abs(dx) + Math.abs(dy);
       const distanceEuclidean = Math.sqrt(dx * dx + dy * dy);
 
@@ -414,8 +442,14 @@ export function getMetrics(
   // Depleted miners
   for (const building of Object.values(world.buildings)) {
     if (building.type === "miner") {
-      const tile = world.tiles[building.y]?.[building.x];
-      if (tile?.deposit && tile.deposit.remaining <= 0) {
+      const footprintTiles = getFootprintTiles(
+        building.x,
+        building.y,
+        building.type,
+        building.variantId
+      );
+      const hasDepositRecord = footprintTiles.some((ft) => Boolean(world.tiles[ft.y]?.[ft.x]?.deposit));
+      if (hasDepositRecord && isMinerDepleted(world, building)) {
         if (!sensorAlerts.some(sa => sa.buildingId === building.id && sa.alertType === "depleted")) {
           alerts.push({
             type: "depleted",
@@ -440,5 +474,6 @@ export function getMetrics(
     alerts,
     sensorEvents: [...(world.sensorEvents ?? [])],
     researchPoints: world.researchPoints ?? 0,
+    utilization: computeAggregateUtilization(world),
   };
 }

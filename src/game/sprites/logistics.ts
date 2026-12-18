@@ -396,7 +396,7 @@ export function drawBelt(
 }
 
 // ============================================================================
-// Splitter (64x64, 2 frames)
+// Splitter (64x64, 4 frames)
 // ============================================================================
 
 export function drawSplitter(
@@ -405,7 +405,7 @@ export function drawSplitter(
   frame: number,
   faulted: boolean
 ): void {
-  if (frame !== 0 && frame !== 1) {
+  if (frame !== 0 && frame !== 1 && frame !== 2 && frame !== 3) {
     throw new Error(`drawSplitter: invalid frame ${frame}`);
   }
   ctx.clearRect(0, 0, 64, 64);
@@ -425,15 +425,25 @@ export function drawSplitter(
   // Main SC2K plum-steel splitter housing
   drawIsoBox(ctx, CX, CY - 3, 20, 10, 13, bodyColors);
 
-  // Top roof distribution manifold & animated diverter gate
+  // Top roof distribution manifold & 4-frame animated diverter gate
   const roofZ = 16;
-  drawIsoChevron(ctx, CX, CY, dir, BELT_CHEVRON, roofZ, 0.08, 0.14, SC2K_PALETTE.outline);
+  drawIsoChevron(
+    ctx,
+    CX,
+    CY,
+    dir,
+    frame === 0 || frame === 2 ? BELT_CHEVRON : "#FFE394",
+    roofZ,
+    0.08,
+    0.14,
+    SC2K_PALETTE.outline
+  );
   drawIsoChevron(
     ctx,
     CX,
     CY,
     leftDirection(dir),
-    frame === 0 ? BELT_CHEVRON : SHADING_PALETTE.metalLight.hex,
+    frame === 0 || frame === 1 ? BELT_CHEVRON : SHADING_PALETTE.metalLight.hex,
     roofZ,
     0.1,
     0.1
@@ -443,15 +453,27 @@ export function drawSplitter(
     CX,
     CY,
     rightDirection(dir),
-    frame === 1 ? BELT_CHEVRON : SHADING_PALETTE.metalLight.hex,
+    frame === 2 || frame === 3 ? BELT_CHEVRON : SHADING_PALETTE.metalLight.hex,
     roofZ,
     0.1,
     0.1
   );
 
-  // Center rotary diverter cap
+  // Center rotary diverter gear turret (4-frame rotating gear teeth)
   const capColors = makeShadingColors(SHADING_PALETTE.metalLight.hex);
   drawIsoBox(ctx, CX, CY - roofZ, 6, 3, 3, capColors);
+
+  const gearCenter = { x: CX, y: CY - roofZ - 3 };
+  const angleOffset = frame * (Math.PI / 8);
+  for (let i = 0; i < 4; i++) {
+    const a = angleOffset + (i * Math.PI) / 2;
+    const tx = Math.round(gearCenter.x + Math.cos(a) * 5);
+    const ty = Math.round(gearCenter.y + Math.sin(a) * 2.5);
+    ctx.fillStyle = SC2K_PALETTE.outline;
+    ctx.fillRect(tx - 1, ty - 1, 3, 3);
+    ctx.fillStyle = i % 2 === 0 ? BELT_CHEVRON : SHADING_PALETTE.highlight.hex;
+    ctx.fillRect(tx, ty, 2, 2);
+  }
 
   // Status beacon
   const statusColor = faulted
@@ -467,7 +489,7 @@ export function drawSplitter(
 }
 
 // ============================================================================
-// Filter Splitter (64x64, 2 frames)
+// Filter Splitter (64x64, 4 frames)
 // ============================================================================
 
 export function drawFilterSplitter(
@@ -476,7 +498,7 @@ export function drawFilterSplitter(
   frame: number,
   faulted: boolean
 ): void {
-  if (frame !== 0 && frame !== 1) {
+  if (frame !== 0 && frame !== 1 && frame !== 2 && frame !== 3) {
     throw new Error(`drawFilterSplitter: invalid frame ${frame}`);
   }
   ctx.clearRect(0, 0, 64, 64);
@@ -501,16 +523,26 @@ export function drawFilterSplitter(
   const visorColors = makeShadingColors(SHADING_PALETTE.metalDark.hex);
   drawIsoBox(ctx, CX, CY - 17, 12, 6, 4, visorColors);
 
-  // 3-LED optical scanner strip on roof (frame animates active beam)
+  // 4-frame sweeping optical scanner strip on roof + rotating sorting gear teeth
   const roofZ = 21;
+  const activeStep = frame % 4;
   for (let i = -1; i <= 1; i++) {
-    const p = localToIso(CX, CY, dir, 0, i * 0.1, roofZ);
-    const active = (frame === 0 && i !== 1) || (frame === 1 && i !== -1);
+    const p = localToIso(CX, CY, dir, 0, i * 0.12, roofZ);
+    const active = activeStep === 3 ? true : i + 1 === activeStep;
     ctx.fillStyle = active
-      ? SHADING_PALETTE.statusGreen.hex
+      ? (activeStep === 3 ? "#7FD4FF" : SHADING_PALETTE.statusGreen.hex)
       : SHADING_PALETTE.metalDark.hex;
-    ctx.fillRect(p.x - 1, p.y - 1, 2, 2);
+    ctx.fillRect(Math.round(p.x) - 1, Math.round(p.y) - 1, 2, 2);
   }
+
+  // Rotating optical diverter gear pips around visor rim (4 frames)
+  const gearAngle = frame * (Math.PI / 4);
+  const gx = Math.round(CX + Math.cos(gearAngle) * 7);
+  const gy = Math.round(CY - 17 + Math.sin(gearAngle) * 3.5);
+  ctx.fillStyle = SC2K_PALETTE.outline;
+  ctx.fillRect(gx - 1, gy - 1, 3, 3);
+  ctx.fillStyle = BELT_CHEVRON;
+  ctx.fillRect(gx, gy, 2, 2);
 
   // Forward filter pass emblem
   drawIsoChevron(ctx, CX, CY, dir, BELT_CHEVRON, 17, 0.18, 0.12, SC2K_PALETTE.outline);

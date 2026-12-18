@@ -171,9 +171,9 @@ describe("mountWebMcpPanel", () => {
     const unsubscribe = mountWebMcpPanel(container as unknown as HTMLElement, handle as WebMcpHandle);
     const logList = container.children[0]!.children[1]!.children[2]!;
     expect(logList.children).toHaveLength(0);
-    await handle.invokeTool("get_metrics", {});
+    await handle.invokeTool("get_factory_summary", {});
     expect(logList.children).toHaveLength(1);
-    expect(logList.children[0]!.children[1]!.textContent).toBe("get_metrics");
+    expect(logList.children[0]!.children[1]!.textContent).toBe("get_factory_summary");
     expect(logList.children[0]!.children[2]!.textContent).toBe("成功");
     unsubscribe();
   });

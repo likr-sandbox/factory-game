@@ -1,8 +1,32 @@
 // Japanese bottom building palette dock with category dividers, icons, tooltips, and chip sub-tray
-import type { WorldState, BuildingType, RecipeId, MaterialId, UndergroundMode } from "../sim/types";
-import type { InputState } from "../game/input";
-import { BUILDING_CATALOG, RECIPE_CATALOG, MATERIAL_CATALOG, formatRecipeSpec } from "../sim/catalog";
+import type {
+  WorldState,
+  BuildingType,
+  BuildingVariantId,
+  OutputSplitMode,
+  RecipeId,
+  MaterialId,
+  UndergroundMode,
+} from "../sim/types";
+import {
+  getSelectedOutputSplit,
+  getSelectedVariant,
+  type InputState,
+} from "../game/input";
+import {
+  BUILDING_CATALOG,
+  RECIPE_CATALOG,
+  MATERIAL_CATALOG,
+  TECH_CATALOG,
+  formatRecipeSpec,
+} from "../sim/catalog";
 import { isBuildingUnlocked, isRecipeUnlocked } from "../sim/progression";
+import {
+  type BuildingVariantDef,
+  getBuildingVariants,
+  isVariantUnlocked,
+  supportsOutputSplit,
+} from "../sim/variants";
 import { createBuildingIconCanvas, createMaterialIconCanvas, getBuildingDisplayName } from "./iconHelpers";
 
 export interface PaletteBarOptions {
@@ -14,6 +38,8 @@ export interface PaletteBarOptions {
   onSelectRecipe?: (recipeId: RecipeId | null) => void;
   onSelectFilter?: (material: MaterialId | null) => void;
   onSelectUndergroundMode?: (mode: UndergroundMode | null) => void;
+  onSelectVariant?: (buildingType: Exclude<BuildingType, "hub">, variantId: BuildingVariantId) => void;
+  onSelectOutputSplit?: (mode: OutputSplitMode) => void;
   onFlipCorner?: () => void;
   onEyedropMode?: () => void;
   onToggleXRay?: () => void;
@@ -84,8 +110,7 @@ const COMPACT_MATERIAL_ABBR: Partial<Record<MaterialId, string>> = {
   copper_wire: "線",
 };
 
-function formatCompactBuildingCost(type: Exclude<BuildingType, "hub">): string {
-  const cost = BUILDING_CATALOG[type]?.cost ?? {};
+function formatCompactCostMap(cost: Partial<Record<MaterialId, number>>): string {
   const entries = Object.entries(cost).filter(([, amount]) => typeof amount === "number" && amount > 0);
   if (entries.length === 0) return "無料";
   return entries
@@ -97,6 +122,35 @@ function formatCompactBuildingCost(type: Exclude<BuildingType, "hub">): string {
       return `${abbr}${amount}`;
     })
     .join(" ");
+}
+
+function formatCompactBuildingCost(type: Exclude<BuildingType, "hub">): string {
+  return formatCompactCostMap(BUILDING_CATALOG[type]?.cost ?? {});
+}
+
+function formatVariantPowerShort(def: BuildingVariantDef): string {
+  if (def.id === "standard") {
+    return BUILDING_POWER_SHORT[def.buildingType as Exclude<BuildingType, "hub">] ?? "0kW";
+  }
+  if (def.id === "strip_excavator") return "45-90kW";
+  if (def.id === "express_belt") return "1kW · 600/分";
+  if (def.id === "buffer_belt") return "0kW · 容量6";
+  if (def.id === "long_bridge") return "3kW · 8マス";
+  if (def.id === "wide_radar") return "18kW · 5×5";
+  if (def.id === "refining_separator") return "35kW · 60/分";
+  if (def.powerSupplyLakesideKw !== undefined && def.powerSupplyInlandKw !== undefined) {
+    return `+${def.powerSupplyLakesideKw}/${def.powerSupplyInlandKw}kW`;
+  }
+  if (def.powerSupplyKw !== undefined) {
+    return `+${def.powerSupplyKw}kW`;
+  }
+  if (def.activePowerBasicKw !== undefined && def.activePowerAdvKw !== undefined) {
+    return `${def.activePowerBasicKw}-${def.activePowerAdvKw}kW`;
+  }
+  if (def.activePowerKw !== undefined) {
+    return `${def.activePowerKw}kW`;
+  }
+  return "0kW";
 }
 
 function blurIfPointerClick(btn: HTMLButtonElement, event?: unknown): void {
@@ -375,12 +429,100 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   });
   actionGroup.appendChild?.(xrayBtn);
 
-  // Anchored floating sub-tray for recipe / filter / undergroundMode chip selectors
+  // Anchored floating sub-tray for variant / outputSplit / recipe / filter / undergroundMode chip selectors
   const preselectBar = doc.createElement("div");
   preselectBar.className = "palette-preselect-bar";
   preselectBar.setAttribute?.("data-testid", "palette-preselect-bar");
   preselectBar.setAttribute?.("data-visible", "false");
   wrapper.appendChild?.(preselectBar);
+
+  // Variant chip row (Wave 1 categories with >1 variants)
+  const variantChipsEl = doc.createElement("div");
+  variantChipsEl.className = "preselect-chip-row palette-variant-chips";
+  variantChipsEl.setAttribute?.("data-testid", "palette-variant-chips");
+  if (variantChipsEl.style) {
+    variantChipsEl.style.display = "none";
+  }
+  preselectBar.appendChild?.(variantChipsEl);
+
+  const variantChipMap: Record<string, HTMLButtonElement> = {};
+  let lastVariantBuilding: Exclude<BuildingType, "hub"> | null = null;
+
+  function populatePreselectVariants(buildingType: Exclude<BuildingType, "hub">): void {
+    variantChipsEl.innerHTML = "";
+    for (const key of Object.keys(variantChipMap)) {
+      delete variantChipMap[key];
+    }
+    const variants = getBuildingVariants(buildingType);
+    for (const def of variants) {
+      const chip = doc.createElement("button") as HTMLButtonElement;
+      chip.type = "button";
+      chip.className = "preselect-chip palette-variant-chip";
+      chip.setAttribute?.("data-variant-id", def.id);
+      chip.setAttribute?.("data-building-type", buildingType);
+      chip.setAttribute?.("aria-pressed", "false");
+
+      const icon = createBuildingIconCanvas(doc, buildingType, "E", 32, def.id);
+      icon.className = "palette-variant-icon";
+      chip.appendChild?.(icon);
+
+      const textWrap = doc.createElement("span");
+      textWrap.className = "preselect-chip-text";
+
+      const labelEl = doc.createElement("span");
+      labelEl.className = "preselect-chip-name";
+      labelEl.textContent = def.width > 1 || def.height > 1 ? `${def.nameJa} (${def.width}×${def.height})` : def.nameJa;
+      textWrap.appendChild?.(labelEl);
+
+      const specEl = doc.createElement("span");
+      specEl.className = "preselect-chip-spec";
+      specEl.textContent = `${formatCompactCostMap(def.cost)} · ${formatVariantPowerShort(def)}`;
+      textWrap.appendChild?.(specEl);
+
+      chip.appendChild?.(textWrap);
+
+      chip.addEventListener?.("click", (e?: unknown) => {
+        blurIfPointerClick(chip, e);
+        if (chip.disabled) return;
+        options.onSelectVariant?.(buildingType, def.id);
+      });
+
+      variantChipsEl.appendChild?.(chip);
+      variantChipMap[def.id] = chip;
+    }
+    lastVariantBuilding = buildingType;
+  }
+
+  // Output split mode chips (for 2x2 crafters: arc_smelter / press_assembler)
+  const outputSplitChipsEl = doc.createElement("div");
+  outputSplitChipsEl.className = "preselect-chip-row palette-output-split-chips";
+  outputSplitChipsEl.setAttribute?.("data-testid", "palette-output-split-chips");
+  if (outputSplitChipsEl.style) {
+    outputSplitChipsEl.style.display = "none";
+  }
+  preselectBar.appendChild?.(outputSplitChipsEl);
+
+  const outputSplitChipMap: Record<OutputSplitMode, HTMLButtonElement> = {} as Record<
+    OutputSplitMode,
+    HTMLButtonElement
+  >;
+  for (const [mode, label] of [
+    ["balanced", "出力: 均等"],
+    ["slag_right", "出力: 右口スラグ"],
+  ] as const) {
+    const chip = doc.createElement("button") as HTMLButtonElement;
+    chip.type = "button";
+    chip.className = "preselect-chip palette-output-split-chip";
+    chip.setAttribute?.("data-output-split", mode);
+    chip.setAttribute?.("aria-pressed", mode === "balanced" ? "true" : "false");
+    chip.textContent = label;
+    chip.addEventListener?.("click", (e?: unknown) => {
+      blurIfPointerClick(chip, e);
+      options.onSelectOutputSplit?.(mode);
+    });
+    outputSplitChipsEl.appendChild?.(chip);
+    outputSplitChipMap[mode] = chip;
+  }
 
   // Recipe chip row (smelter / assembler)
   const recipeChipsEl = doc.createElement("div");
@@ -634,13 +776,65 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
     // Sync anchored pre-selection chip tray
     const isPlace = inputState.mode === "place";
     const selected = inputState.selectedBuilding;
+    const variantsForSelected = selected ? getBuildingVariants(selected) : [];
+    const showVariants = isPlace && selected !== null && variantsForSelected.length > 1;
+    const rawSelectedVariant = selected ? getSelectedVariant(inputState, selected) : "standard";
+    const activeVariant: BuildingVariantId =
+      selected && isVariantUnlocked(world, selected, rawSelectedVariant)
+        ? rawSelectedVariant
+        : "standard";
+    const showOutputSplit =
+      isPlace && selected !== null && supportsOutputSplit({ type: selected, variantId: activeVariant });
     const showRecipe = isPlace && (selected === "smelter" || selected === "assembler");
     const showFilter = isPlace && selected === "filter_splitter";
     const showUnderground = isPlace && selected === "underground_belt";
-    const showPreselect = showRecipe || showFilter || showUnderground;
+    const showPreselect = showVariants || showOutputSplit || showRecipe || showFilter || showUnderground;
 
     preselectBar.classList?.toggle?.("visible", showPreselect);
     preselectBar.setAttribute?.("data-visible", showPreselect ? "true" : "false");
+
+    if (showVariants && selected) {
+      if (lastVariantBuilding !== selected) {
+        populatePreselectVariants(selected);
+      }
+      for (const def of variantsForSelected) {
+        const chip = variantChipMap[def.id];
+        if (!chip) continue;
+        const unlocked = isVariantUnlocked(world, selected, def.id);
+        const isActive = unlocked && def.id === activeVariant;
+        chip.disabled = !unlocked;
+        chip.classList?.toggle?.("locked", !unlocked);
+        chip.setAttribute?.("data-locked", unlocked ? "false" : "true");
+        chip.setAttribute?.("aria-disabled", unlocked ? "false" : "true");
+        chip.classList?.toggle?.("active", isActive);
+        chip.setAttribute?.("aria-pressed", isActive ? "true" : "false");
+        if (!unlocked && def.requiredTech) {
+          const reqTechName = TECH_CATALOG[def.requiredTech]?.nameJa ?? def.requiredTech;
+          chip.title = `${def.nameJa} - 要研究: ${reqTechName} (${def.descriptionJa})`;
+        } else {
+          chip.title = `${def.nameJa} - ${def.descriptionJa}`;
+        }
+      }
+      if (variantChipsEl.style) {
+        variantChipsEl.style.display = "";
+      }
+    } else if (variantChipsEl.style) {
+      variantChipsEl.style.display = "none";
+    }
+
+    if (showOutputSplit) {
+      const activeSplit = getSelectedOutputSplit(inputState);
+      for (const [modeKey, chip] of Object.entries(outputSplitChipMap)) {
+        const isActive = modeKey === activeSplit;
+        chip.classList?.toggle?.("active", isActive);
+        chip.setAttribute?.("aria-pressed", isActive ? "true" : "false");
+      }
+      if (outputSplitChipsEl.style) {
+        outputSplitChipsEl.style.display = "";
+      }
+    } else if (outputSplitChipsEl.style) {
+      outputSplitChipsEl.style.display = "none";
+    }
 
     if (showRecipe && (selected === "smelter" || selected === "assembler")) {
       if (lastRecipeBuilding !== selected) {

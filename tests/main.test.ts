@@ -107,6 +107,7 @@ import {
   initGame,
   getWebMcpHandle,
   formatActionErrorJa,
+  computeWebMcpHighlightBounds,
   AUTOSAVE_STORAGE_KEY,
   BEST_SPM_STORAGE_KEY,
   saveWorldToStorage,
@@ -556,7 +557,7 @@ describe("initGame", () => {
     }
   });
 
-  it("should register all 13 WebMCP tools when doc.modelContext is provided", () => {
+  it("should register baseline 7 WebMCP tools when doc.modelContext is provided", () => {
     const modelContext = {
       registerTool: vi.fn(),
     };
@@ -611,10 +612,10 @@ describe("initGame", () => {
       const handle = getWebMcpHandle();
       expect(handle).toBeTruthy();
       expect(handle?.detected).toBe(true);
-      expect(handle?.registeredTools.length).toBe(13);
+      expect(handle?.registeredTools.length).toBe(7);
       
-      // Verify registerTool was called 13 times (once per tool)
-      expect(modelContext.registerTool).toHaveBeenCalledTimes(13);
+      // Verify registerTool was called 7 times (once per baseline tool)
+      expect(modelContext.registerTool).toHaveBeenCalledTimes(7);
     } finally {
       globalThis.requestAnimationFrame = originalRAF;
     }
@@ -841,6 +842,9 @@ describe("formatActionErrorJa", () => {
     expect(formatActionErrorJa("INSUFFICIENT_RESOURCES")).toBe("資材備蓄が不足しています");
     expect(formatActionErrorJa("DELIVERY_GATE_NOT_MET")).toBe("必要な納品条件を満たしていません");
     expect(formatActionErrorJa("INVALID_STATE")).toBe("現在の状態では操作できません");
+    expect(formatActionErrorJa("TOOL_LOCKED")).toBe("AIツールノードが未解放です");
+    expect(formatActionErrorJa("VARIANT_LOCKED")).toBe("この設備バリアントは未解放です");
+    expect(formatActionErrorJa("INSUFFICIENT_AP")).toBe("AIの行動ポイント(AP)が不足しています");
   });
 });
 
@@ -1645,6 +1649,15 @@ describe("Phase 0 main.ts P0 regressions", () => {
     await handle.invokeTool("place_building", { x: 10, y: 12, type: "belt", direction: "E" });
     expect(highlightSpy).toHaveBeenLastCalledWith(10, 12, 1, 1);
 
+    // Manually unlock tool_belt_line and tool_batch_small via HUD AI tool tab
+    capturedWorld!.researchPoints = 500;
+    capturedWorld!.stockpile = { iron_plate: 200, iron_gear: 100, copper_wire: 100 };
+    hudEl.querySelector(".speed-btn")!.dispatchEvent("click");
+    paletteEl.querySelector(".palette-inspect-btn")!.dispatchEvent("click");
+    hudEl.querySelector('[data-tool-node-id="tool_belt_line"]')!.dispatchEvent("click");
+    hudEl.querySelector('[data-tool-node-id="tool_batch_small"]')!.dispatchEvent("click");
+    expect(capturedWorld!.agentPolicy?.unlockedToolNodes).toEqual(["tool_belt_line", "tool_batch_small"]);
+
     await handle.invokeTool("place_belt_line", { startX: 15, startY: 14, endX: 12, endY: 16 });
     expect(highlightSpy).toHaveBeenLastCalledWith(12, 14, 4, 3);
 
@@ -2196,5 +2209,88 @@ describe("Phase 5 persistence, autosave, import/export, and best SPM", () => {
         delete (globalThis as { window?: unknown }).window;
       }
     }
+  });
+
+  it("wires Wave 1 variant/outputSplit selectors in paletteBar & inspector and computes 2x2 highlight bounds", () => {
+    globalThis.requestAnimationFrame = vi.fn(() => 1) as unknown as typeof globalThis.requestAnimationFrame;
+    globalThis.performance = { now: vi.fn().mockReturnValue(0) } as unknown as typeof globalThis.performance;
+
+    let capturedWorld: WorldState | null = null;
+    let capturedInputState: InputState | null = null;
+    const origSetContext = FactoryScene.prototype.setContext;
+    vi.spyOn(FactoryScene.prototype, "setContext").mockImplementation(function (
+      this: FactoryScene,
+      world: WorldState,
+      inputState: InputState
+    ) {
+      capturedWorld = world;
+      capturedInputState = inputState;
+      return origSetContext.call(this, world, inputState);
+    });
+    vi.spyOn(FactoryScene.prototype, "syncWorld").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "renderTerrainTilemap").mockImplementation(() => {});
+    vi.spyOn(FactoryScene.prototype, "centerCameraOnHub").mockImplementation(() => {});
+
+    const doc = new SaveMockDocument();
+    initGame(doc as unknown as Document);
+
+    const paletteEl = doc.containers["palette-container"]!;
+    const hudEl = doc.containers["hud-container"]!;
+    const inspectorContainer = paletteEl.children.find((c) => c.id === "inspector-container")!;
+    const inspectorPanel = inspectorContainer.children[0]!;
+
+    capturedWorld!.unlockedTechs.push("heavy_industry");
+    capturedWorld!.stockpile = { iron_plate: 200, iron_gear: 100, copper_wire: 100 };
+
+    // Select smelter -> click arc_smelter variant chip -> click outputSplit chip
+    const smelterBtn = paletteEl.querySelectorAll("button").find((b) => b.getAttribute("data-building") === "smelter")!;
+    smelterBtn.dispatchEvent("click");
+    const arcChip = paletteEl.querySelectorAll("button").find((b) => b.getAttribute("data-variant-id") === "arc_smelter")!;
+    arcChip.dispatchEvent("click");
+    expect(capturedInputState!.selectedVariant?.smelter).toBe("arc_smelter");
+
+    const slagRightPaletteChip = paletteEl.querySelectorAll("button").find((b) => b.getAttribute("data-output-split") === "slag_right")!;
+    slagRightPaletteChip.dispatchEvent("click");
+    expect(capturedInputState!.selectedOutputSplit).toBe("slag_right");
+
+    // Place 2x2 arc_smelter & update outputSplit via inspector
+    for (let y = 10; y <= 11; y++) {
+      for (let x = 10; x <= 11; x++) {
+        capturedWorld!.tiles[y]![x]!.terrain = "grass";
+        capturedWorld!.tiles[y]![x]!.deposit = null;
+      }
+    }
+    const res = placeBuilding(capturedWorld!, {
+      x: 10,
+      y: 10,
+      type: "smelter",
+      variantId: "arc_smelter",
+      direction: "E",
+      recipeId: "iron_plate",
+      outputSplit: "slag_right",
+    });
+    expect(res.success).toBe(true);
+    capturedInputState!.inspectedCoord = { x: 11, y: 11 };
+    paletteEl.querySelector(".palette-inspect-btn")!.dispatchEvent("click");
+
+    const balancedInspectorBtn = inspectorPanel.querySelectorAll("button").find((b) => b.getAttribute("data-output-split") === "balanced")!;
+    balancedInspectorBtn.dispatchEvent("click");
+    expect(capturedWorld!.buildings[capturedWorld!.tiles[10]![10]!.buildingId!]!.outputSplit).toBe("balanced");
+
+    // Reset clears selectedVariant and selectedOutputSplit
+    hudEl.querySelector(".random-btn")!.dispatchEvent("click");
+    hudEl.querySelector(".seed-confirm-btn")!.dispatchEvent("click");
+    expect(capturedInputState!.selectedVariant).toEqual({});
+    expect(capturedInputState!.selectedOutputSplit).toBe("balanced");
+
+    // 2x2 highlight bounds
+    expect(
+      computeWebMcpHighlightBounds("place_building", {
+        x: 12,
+        y: 14,
+        type: "smelter",
+        variantId: "arc_smelter",
+      })
+    ).toEqual({ x: 12, y: 14, width: 2, height: 2 });
   });
 });

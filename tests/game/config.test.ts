@@ -193,8 +193,10 @@ describe("FactoryScene.syncWorld sprite tracking", () => {
     scene.syncWorld(worldWithItems);
     // Verify 3 item sprites were created (b1 has 1 item, b2 has 2 items)
     // This confirms itemIndex resets per building (not a global counter)
-    const itemSpriteCalls = spriteCreateCalls.filter((call) => call.texture.startsWith("item_"));
+    const itemSpriteCalls = spriteCreateCalls.filter((call) => call.texture.startsWith("item_") && call.texture !== "item_shadow");
     expect(itemSpriteCalls.length).toBe(3);
+    const itemShadowCalls = spriteCreateCalls.filter((call) => call.texture === "item_shadow");
+    expect(itemShadowCalls.length).toBe(3);
     
     // Track destroys during first sync (building sprites + item sprites)
     const destroysAfterFirstSync = destroyCount.value;

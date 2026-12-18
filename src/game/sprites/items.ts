@@ -34,10 +34,10 @@ function makeShadedPalette(
 ): Record<string, string> {
   return {
     O: SC2K_PALETTE.outline,
-    H: shadeHex(baseHex, 1.3),
-    T: shadeHex(baseHex, SC2K_PALETTE.sunTopFactor),
+    H: shadeHex(baseHex, 1.42),
+    T: shadeHex(baseHex, 1.15),
     B: shadeHex(baseHex, SC2K_PALETTE.sunWestFactor),
-    D: shadeHex(baseHex, SC2K_PALETTE.shadeEastFactor),
+    D: shadeHex(baseHex, 0.65),
     ...extra,
   };
 }
@@ -327,7 +327,7 @@ export function drawItemSprite(ctx: CanvasRenderingContext2D, material: Material
       drawPixelGrid(
         ctx,
         COAL_GRID,
-        makeShadedPalette(baseHex, { H: "#737A88", T: "#4A505C", B: "#363A44", D: "#262930" })
+        makeShadedPalette(baseHex, { H: "#858E9E", T: "#4D5462", B: "#363A44", D: "#22252C" })
       );
       break;
     case "silica_sand":
@@ -357,7 +357,7 @@ export function drawItemSprite(ctx: CanvasRenderingContext2D, material: Material
       drawPixelGrid(
         ctx,
         COPPER_WIRE_GRID,
-        makeShadedPalette(baseHex, { H: "#E6A05E" })
+        makeShadedPalette(baseHex, { H: "#F5B87A" })
       );
       break;
     case "silicon_wafer":
@@ -384,10 +384,10 @@ export function drawItemSprite(ctx: CanvasRenderingContext2D, material: Material
         MICROCHIP_GRID,
         {
           O: SC2K_PALETTE.outline,
-          H: "#6C7484",
-          T: "#383E4A",
+          H: "#8994A8",
+          T: "#3C4352",
           B: "#2B303A",
-          D: "#22262E",
+          D: "#1E222A",
           G: baseHex,
           A: UI_PALETTE.fault.hex,
         }

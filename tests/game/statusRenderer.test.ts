@@ -2,6 +2,9 @@ import { describe, it, expect, vi } from "vitest";
 import type { BuildingState, WorldState, MaterialId, BeltItem, Tile, ResourceDeposit } from "../../src/sim/types";
 import {
   computeBuildingAnimFrame,
+  getBuildingFrameCount,
+  isBuildingActivelyOperating,
+  advanceVisualAnimPhases,
   computeBeltItemPosition,
   computeUndergroundEntryItemPosition,
   computeUndergroundDivePosition,
@@ -15,8 +18,12 @@ import {
   syncItemShadow,
   isTallBuilding,
   getBuildingDisplayAlpha,
+  getRecipeCoreGlowColor,
+  getBuildingHeatTint,
+  renderRecipeCoreGlows,
   ParticlePool,
   DEFAULT_MAX_PARTICLES,
+  MAX_BELT_VISUAL_STEP_TICKS,
   TILE_SIZE,
   BLOCKED_TICKS_THRESHOLD,
   HIGH_LOAD_WARNING_RATIO,
@@ -30,13 +37,16 @@ import {
   type DepletedOverlayMap,
   type StatusOverlayMap,
   type ItemShadowMap,
+  type VisualAnimPhaseMap,
 } from "../../src/game/statusRenderer";
+import { ITEM_SHADOW_TEXTURE_KEY } from "../../src/game/textures";
 import { tileToScreen, directionToIsoDelta, STATUS_DEPTH, getHubDepth } from "../../src/game/iso";
-import { findUndergroundPairs } from "../../src/sim/reliability";
-import { OVERLOAD_THRESHOLD } from "../../src/sim/reliability";
+import { MAX_OUTPUT_BUFFER } from "../../src/sim/catalog";
+import { findUndergroundPairs, OVERLOAD_THRESHOLD, SENSOR_MIN_POWER_RATIO } from "../../src/sim/reliability";
 import { SHADING_PALETTE } from "../../src/game/palette";
 import type { GameObjects } from "phaser";
 type Graphics = GameObjects.Graphics;
+type Sprite = GameObjects.Sprite;
 
 // Test Helpers
 let graphicsCallCount = 0;
@@ -48,6 +58,25 @@ function createMockGraphics(): Graphics {
 
 function resetGraphicsCounter() { graphicsCallCount = 0; }
 function getGraphicsCallCount() { return graphicsCallCount; }
+
+let spriteCallCount = 0;
+function createMockSprite(x = 0, y = 0, textureKey = ITEM_SHADOW_TEXTURE_KEY): Sprite {
+  spriteCallCount++;
+  return {
+    x,
+    y,
+    texture: { key: textureKey },
+    setOrigin: vi.fn().mockReturnThis(),
+    setPosition: vi.fn().mockReturnThis(),
+    setTexture: vi.fn().mockReturnThis(),
+    setScale: vi.fn().mockReturnThis(),
+    setDepth: vi.fn().mockReturnThis(),
+    setAlpha: vi.fn().mockReturnThis(),
+    destroy: vi.fn(),
+  } as unknown as Sprite;
+}
+function resetSpriteCounter() { spriteCallCount = 0; }
+function getSpriteCallCount() { return spriteCallCount; }
 
 function createBuilding(overrides: Partial<BuildingState> = {}): BuildingState {
   return { id: "test_1", type: "belt", x: 10, y: 10, direction: "E", recipeId: undefined, filterMaterial: undefined, inputBuffer: {}, outputBuffer: {}, beltItems: [], craftProgress: 0, roundRobinIndex: 0, faulted: false, load: 0, idleTicks: 0, blockedTicks: 0, ...overrides };
@@ -74,26 +103,108 @@ describe("computeBuildingAnimFrame", () => {
     expect(computeBuildingAnimFrame(b, createTestWorld(10, null, null, null))).toBe(0);
   });
 
-  it("should return 0 for miner on no/depleted deposit", () => {
-    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 5, y: 5 }), createTestWorld(100, null, null, null))).toBe(0);
-    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 5, y: 5 }), createTestWorld(100, 5, 5, { material: "iron_ore", remaining: 0, initialAmount: 1000 }))).toBe(0);
+  it("should return 0 for miner on no/depleted deposit, full output, or blockedTicks > 0, and retain 25% floor when unpowered", () => {
+    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 5, y: 5 }), createTestWorld(105, null, null, null))).toBe(0);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 5, y: 5 }), createTestWorld(105, 5, 5, { material: "iron_ore", remaining: 0, initialAmount: 1000 }))).toBe(0);
+    expect(
+      computeBuildingAnimFrame(
+        createBuilding({ type: "miner", x: 5, y: 5, outputBuffer: { iron_ore: MAX_OUTPUT_BUFFER } }),
+        createTestWorld(105, 5, 5, { material: "iron_ore", remaining: 100, initialAmount: 1000 })
+      )
+    ).toBe(0);
+    expect(
+      computeBuildingAnimFrame(
+        createBuilding({ type: "miner", x: 5, y: 5, blockedTicks: 1 }),
+        createTestWorld(105, 5, 5, { material: "iron_ore", remaining: 100, initialAmount: 1000 })
+      )
+    ).toBe(0);
+
+    // Miners retain 25% floor even at powerRatio === 0
+    const unpoweredWorld = createTestWorld(105, 5, 5, { material: "iron_ore", remaining: 100, initialAmount: 1000 });
+    unpoweredWorld.power = { supplyKw: 0, demandKw: 10, powerRatio: 0, generatorCount: 0, activeGeneratorCount: 0 };
+    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 5, y: 5 }), unpoweredWorld)).toBe(1);
   });
 
   it("should animate miner on active deposit with correct tile indexing (y then x) for non-squared coords", () => {
     expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 3, y: 7 }), createTestWorld(100, 3, 7, { material: "copper_ore", remaining: 100, initialAmount: 500 }))).toBe(0);
-    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 15, y: 2 }), createTestWorld(100, 15, 2, { material: "coal", remaining: 200, initialAmount: 800 }))).toBe(0);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "miner", x: 15, y: 2 }), createTestWorld(105, 15, 2, { material: "coal", remaining: 200, initialAmount: 800 }))).toBe(1);
   });
 
-  it("should animate smelter/assembler only when crafting or has input", () => {
-    expect(computeBuildingAnimFrame(createBuilding({ type: "smelter", craftProgress: 0, inputBuffer: {} }), createTestWorld(100, null, null, null))).toBe(0);
-    expect(computeBuildingAnimFrame(createBuilding({ type: "smelter", craftProgress: 30 }), createTestWorld(100, null, null, null))).toBe(0);
-    expect(computeBuildingAnimFrame(createBuilding({ type: "smelter", inputBuffer: { iron_ore: 5 } }), createTestWorld(105, null, null, null))).toBe(1);
+  it("should animate smelter/assembler only when powered, recipe valid, inputs present, and output not full/blocked", () => {
+    const activeSmelter = createBuilding({
+      type: "smelter",
+      recipeId: "iron_plate",
+      inputBuffer: { iron_ore: 2 },
+    });
+    expect(computeBuildingAnimFrame(activeSmelter, createTestWorld(105, null, null, null))).toBe(1);
+
+    // Missing recipe
+    expect(
+      computeBuildingAnimFrame(
+        createBuilding({ type: "smelter", inputBuffer: { iron_ore: 5 } }),
+        createTestWorld(105, null, null, null)
+      )
+    ).toBe(0);
+
+    // Missing or insufficient recipe inputs (even if craftProgress > 0)
+    expect(
+      computeBuildingAnimFrame(
+        createBuilding({ type: "smelter", recipeId: "iron_plate", craftProgress: 30, inputBuffer: { iron_ore: 1 } }),
+        createTestWorld(105, null, null, null)
+      )
+    ).toBe(0);
+
+    // Output full / blocked
+    expect(
+      computeBuildingAnimFrame(
+        createBuilding({ type: "smelter", recipeId: "iron_plate", inputBuffer: { iron_ore: 5 }, outputBuffer: { iron_plate: MAX_OUTPUT_BUFFER } }),
+        createTestWorld(105, null, null, null)
+      )
+    ).toBe(0);
+    expect(
+      computeBuildingAnimFrame(
+        createBuilding({ type: "assembler", recipeId: "copper_wire", inputBuffer: { copper_plate: 2 }, outputBuffer: { copper_wire: MAX_OUTPUT_BUFFER - 1 } }),
+        createTestWorld(105, null, null, null)
+      )
+    ).toBe(0);
+    expect(
+      computeBuildingAnimFrame(
+        createBuilding({ type: "smelter", recipeId: "iron_plate", inputBuffer: { iron_ore: 5 }, blockedTicks: 3 }),
+        createTestWorld(105, null, null, null)
+      )
+    ).toBe(0);
+
+    // Unpowered (powerRatio <= 0)
+    const zeroPowerWorld = createTestWorld(105, null, null, null);
+    zeroPowerWorld.power = { supplyKw: 0, demandKw: 20, powerRatio: 0, generatorCount: 0, activeGeneratorCount: 0 };
+    expect(computeBuildingAnimFrame(activeSmelter, zeroPowerWorld)).toBe(0);
   });
 
-  it("should animate recycler/sensor/hub with tick-based frame and coal_generator only when fueled", () => {
-    expect(computeBuildingAnimFrame(createBuilding({ type: "recycler" }), createTestWorld(5, null, null, null))).toBe(1);
-    expect(computeBuildingAnimFrame(createBuilding({ type: "sensor" }), createTestWorld(5, null, null, null))).toBe(1);
+  it("should gate recycler/sensor/coal_generator accurately and keep passive logistics + hub active", () => {
+    // Passive logistics & hub animate when not faulted
+    expect(computeBuildingAnimFrame(createBuilding({ type: "underground_belt" }), createTestWorld(5, null, null, null))).toBe(1);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "splitter" }), createTestWorld(5, null, null, null))).toBe(1);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "filter_splitter" }), createTestWorld(5, null, null, null))).toBe(1);
     expect(computeBuildingAnimFrame(createBuilding({ type: "hub" }), createTestWorld(5, null, null, null))).toBe(1);
+
+    // Recycler requires slag >= 1, powerRatio > 0, and output space
+    expect(computeBuildingAnimFrame(createBuilding({ type: "recycler" }), createTestWorld(5, null, null, null))).toBe(0);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "recycler", inputBuffer: { slag: 1 } }), createTestWorld(5, null, null, null))).toBe(1);
+    expect(
+      computeBuildingAnimFrame(
+        createBuilding({ type: "recycler", inputBuffer: { slag: 1 }, outputBuffer: { silica_sand: MAX_OUTPUT_BUFFER } }),
+        createTestWorld(5, null, null, null)
+      )
+    ).toBe(0);
+
+    // Sensor requires powerRatio >= SENSOR_MIN_POWER_RATIO (0.5)
+    expect(computeBuildingAnimFrame(createBuilding({ type: "sensor" }), createTestWorld(5, null, null, null))).toBe(1);
+    const lowPowerWorld = createTestWorld(5, null, null, null);
+    lowPowerWorld.power = { supplyKw: 40, demandKw: 100, powerRatio: SENSOR_MIN_POWER_RATIO - 0.05, generatorCount: 0, activeGeneratorCount: 0 };
+    expect(computeBuildingAnimFrame(createBuilding({ type: "sensor" }), lowPowerWorld)).toBe(0);
+    expect(computeBuildingAnimFrame(createBuilding({ type: "recycler", inputBuffer: { slag: 1 } }), lowPowerWorld)).toBe(1);
+
+    // Coal generator animates only when fuelTicksRemaining > 0
     expect(computeBuildingAnimFrame(createBuilding({ type: "coal_generator", fuelTicksRemaining: 0 }), createTestWorld(5, null, null, null))).toBe(0);
     expect(computeBuildingAnimFrame(createBuilding({ type: "coal_generator", fuelTicksRemaining: 120 }), createTestWorld(5, null, null, null))).toBe(1);
   });
@@ -605,26 +716,34 @@ describe("syncBuildingStatusOverlay", () => {
 });
 
 describe("syncItemShadow", () => {
-  it("should set shadow.x/y, depth, and draw elliptical shadow at local (0, 0)", () => {
-    const createG = () => createMockGraphics();
+  it("should create pooled item_shadow sprite at (x, y + 3) with scale, depth, and alpha", () => {
+    const createS = vi.fn((x: number, y: number, tex: string) => createMockSprite(x, y, tex));
     const map: ItemShadowMap = new Map();
-    syncItemShadow(createG, map, "b1_item_0", 150, 200, 0.58, 5);
-    const s = map.get("b1_item_0"); expect(s).toBeDefined();
-    expect(s?.fillEllipse).toHaveBeenCalled(); expect(s?.setDepth).toHaveBeenCalledWith(5);
+    syncItemShadow(createS, map, "b1_item_0", 150, 200, 0.75, 5);
+    expect(createS).toHaveBeenCalledWith(150, 203, ITEM_SHADOW_TEXTURE_KEY);
+    const s = map.get("b1_item_0");
+    expect(s).toBeDefined();
+    expect(s?.setOrigin).toHaveBeenCalledWith(0.5, 0.5);
+    expect(s?.setScale).toHaveBeenCalledWith(0.75);
+    expect(s?.setDepth).toHaveBeenCalledWith(5);
+    expect(s?.setAlpha).toHaveBeenCalledWith(expect.closeTo(0.38, 5));
   });
 
-  it("should follow key convention ${building.id}_item_${index} and reuse, scaling alpha by 0.38 * alpha", () => {
-    resetGraphicsCounter();
-    const createG = () => createMockGraphics();
+  it("should reuse existing sprite without re-creating or calling setTexture redundantly, scaling alpha by 0.38 * alpha", () => {
+    resetSpriteCounter();
+    const createS = (x: number, y: number, tex: string) => createMockSprite(x, y, tex);
     const map: ItemShadowMap = new Map();
-    syncItemShadow(createG, map, "tb_123_item_5", 150, 200, 0.58, 0, 0.5);
+    syncItemShadow(createS, map, "tb_123_item_5", 150, 200, 0.58, 0, 0.5);
     expect(map.has("tb_123_item_5")).toBe(true);
     const s = map.get("tb_123_item_5")!;
-    expect(s.fillStyle).toHaveBeenCalledWith(expect.any(Number), expect.closeTo(0.19, 5));
-    const count1 = getGraphicsCallCount();
-    syncItemShadow(createG, map, "tb_123_item_5", 180, 220, 0.58, 0);
+    expect(s.setAlpha).toHaveBeenCalledWith(expect.closeTo(0.19, 5));
+    const count1 = getSpriteCallCount();
+    syncItemShadow(createS, map, "tb_123_item_5", 180, 220, 0.58, 2);
     expect(map.size).toBe(1);
-    expect(getGraphicsCallCount()).toBe(count1);
+    expect(getSpriteCallCount()).toBe(count1);
+    expect(s.setPosition).toHaveBeenCalledWith(180, 223);
+    expect(s.setDepth).toHaveBeenCalledWith(2);
+    expect(s.setTexture).not.toHaveBeenCalled();
   });
 });
 
@@ -715,9 +834,440 @@ describe("ParticlePool cap, cleanup & hub sparkle depth", () => {
     pool.update(6);
     expect(pool.getActiveCount()).toBe(0);
   });
+
+  it("emits smoke/steam across 2x and 4x multi-tick interval crossings without skipping and stops when stalled/paused/faulted", () => {
+    const pool = new ParticlePool(() => createMockGraphics());
+    const smelter = createBuilding({
+      id: "sm1",
+      type: "smelter",
+      x: 0,
+      y: 0,
+      recipeId: "iron_plate",
+      inputBuffer: { iron_ore: 4 },
+    });
+    const coalGen = createBuilding({
+      id: "cg1",
+      type: "coal_generator",
+      x: 0,
+      y: 0,
+      fuelTicksRemaining: 100,
+    });
+    const world = createTestWorld(10, null, null, null);
+    world.buildings = { sm1: smelter, cg1: coalGen };
+
+    // Initial tick=9 (does not hit 10 or 12)
+    world.tick = 9;
+    pool.emitForWorld(world);
+    expect(pool.getActiveCount()).toBe(0);
+
+    // 2x speed jump: 9 -> 11 crosses interval 10 for coal_generator (2 steam particles), not 12 for smelter
+    world.tick = 11;
+    pool.emitForWorld(world);
+    expect(pool.getActiveCount()).toBe(2);
+
+    // 4x speed jump: 11 -> 15 crosses interval 12 for smelter (+1 smoke particle)
+    world.tick = 15;
+    pool.emitForWorld(world);
+    expect(pool.getActiveCount()).toBe(3);
+
+    // Paused (same tick): emits nothing
+    pool.emitForWorld(world);
+    expect(pool.getActiveCount()).toBe(3);
+
+    // Non-crossing 4x jump: 15 -> 19 does not cross 20 or 24
+    world.tick = 19;
+    pool.emitForWorld(world);
+    expect(pool.getActiveCount()).toBe(3);
+
+    // Stalled / unpowered / faulted machines emit nothing even when crossing intervals 20 and 24
+    pool.reset();
+    world.tick = 19;
+    pool.emitForWorld(world);
+    smelter.inputBuffer = { iron_ore: 0 }; // starved
+    coalGen.fuelTicksRemaining = 0; // out of fuel
+    world.tick = 25; // crosses 20 (coal_generator) and 24 (smelter)
+    pool.emitForWorld(world);
+    expect(pool.getActiveCount()).toBe(0);
+
+    // Unpowered smelter does not emit smoke
+    smelter.inputBuffer = { iron_ore: 4 };
+    world.power = { supplyKw: 0, demandKw: 20, powerRatio: 0, generatorCount: 0, activeGeneratorCount: 0 };
+    world.tick = 36;
+    pool.emitForWorld(world);
+    expect(pool.getActiveCount()).toBe(0);
+
+    // Helper sanity check
+    expect(isBuildingActivelyOperating(smelter, world)).toBe(false);
+  });
 });
 
 describe("Constants", () => {
   it("TILE_SIZE should be 32", () => { expect(TILE_SIZE).toBe(32); });
   it("BLOCKED_TICKS_THRESHOLD should be 10", () => { expect(BLOCKED_TICKS_THRESHOLD).toBe(10); });
+  it("MAX_BELT_VISUAL_STEP_TICKS should be 5", () => { expect(MAX_BELT_VISUAL_STEP_TICKS).toBe(5); });
+});
+
+describe("P3-B Multi-Speed BeltVisualTracker, Variant Tall/Alpha, visualAnimPhase, Core Glow & Graded VFX", () => {
+  it("BeltVisualTracker supports 6t express_belt, 15t buffer_belt (capacity 6, 1/6 spacing), and clamps advance <= 5 ticks", () => {
+    const tracker = new BeltVisualTracker();
+    const w = createTestWorld(3, null, null, null);
+
+    // 6t express_belt feeding into an empty standard belt
+    const exp = createBuilding({
+      id: "exp",
+      type: "belt",
+      variantId: "express_belt",
+      x: 4,
+      y: 5,
+      direction: "E",
+      beltItems: [{ material: "iron_ore", movedAtTick: 0 }],
+    });
+    const nextExp = createBuilding({ id: "nextE", type: "belt", x: 5, y: 5, direction: "E" });
+
+    // 15t buffer_belt with 6 queued items (terminal / blocked)
+    const bufDown = createBuilding({
+      id: "bufDown",
+      type: "belt",
+      x: 8,
+      y: 7,
+      direction: "E",
+      beltItems: [
+        { material: "coal", movedAtTick: 0 },
+        { material: "coal", movedAtTick: 0 },
+        { material: "coal", movedAtTick: 0 },
+      ],
+    });
+    const buf = createBuilding({
+      id: "buf",
+      type: "belt",
+      variantId: "buffer_belt",
+      x: 7,
+      y: 7,
+      direction: "E",
+      beltItems: [
+        { material: "iron_plate", movedAtTick: 0 },
+        { material: "iron_plate", movedAtTick: 0 },
+        { material: "iron_plate", movedAtTick: 0 },
+        { material: "iron_plate", movedAtTick: 0 },
+        { material: "iron_plate", movedAtTick: 0 },
+        { material: "iron_plate", movedAtTick: 0 },
+      ],
+    });
+
+    for (const b of [exp, nextExp, buf, bufDown]) {
+      w.buildings[b.id] = b;
+      w.tiles[b.y]![b.x]!.buildingId = b.id;
+    }
+
+    tracker.sync(w, 0);
+    // express_belt at tick 3 of 6 -> u = 0.5
+    expect(tracker.getSlotU("exp", 0)).toBeCloseTo(0.5, 5);
+    // buffer_belt capacity 6 -> 6 slots spaced by 1/6 starting from STOP_FRONT_U (5/6)
+    const bufUs = tracker.getSlotUs("buf")!;
+    expect(bufUs).toHaveLength(6);
+    for (let i = 0; i < 6; i++) {
+      expect(bufUs[i]).toBeCloseTo((5 - i) / 6, 5);
+    }
+
+    // Clamp visual advance to <= 5 ticks on a huge jump (e.g. 4x or lag spike)
+    const clampBelt = createBuilding({
+      id: "clampB",
+      type: "belt",
+      variantId: "buffer_belt", // 15t interval
+      x: 2,
+      y: 2,
+      direction: "E",
+      beltItems: [{ material: "copper_ore", movedAtTick: 3 }],
+    });
+    const nextClamp = createBuilding({ id: "nextC", type: "belt", x: 3, y: 2, direction: "E" });
+    w.buildings["clampB"] = clampBelt;
+    w.buildings["nextC"] = nextClamp;
+    w.tiles[2]![2]!.buildingId = "clampB";
+    w.tiles[2]![3]!.buildingId = "nextC";
+    tracker.sync(w, 0);
+    expect(tracker.getSlotU("clampB", 0)).toBeCloseTo(0, 5);
+
+    // Jump 12 ticks in one sync -> clamped to MAX_BELT_VISUAL_STEP_TICKS (5) / 15 = 1/3 (not 12/15 = 0.8)
+    w.tick = 15;
+    tracker.sync(w, 0);
+    expect(tracker.getSlotU("clampB", 0)).toBeCloseTo(5 / 15, 5);
+  });
+
+  it("handles isTallBuilding & getBuildingDisplayAlpha for Wave 1 variants (solar_array flat, 2x2 tall)", () => {
+    expect(isTallBuilding("coal_generator", "solar_array")).toBe(false);
+    expect(getBuildingDisplayAlpha("coal_generator", true, "solar_array")).toBe(1);
+
+    expect(isTallBuilding("miner", "strip_excavator")).toBe(true);
+    expect(getBuildingDisplayAlpha("miner", true, "strip_excavator")).toBe(XRAY_TALL_ALPHA);
+    expect(getBuildingDisplayAlpha("miner", false, "strip_excavator")).toBe(1);
+
+    expect(isTallBuilding("miner", "deep_bore")).toBe(false);
+    expect(getBuildingDisplayAlpha("miner", true, "deep_bore")).toBe(1);
+
+    for (const [type, variant] of [
+      ["smelter", "arc_smelter"],
+      ["smelter", "recuperative_kiln"],
+      ["assembler", "press_assembler"],
+      ["assembler", "cleanroom_fab"],
+      ["coal_generator", "steam_turbine"],
+    ] as const) {
+      expect(isTallBuilding(type, variant)).toBe(true);
+      expect(getBuildingDisplayAlpha(type, true, variant)).toBe(XRAY_TALL_ALPHA);
+    }
+
+    for (const beltVar of ["express_belt", "buffer_belt"] as const) {
+      expect(isTallBuilding("belt", beltVar)).toBe(false);
+      expect(getBuildingDisplayAlpha("belt", true, beltVar)).toBe(1);
+    }
+  });
+
+  it("checks all 4 covered tiles for 2x2 strip_excavator, solar_array, steam_turbine, and power-scaled visualAnimPhase", () => {
+    // Deposit only at (6, 6) which is bottom-right tile of strip_excavator anchored at (5, 5)
+    const w = createTestWorld(10, 6, 6, { material: "iron_ore", remaining: 200, initialAmount: 1000 });
+    const exc = createBuilding({
+      id: "exc1",
+      type: "miner",
+      variantId: "strip_excavator",
+      x: 5,
+      y: 5,
+      direction: "E",
+    });
+    const solar = createBuilding({
+      id: "sol1",
+      type: "coal_generator",
+      variantId: "solar_array",
+      x: 1,
+      y: 1,
+      fuelTicksRemaining: 0,
+    });
+    const turbine = createBuilding({
+      id: "turb1",
+      type: "coal_generator",
+      variantId: "steam_turbine",
+      x: 12,
+      y: 12,
+      fuelTicksRemaining: 0,
+    });
+    const arc = createBuilding({
+      id: "arc1",
+      type: "smelter",
+      variantId: "arc_smelter",
+      x: 1,
+      y: 10,
+      recipeId: "iron_plate",
+      inputBuffer: { iron_ore: 10 },
+    });
+    w.buildings = { exc1: exc, sol1: solar, turb1: turbine, arc1: arc };
+
+    expect(isBuildingActivelyOperating(exc, w)).toBe(true);
+    w.tiles[6]![6]!.deposit!.remaining = 0;
+    expect(isBuildingActivelyOperating(exc, w)).toBe(false);
+    w.tiles[6]![6]!.deposit!.remaining = 200;
+
+    expect(isBuildingActivelyOperating(solar, w)).toBe(true);
+    solar.faulted = true;
+    expect(isBuildingActivelyOperating(solar, w)).toBe(false);
+
+    expect(isBuildingActivelyOperating(turbine, w)).toBe(false);
+    turbine.fuelTicksRemaining = 50;
+    expect(isBuildingActivelyOperating(turbine, w)).toBe(true);
+
+    // Power-scaled visualAnimPhase maps to 4 frames (0..3) for 4-frame variants and slows at 0.5 powerRatio
+    const phases: VisualAnimPhaseMap = new Map();
+    w.power = { supplyKw: 50, demandKw: 100, powerRatio: 0.5, generatorCount: 1, activeGeneratorCount: 1 };
+    advanceVisualAnimPhases(phases, w, 10); // +5 phase for arc_smelter (0.5 * 10) -> frame 1
+    expect(phases.get("arc1")).toBeCloseTo(5, 5);
+    expect(computeBuildingAnimFrame(arc, w, phases.get("arc1"))).toBe(1);
+
+    advanceVisualAnimPhases(phases, w, 10); // +5 -> phase 10 -> frame 2
+    expect(computeBuildingAnimFrame(arc, w, phases.get("arc1"))).toBe(2);
+
+    advanceVisualAnimPhases(phases, w, 10); // +5 -> phase 15 -> frame 3
+    expect(computeBuildingAnimFrame(arc, w, phases.get("arc1"))).toBe(3);
+
+    advanceVisualAnimPhases(phases, w, 10); // +5 -> phase 20 -> frame 0
+    expect(computeBuildingAnimFrame(arc, w, phases.get("arc1"))).toBe(0);
+  });
+
+  it("renders dynamic 2px recipe core glow for active smelters colored by recipeId", () => {
+    expect(getRecipeCoreGlowColor("iron_plate")).toBe(0xe86f1a);
+    expect(getRecipeCoreGlowColor("copper_plate_high")).toBe(0x34b89a);
+    expect(getRecipeCoreGlowColor("steel_plate")).toBe(0xffe8b3);
+    expect(getRecipeCoreGlowColor("silicon_wafer")).toBe(0x9ee6eb);
+    expect(getRecipeCoreGlowColor("iron_gear")).toBeNull();
+
+    const g = createMockGraphics();
+    const w = createTestWorld(5, null, null, null);
+    const sIron = createBuilding({
+      id: "s1",
+      type: "smelter",
+      x: 3,
+      y: 3,
+      recipeId: "iron_plate",
+      inputBuffer: { iron_ore: 4 },
+    });
+    const sArc = createBuilding({
+      id: "s2",
+      type: "smelter",
+      variantId: "arc_smelter",
+      x: 6,
+      y: 6,
+      recipeId: "steel_plate",
+      inputBuffer: { iron_plate: 4, coal: 2 },
+    });
+    const sKilnInactive = createBuilding({
+      id: "s3",
+      type: "smelter",
+      variantId: "recuperative_kiln",
+      x: 9,
+      y: 3,
+      recipeId: "silicon_wafer",
+      inputBuffer: {}, // starved -> no glow
+    });
+    w.buildings = { s1: sIron, s2: sArc, s3: sKilnInactive };
+
+    renderRecipeCoreGlows(g, w);
+    expect(g.clear).toHaveBeenCalledTimes(1);
+    expect(g.fillStyle).toHaveBeenCalledWith(0xe86f1a, expect.any(Number));
+    expect(g.fillStyle).toHaveBeenCalledWith(0xffe8b3, expect.any(Number));
+    expect(g.fillStyle).not.toHaveBeenCalledWith(0x9ee6eb, expect.any(Number));
+    expect(g.fillRect).toHaveBeenCalledTimes(2);
+    expect(g.fillRect).toHaveBeenCalledWith(expect.any(Number), expect.any(Number), 2, 2);
+    expect(g.setVisible).toHaveBeenCalledWith(true);
+  });
+
+  it("emits high-heat dark smoke, heat tint >= 0.60, fault electrical sparks, and graded hub delivery sparkles", () => {
+    const created: Graphics[] = [];
+    const pool = new ParticlePool(() => {
+      const g = createMockGraphics();
+      created.push(g);
+      return g;
+    });
+
+    const hotAssembler = createBuilding({
+      id: "ha",
+      type: "assembler",
+      x: 2,
+      y: 2,
+      recipeId: "iron_gear",
+      inputBuffer: { iron_plate: 4 },
+      load: OVERLOAD_THRESHOLD * 0.65,
+    });
+    const coolAssembler = createBuilding({
+      id: "ca",
+      type: "assembler",
+      x: 3,
+      y: 2,
+      recipeId: "iron_gear",
+      inputBuffer: { iron_plate: 4 },
+      load: OVERLOAD_THRESHOLD * 0.2,
+    });
+    const faultedMachine = createBuilding({
+      id: "fm",
+      type: "smelter",
+      x: 4,
+      y: 2,
+      faulted: true,
+    });
+
+    expect(getBuildingHeatTint(hotAssembler)).toBeDefined();
+    expect(getBuildingHeatTint(coolAssembler)).toBeUndefined();
+    expect(getBuildingHeatTint(faultedMachine)).toBeUndefined();
+
+    const w = createTestWorld(1, null, null, null);
+    w.buildings = { ha: hotAssembler, fm: faultedMachine };
+    w.tick = 11;
+    pool.emitForWorld(w);
+
+    // Jump to tick 24 -> crosses 14 for hotAssembler (x+y=4 -> phase+tick=28) and 18 for faultedMachine (x+y=6 -> 30)
+    w.tick = 24;
+    pool.emitForWorld(w);
+    expect(pool.getActiveCount()).toBe(2);
+    // Dark warning smoke (0x3b3f46) and yellow fault spark (0xffd166)
+    expect(created[0]?.fillStyle).toHaveBeenCalledWith(0x3b3f46, expect.any(Number));
+    expect(created[1]?.fillStyle).toHaveBeenCalledWith(0xffd166, expect.any(Number));
+
+    // Grade-based delivery sparkles: electronic (cyan #7FD4FF)
+    const createdElec: Graphics[] = [];
+    const elecPool = new ParticlePool(() => {
+      const g = createMockGraphics();
+      createdElec.push(g);
+      return g;
+    });
+    w.buildings = {};
+    w.tick = 30;
+    w.delivered = { iron_plate: 5 };
+    elecPool.emitForWorld(w);
+
+    w.tick = 31;
+    w.delivered = { iron_plate: 5, circuit_board: 1 };
+    elecPool.emitForWorld(w);
+    expect(elecPool.getActiveCount()).toBe(4);
+    expect(createdElec.some((g) => (g.fillStyle as any).mock.calls.some((c: any[]) => c[0] === 0x7fd4ff))).toBe(true);
+
+    // Grade-based delivery sparkles: final (gold ring #FFD166 + gold sparkles)
+    const createdFinal: Graphics[] = [];
+    const finalPool = new ParticlePool(() => {
+      const g = createMockGraphics();
+      createdFinal.push(g);
+      return g;
+    });
+    w.tick = 32;
+    finalPool.emitForWorld(w);
+    w.tick = 33;
+    w.delivered = { iron_plate: 5, circuit_board: 1, automation_module: 1 };
+    finalPool.emitForWorld(w);
+    expect(finalPool.getActiveCount()).toBe(5); // 1 ring + 4 gold sparkles
+    expect(createdFinal[0]?.lineStyle).toHaveBeenCalledWith(expect.any(Number), 0xffd166, expect.any(Number));
+    expect(createdFinal[1]?.fillStyle).toHaveBeenCalledWith(0xffd166, expect.any(Number));
+  });
+});
+
+describe("P4-B Wave 2 Animation Frames & Tall Flags", () => {
+  it("getBuildingFrameCount returns 4 for splitters, wide_radar, refining_separator and 2 for long_bridge & hub", () => {
+    expect(getBuildingFrameCount("splitter")).toBe(4);
+    expect(getBuildingFrameCount("filter_splitter")).toBe(4);
+    expect(getBuildingFrameCount("sensor", "wide_radar")).toBe(4);
+    expect(getBuildingFrameCount("recycler", "refining_separator")).toBe(4);
+    expect(getBuildingFrameCount("underground_belt", "long_bridge")).toBe(2);
+    expect(getBuildingFrameCount("hub")).toBe(2);
+  });
+
+  it("animates splitter, filter_splitter, wide_radar, and refining_separator across 4 frames (0..3) when active", () => {
+    const w = createTestWorld(0, null, null, null);
+    const sp = createBuilding({ id: "sp", type: "splitter" });
+    const fsp = createBuilding({ id: "fsp", type: "filter_splitter" });
+    const radar = createBuilding({ id: "wr", type: "sensor", variantId: "wide_radar" });
+    const sep = createBuilding({
+      id: "rs",
+      type: "recycler",
+      variantId: "refining_separator",
+      inputBuffer: { slag: 2 },
+    });
+
+    for (const [idx, tick] of [0, 5, 10, 15].entries()) {
+      w.tick = tick;
+      expect(computeBuildingAnimFrame(sp, w)).toBe(idx);
+      expect(computeBuildingAnimFrame(fsp, w)).toBe(idx);
+      expect(computeBuildingAnimFrame(radar, w)).toBe(idx);
+      expect(computeBuildingAnimFrame(sep, w)).toBe(idx);
+    }
+
+    // Stalled / faulted returns frame 0
+    sp.faulted = true;
+    expect(computeBuildingAnimFrame(sp, w)).toBe(0);
+    sep.inputBuffer = {};
+    expect(computeBuildingAnimFrame(sep, w)).toBe(0);
+    w.power = { supplyKw: 10, demandKw: 100, powerRatio: 0.4, generatorCount: 0, activeGeneratorCount: 0 };
+    expect(computeBuildingAnimFrame(radar, w)).toBe(0);
+  });
+
+  it("marks wide_radar and refining_separator tall and long_bridge flat for X-Ray alpha", () => {
+    expect(isTallBuilding("sensor", "wide_radar")).toBe(true);
+    expect(getBuildingDisplayAlpha("sensor", true, "wide_radar")).toBe(XRAY_TALL_ALPHA);
+    expect(isTallBuilding("recycler", "refining_separator")).toBe(true);
+    expect(getBuildingDisplayAlpha("recycler", true, "refining_separator")).toBe(XRAY_TALL_ALPHA);
+    expect(isTallBuilding("underground_belt", "long_bridge")).toBe(false);
+    expect(getBuildingDisplayAlpha("underground_belt", true, "long_bridge")).toBe(1);
+  });
 });

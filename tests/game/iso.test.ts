@@ -29,6 +29,7 @@ import {
   getItemShadowDepth,
   getItemDepth,
   getBuildingDepth,
+  getMultiTileBuildingDepth,
   getHubDepth,
   getParticleDepth,
 } from "../../src/game/iso";
@@ -131,5 +132,25 @@ describe("Isometric Projection & Depth Banding (iso.ts)", () => {
     expect(hubDepth).toBeGreaterThanOrEqual(getFloorLogisticsDepth(32, 32));
     expect(hubDepth).toBeGreaterThan(getDepositDepth(32, 32));
     expect(hubDepth).toBeGreaterThan(getTerrainDepth(32, 32));
+  });
+
+  it("generalizes multi-tile depth via getMultiTileBuildingDepth for 1x1 and 2x2 buildings with strict painter ordering", () => {
+    expect(getMultiTileBuildingDepth(10, 14)).toBe(getBuildingDepth(10, 14));
+    expect(getMultiTileBuildingDepth(10, 14, 1, 1)).toBe(getBuildingDepth(10, 14));
+    expect(getMultiTileBuildingDepth(31, 31, 2, 2)).toBe(getHubDepth(31, 31));
+    expect(getMultiTileBuildingDepth(10, 10, 2, 2)).toBe(500 + (10 + 10 + 1.5) * 10 + 5);
+
+    const heavyDepth = getMultiTileBuildingDepth(10, 10, 2, 2); // 720
+    // Back 1x1 neighbors sort strictly behind 2x2
+    expect(getBuildingDepth(9, 10)).toBeLessThan(heavyDepth);
+    expect(getBuildingDepth(10, 9)).toBeLessThan(heavyDepth);
+    expect(getBuildingDepth(9, 11)).toBeLessThan(heavyDepth);
+    expect(getBuildingDepth(11, 9)).toBeLessThan(heavyDepth);
+
+    // Front 1x1 neighbors sort strictly in front of 2x2
+    expect(getBuildingDepth(12, 10)).toBeGreaterThan(heavyDepth);
+    expect(getBuildingDepth(10, 12)).toBeGreaterThan(heavyDepth);
+    expect(getBuildingDepth(12, 11)).toBeGreaterThan(heavyDepth);
+    expect(getBuildingDepth(11, 12)).toBeGreaterThan(heavyDepth);
   });
 });

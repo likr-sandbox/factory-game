@@ -9,7 +9,9 @@ import {
   getExpectedDepositKeys,
   getExpectedBuildingKeys,
   getExpectedItemKeys,
+  getAllExpectedTextureKeys,
   getExpectedTextureCount,
+  ITEM_SHADOW_TEXTURE_KEY,
 } from "../../src/game/textures";
 
 // Simple mock canvas texture
@@ -141,13 +143,7 @@ describe("Texture Registration", () => {
     registerAllTextures(scene);
 
     const canvases = getCreatedCanvases(scene);
-    const expectedKeys = [
-      ...getExpectedTerrainKeys(),
-      ...getExpectedEdgeKeys(),
-      ...getExpectedDepositKeys(),
-      ...getExpectedBuildingKeys(),
-      ...getExpectedItemKeys(),
-    ];
+    const expectedKeys = getAllExpectedTextureKeys();
 
     expect(canvases.size).toBe(expectedKeys.length);
 
@@ -156,16 +152,27 @@ describe("Texture Registration", () => {
     }
   });
 
-  it("should create isometric canvases: 64×32 grass/deposit, 64×48 water/rock/edge, 64×64 1×1 building, 128×128 hub, 16×16 item", () => {
+  it("should create isometric canvases: 64×32 grass/deposit, 64×48 water/rock/edge, 64×64 1×1 building, 128×128 hub & 2×2 variants, 16×16 item, 16×8 item_shadow", () => {
     const scene = createMockScene();
     registerAllTextures(scene);
 
     const canvases = getCreatedCanvases(scene);
+    const is128x128Key = (key: string): boolean =>
+      key.includes("hub") ||
+      key.includes("__strip_excavator_") ||
+      key.includes("__arc_smelter_") ||
+      key.includes("__press_assembler_") ||
+      key.includes("__steam_turbine_");
 
+    let count128 = 0;
     for (const [key, canvas] of canvases.entries()) {
-      if (key.includes("hub")) {
+      if (is128x128Key(key)) {
         expect(canvas.width).toBe(128);
         expect(canvas.height).toBe(128);
+        count128++;
+      } else if (key === ITEM_SHADOW_TEXTURE_KEY) {
+        expect(canvas.width).toBe(16);
+        expect(canvas.height).toBe(8);
       } else if (key.startsWith("item_")) {
         expect(canvas.width).toBe(16);
         expect(canvas.height).toBe(16);
@@ -180,6 +187,8 @@ describe("Texture Registration", () => {
         expect(canvas.height).toBe(64);
       }
     }
+    // 32 hub (16 stage 0 + 16 stages 1..4) + 112 Wave 1 2×2 variants = 144
+    expect(count128).toBe(144);
   });
 
   describe("Terrain textures", () => {
@@ -265,15 +274,16 @@ describe("Texture Registration", () => {
   });
 
   describe("Building textures", () => {
-    it("should register all building types × directions × frames × fault states including belt curves & underground modes", () => {
+    it("should register all standard and Wave 1 building types × directions × frames × fault states without duplicates", () => {
       const scene = createMockScene();
       registerAllTextures(scene);
 
       const canvases = getCreatedCanvases(scene);
       const buildingKeys = getExpectedBuildingKeys();
 
-      // belt (96) + underground_belt (32) + 9 buildings × 16 (144) = 272
-      expect(buildingKeys).toHaveLength(272);
+      // 304 legacy standard (incl. 4f splitters) + 408 Wave 1 variants + 112 Wave 2 & Hub stages = 824
+      expect(buildingKeys).toHaveLength(824);
+      expect(new Set(buildingKeys).size).toBe(824);
 
       // Sample check: miner in all combinations
       for (const dir of ["N", "E", "S", "W"] as const) {
@@ -290,6 +300,33 @@ describe("Texture Registration", () => {
       expect(canvases.has("belt_E_0_curve_left_ok")).toBe(true);
       expect(canvases.has("belt_E_0_curve_right_ok")).toBe(true);
       expect(canvases.has("underground_belt_E_0_out_ok")).toBe(true);
+
+      // Wave 1 128×128 heavy variants & 64×64 precision/logistics variants
+      expect(canvases.has("miner__strip_excavator_E_3_ok")).toBe(true);
+      expect(canvases.has("miner__deep_bore_N_2_faulted")).toBe(true);
+      expect(canvases.has("smelter__arc_smelter_S_1_ok")).toBe(true);
+      expect(canvases.has("smelter__recuperative_kiln_W_3_ok")).toBe(true);
+      expect(canvases.has("assembler__press_assembler_N_2_ok")).toBe(true);
+      expect(canvases.has("assembler__cleanroom_fab_E_1_ok")).toBe(true);
+      expect(canvases.has("belt__express_belt_E_2_curve_left_ok")).toBe(true);
+      expect(canvases.has("belt__buffer_belt_S_3_curve_right_ok")).toBe(true);
+      expect(canvases.has("coal_generator__steam_turbine_N_0_ok")).toBe(true);
+      expect(canvases.has("coal_generator__steam_turbine_N_3_inland_faulted")).toBe(true);
+      expect(canvases.has("coal_generator__solar_array_N_2_ok")).toBe(true);
+
+      // Wave 2 variants, 4f splitters & 5-stage Hub
+      expect(canvases.has("splitter_E_2_ok")).toBe(true);
+      expect(canvases.has("splitter_W_3_faulted")).toBe(true);
+      expect(canvases.has("filter_splitter_N_2_ok")).toBe(true);
+      expect(canvases.has("filter_splitter_S_3_faulted")).toBe(true);
+      expect(canvases.has("underground_belt__long_bridge_E_0_ok")).toBe(true);
+      expect(canvases.has("underground_belt__long_bridge_E_1_out_faulted")).toBe(true);
+      expect(canvases.has("sensor__wide_radar_N_3_ok")).toBe(true);
+      expect(canvases.has("recycler__refining_separator_W_2_ok")).toBe(true);
+      for (const stage of [1, 2, 3, 4]) {
+        expect(canvases.has(`hub__stage_${stage}_N_0_ok`)).toBe(true);
+        expect(canvases.has(`hub__stage_${stage}_N_1_faulted`)).toBe(true);
+      }
     });
   });
 
@@ -326,21 +363,76 @@ describe("Texture Registration", () => {
         expect(canvases.has(key)).toBe(true);
       }
     });
+
+    it("should register 16x8 procedural elliptical item_shadow texture", () => {
+      const scene = createMockScene();
+      registerAllTextures(scene);
+
+      const canvases = getCreatedCanvases(scene);
+      expect(ITEM_SHADOW_TEXTURE_KEY).toBe("item_shadow");
+      const shadowCanvas = canvases.get(ITEM_SHADOW_TEXTURE_KEY);
+      expect(shadowCanvas).toBeDefined();
+      expect(shadowCanvas?.width).toBe(16);
+      expect(shadowCanvas?.height).toBe(8);
+      expect(shadowCanvas?.getContext().fillRect).toHaveBeenCalled();
+    });
   });
 
   describe("Texture count helpers", () => {
-    it("should calculate correct total count", () => {
+    it("should calculate correct total count with zero duplicates", () => {
+      const allKeys = getAllExpectedTextureKeys();
       const count = getExpectedTextureCount();
-      // 12 terrain (5+4+3) + 30 edge (15+15) + 16 deposit (4×4) + 272 building + 14 item = 344
-      expect(count).toBe(344);
+      // 12 terrain (5+4+3) + 30 edge (15+15) + 16 deposit (4×4) + 824 building (304 standard + 408 Wave 1 + 112 Wave 2) + 14 item + 1 item_shadow = 897
+      expect(count).toBe(897);
+      expect(new Set(allKeys).size).toBe(897);
     });
 
     it("should return correct counts per category", () => {
       expect(getExpectedTerrainKeys()).toHaveLength(12);
       expect(getExpectedEdgeKeys()).toHaveLength(30);
       expect(getExpectedDepositKeys()).toHaveLength(16);
-      expect(getExpectedBuildingKeys()).toHaveLength(272);
+      expect(getExpectedBuildingKeys()).toHaveLength(824);
       expect(getExpectedItemKeys()).toHaveLength(14);
+    });
+
+    it("should register all 897 procedural textures quickly (< 150 ms with plain 2D contexts)", () => {
+      const noop = (): void => {};
+      const plainScene = {
+        textures: {
+          createCanvas: (_key: string, width: number, height: number) => {
+            const ctx = {
+              fillStyle: "",
+              strokeStyle: "",
+              lineWidth: 1,
+              fillRect: noop,
+              strokeRect: noop,
+              clearRect: noop,
+              beginPath: noop,
+              moveTo: noop,
+              lineTo: noop,
+              closePath: noop,
+              fill: noop,
+              stroke: noop,
+              arc: noop,
+              ellipse: noop,
+              rect: noop,
+              save: noop,
+              restore: noop,
+              clip: noop,
+              scale: noop,
+              translate: noop,
+              rotate: noop,
+              canvas: { width, height },
+            };
+            return { getContext: () => ctx, refresh: noop };
+          },
+        },
+      } as unknown as Scene;
+
+      const t0 = performance.now();
+      registerAllTextures(plainScene);
+      const elapsedMs = performance.now() - t0;
+      expect(elapsedMs).toBeLessThan(150);
     });
   });
 });

@@ -8,6 +8,7 @@ import {
   startBeltDrag, endBeltDrag, cancelBeltDrag, applyRecipe, repairBuilding,
   canPlaceBuildingAt, getPlacementStatus, computeBeltPreviewPath,
   flipCornerFirst, eyedropAt, demolishDragStart, demolishDragEnd, cancelDemolishDrag, computeDemolishRect,
+  getSelectedVariant, setSelectedVariant, getSelectedOutputSplit, setSelectedOutputSplit,
 } from "../../src/game/input";
 
 describe("Input Controller", () => {
@@ -1023,6 +1024,127 @@ describe("computeBeltPreviewPath", () => {
       const single = computeBeltPreviewPath(world, 12, 12, 12, 12, s);
       expect(single.path).toHaveLength(1);
       expect(single.path[0]!.direction).toBe("N");
+    });
+  });
+
+  describe("Wave 1 variant selection, 2x2 placement/eyedrop/rotate/demolish, and outputSplit", () => {
+    it("defaults selectedVariant to 'standard' and selectedOutputSplit to 'balanced', and passes them to placeBuilding/placeBeltLine", () => {
+      world.unlockedTechs.push("heavy_industry", "express_logistics");
+      world.stockpile = { iron_plate: 300, iron_gear: 150, copper_plate: 150, copper_wire: 150 };
+      for (let y = 8; y <= 20; y++) {
+        for (let x = 8; x <= 20; x++) {
+          world.tiles[y]![x]!.terrain = "grass";
+          world.tiles[y]![x]!.deposit = null;
+        }
+      }
+
+      const s = createInputState();
+      expect(getSelectedVariant(s, "smelter")).toBe("standard");
+      expect(getSelectedOutputSplit(s)).toBe("balanced");
+
+      setSelectedVariant(s, "smelter", "arc_smelter");
+      setSelectedOutputSplit(s, "slag_right");
+      s.mode = "place";
+      s.selectedBuilding = "smelter";
+      s.direction = "E";
+      s.selectedRecipe = "iron_plate";
+
+      const res = handleTileClick(world, s, 10, 10);
+      expect(res.success).toBe(true);
+      const arcId = world.tiles[10]![10]!.buildingId!;
+      expect(world.tiles[11]![11]!.buildingId).toBe(arcId);
+      expect(world.buildings[arcId]!.variantId).toBe("arc_smelter");
+      expect(world.buildings[arcId]!.outputSplit).toBe("slag_right");
+
+      // Belt line drag forwards selected belt variant
+      setSelectedVariant(s, "belt", "express_belt");
+      s.selectedBuilding = "belt";
+      startBeltDrag(s, 10, 15);
+      const dragRes = endBeltDrag(world, s, 12, 15);
+      expect(dragRes.success).toBe(true);
+      expect(world.buildings[world.tiles[15]![11]!.buildingId!]!.variantId).toBe("express_belt");
+    });
+
+    it("resolves 2x2 buildings from any of their 4 tiles for eyedropAt, rotate, pan inspect, and demolish", () => {
+      world.unlockedTechs.push("heavy_industry");
+      world.stockpile = { iron_plate: 300, iron_gear: 150, copper_plate: 150, copper_wire: 150 };
+      for (let y = 8; y <= 20; y++) {
+        for (let x = 8; x <= 20; x++) {
+          world.tiles[y]![x]!.terrain = "grass";
+          world.tiles[y]![x]!.deposit = null;
+        }
+      }
+
+      const placed = placeBuilding(world, {
+        x: 10,
+        y: 10,
+        type: "assembler",
+        variantId: "press_assembler",
+        direction: "W",
+        recipeId: "iron_gear",
+        outputSplit: "slag_right",
+      });
+      expect(placed.success).toBe(true);
+
+      // Eyedrop from bottom-right corner (11, 11)
+      const s = createInputState();
+      expect(eyedropAt(world, s, 11, 11)).toBe(true);
+      expect(s.selectedBuilding).toBe("assembler");
+      expect(getSelectedVariant(s, "assembler")).toBe("press_assembler");
+      expect(getSelectedOutputSplit(s)).toBe("slag_right");
+      expect(s.direction).toBe("W");
+      expect(s.selectedRecipe).toBe("iron_gear");
+
+      // Pan mode click on (11, 10) sets inspectedCoord
+      s.mode = "pan";
+      handleTileClick(world, s, 11, 10);
+      expect(s.inspectedCoord).toEqual({ x: 11, y: 10 });
+
+      // Rotate from (10, 11)
+      expect(rotateBuildingAt(world, 10, 11).success).toBe(true);
+      expect(world.buildings[world.tiles[10]![10]!.buildingId!]!.direction).toBe("N");
+
+      // Demolish from (11, 11) removes all 4 tiles
+      s.mode = "demolish";
+      expect(handleTileClick(world, s, 11, 11).success).toBe(true);
+      expect(world.tiles[10]![10]!.buildingId).toBeNull();
+      expect(world.tiles[11]![10]!.buildingId).toBeNull();
+      expect(world.tiles[10]![11]!.buildingId).toBeNull();
+      expect(world.tiles[11]![11]!.buildingId).toBeNull();
+    });
+
+    it("getPlacementStatus checks 2x2 footprint bounds/terrain/size-mismatch and VARIANT_LOCKED", () => {
+      for (let y = 8; y <= 20; y++) {
+        for (let x = 8; x <= 20; x++) {
+          world.tiles[y]![x]!.terrain = "grass";
+          world.tiles[y]![x]!.deposit = null;
+        }
+      }
+      world.stockpile = { iron_plate: 300, iron_gear: 150, copper_wire: 150 };
+
+      const s = createInputState();
+      s.mode = "place";
+      s.selectedBuilding = "smelter";
+      setSelectedVariant(s, "smelter", "arc_smelter");
+
+      // Locked variant before heavy_industry
+      const locked = getPlacementStatus(world, s, 10, 10);
+      expect(locked.status).toBe("invalid");
+      expect(locked.error?.code).toBe("VARIANT_LOCKED");
+
+      // Unlock heavy_industry, check terrain obstruction at (11, 11)
+      world.unlockedTechs.push("heavy_industry");
+      world.tiles[11]![11]!.terrain = "rock";
+      const badTerrain = getPlacementStatus(world, s, 10, 10);
+      expect(badTerrain.status).toBe("invalid");
+      expect(badTerrain.error?.code).toBe("INVALID_TERRAIN");
+
+      // Restore grass, place 1x1 belt at (11, 10) -> SIZE_MISMATCH_ON_REPLACE
+      world.tiles[11]![11]!.terrain = "grass";
+      expect(placeBuilding(world, { x: 11, y: 10, type: "belt", direction: "E" }).success).toBe(true);
+      const sizeMismatch = getPlacementStatus(world, s, 10, 10);
+      expect(sizeMismatch.status).toBe("invalid");
+      expect(sizeMismatch.error?.code).toBe("SIZE_MISMATCH_ON_REPLACE");
     });
   });
 });

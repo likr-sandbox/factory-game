@@ -2,9 +2,15 @@
 import type { Scene, GameObjects } from "phaser";
 import type { Direction, BuildingType, WorldState, UndergroundMode, BuildingState } from "../sim/types";
 import type { DemolishRect, PlacementValidity } from "./input";
-import { inferUndergroundMode } from "../sim/actions";
+import { inferUndergroundMode, resolveBuildingAt } from "../sim/actions";
 import { canAcceptFromDirection } from "../sim/buffers";
-import { UNDERGROUND_RANGE } from "../sim/catalog";
+import { getUndergroundRange } from "../sim/catalog";
+import {
+  getBuildingFootprint,
+  getBuildingFrontOutputPorts,
+  isSteamTurbineLakeside,
+  normalizeVariantId,
+} from "../sim/variants";
 import { directionDelta, getTile, inBounds, oppositeDirection } from "../sim/world";
 import { getBuildingTextureKey } from "./sprites/buildings";
 import {
@@ -90,11 +96,13 @@ export interface BuildingPortSpec {
 export function getBuildingPortSpec(
   type: BuildingType,
   direction: Direction,
-  undergroundMode?: UndergroundMode | null
+  undergroundMode?: UndergroundMode | null,
+  variantId?: string
 ): BuildingPortSpec {
   const probe = {
     type,
     direction,
+    variantId,
     undergroundMode: undergroundMode ?? undefined,
   } as BuildingState;
 
@@ -122,6 +130,75 @@ export function getBuildingPortSpec(
   return { inputs, outputs };
 }
 
+function drawInputChevronAtTile(
+  graphics: GameObjects.Graphics,
+  tx: number,
+  ty: number,
+  side: Direction
+): void {
+  const center = tileToScreen(tx, ty);
+  const iso = directionToIsoDelta(side);
+  const len = Math.hypot(iso.dx, iso.dy) || 1;
+  const ux = iso.dx / len;
+  const uy = iso.dy / len;
+  const px = -uy;
+  const py = ux;
+
+  const edgeDist = 0.5 * len;
+  const mx = center.x + ux * edgeDist;
+  const my = center.y + uy * edgeDist;
+
+  const tipX = mx - ux * 2;
+  const tipY = my - uy * 2;
+  const w1x = mx + ux * 5 + px * 4.5;
+  const w1y = my + uy * 5 + py * 4.5;
+  const w2x = mx + ux * 5 - px * 4.5;
+  const w2y = my + uy * 5 - py * 4.5;
+
+  graphics.beginPath();
+  graphics.moveTo(w1x, w1y);
+  graphics.lineTo(tipX, tipY);
+  graphics.lineTo(w2x, w2y);
+  graphics.strokePath();
+}
+
+function drawOutputArrowAtTile(
+  graphics: GameObjects.Graphics,
+  tx: number,
+  ty: number,
+  side: Direction
+): void {
+  const center = tileToScreen(tx, ty);
+  const iso = directionToIsoDelta(side);
+  const len = Math.hypot(iso.dx, iso.dy) || 1;
+  const ux = iso.dx / len;
+  const uy = iso.dy / len;
+  const px = -uy;
+  const py = ux;
+
+  const edgeDist = 0.5 * len;
+  const mx = center.x + ux * edgeDist;
+  const my = center.y + uy * edgeDist;
+
+  const stemX = mx - ux * 2;
+  const stemY = my - uy * 2;
+  const tipX = mx + ux * 8;
+  const tipY = my + uy * 8;
+  const w1x = tipX - ux * 4.5 + px * 4;
+  const w1y = tipY - uy * 4.5 + py * 4;
+  const w2x = tipX - ux * 4.5 - px * 4;
+  const w2y = tipY - uy * 4.5 - py * 4;
+
+  graphics.beginPath();
+  graphics.moveTo(stemX, stemY);
+  graphics.lineTo(tipX, tipY);
+  graphics.moveTo(tipX, tipY);
+  graphics.lineTo(w1x, w1y);
+  graphics.moveTo(tipX, tipY);
+  graphics.lineTo(w2x, w2y);
+  graphics.strokePath();
+}
+
 function drawPortIndicators(
   graphics: GameObjects.Graphics,
   tileX: number,
@@ -129,79 +206,62 @@ function drawPortIndicators(
   type: BuildingType,
   direction: Direction,
   undergroundMode?: UndergroundMode | null,
-  alphaScale: number = 1
+  alphaScale: number = 1,
+  variantId?: string
 ): void {
-  const { inputs, outputs } = getBuildingPortSpec(type, direction, undergroundMode);
+  const { inputs, outputs } = getBuildingPortSpec(type, direction, undergroundMode, variantId);
   if (inputs.length === 0 && outputs.length === 0) return;
 
-  const isHub = type === "hub";
-  const center = isHub
-    ? tileToScreen(tileX + 0.5, tileY + 0.5)
-    : tileToScreen(tileX, tileY);
-  const edgeMultiplier = isHub ? 1.0 : 0.5;
+  const { width, height } = getBuildingFootprint(type, variantId);
 
-  // Input chevrons (cyan #38BDF8 pointing INWARD toward building center)
+  // Input chevrons (cyan #38BDF8 pointing INWARD toward building edges)
   if (inputs.length > 0) {
     graphics.lineStyle(2, 0x38bdf8, 0.92 * alphaScale);
-    for (const side of inputs) {
-      const iso = directionToIsoDelta(side);
-      const len = Math.hypot(iso.dx, iso.dy) || 1;
-      const ux = iso.dx / len;
-      const uy = iso.dy / len;
-      const px = -uy;
-      const py = ux;
-
-      const edgeDist = edgeMultiplier * len;
-      const mx = center.x + ux * edgeDist;
-      const my = center.y + uy * edgeDist;
-
-      const tipX = mx - ux * 2;
-      const tipY = my - uy * 2;
-      const w1x = mx + ux * 5 + px * 4.5;
-      const w1y = my + uy * 5 + py * 4.5;
-      const w2x = mx + ux * 5 - px * 4.5;
-      const w2y = my + uy * 5 - py * 4.5;
-
-      graphics.beginPath();
-      graphics.moveTo(w1x, w1y);
-      graphics.lineTo(tipX, tipY);
-      graphics.lineTo(w2x, w2y);
-      graphics.strokePath();
+    if (width === 1 && height === 1) {
+      for (const side of inputs) {
+        drawInputChevronAtTile(graphics, tileX, tileY, side);
+      }
+    } else {
+      for (const side of inputs) {
+        if (side === "N") {
+          for (let dx = 0; dx < width; dx++) {
+            drawInputChevronAtTile(graphics, tileX + dx, tileY, "N");
+          }
+        } else if (side === "E") {
+          for (let dy = 0; dy < height; dy++) {
+            drawInputChevronAtTile(graphics, tileX + width - 1, tileY + dy, "E");
+          }
+        } else if (side === "S") {
+          for (let dx = 0; dx < width; dx++) {
+            drawInputChevronAtTile(graphics, tileX + dx, tileY + height - 1, "S");
+          }
+        } else if (side === "W") {
+          for (let dy = 0; dy < height; dy++) {
+            drawInputChevronAtTile(graphics, tileX, tileY + dy, "W");
+          }
+        }
+      }
     }
   }
 
-  // Output arrows (emerald/green #34D399 pointing OUTWARD from building edge)
+  // Output arrows (emerald/green #34D399 pointing OUTWARD from building front port edges)
   if (outputs.length > 0) {
     graphics.lineStyle(2, 0x34d399, 0.95 * alphaScale);
-    for (const side of outputs) {
-      const iso = directionToIsoDelta(side);
-      const len = Math.hypot(iso.dx, iso.dy) || 1;
-      const ux = iso.dx / len;
-      const uy = iso.dy / len;
-      const px = -uy;
-      const py = ux;
-
-      const edgeDist = edgeMultiplier * len;
-      const mx = center.x + ux * edgeDist;
-      const my = center.y + uy * edgeDist;
-
-      const stemX = mx - ux * 2;
-      const stemY = my - uy * 2;
-      const tipX = mx + ux * 8;
-      const tipY = my + uy * 8;
-      const w1x = tipX - ux * 4.5 + px * 4;
-      const w1y = tipY - uy * 4.5 + py * 4;
-      const w2x = tipX - ux * 4.5 - px * 4;
-      const w2y = tipY - uy * 4.5 - py * 4;
-
-      graphics.beginPath();
-      graphics.moveTo(stemX, stemY);
-      graphics.lineTo(tipX, tipY);
-      graphics.moveTo(tipX, tipY);
-      graphics.lineTo(w1x, w1y);
-      graphics.moveTo(tipX, tipY);
-      graphics.lineTo(w2x, w2y);
-      graphics.strokePath();
+    if (width === 1 && height === 1) {
+      for (const side of outputs) {
+        drawOutputArrowAtTile(graphics, tileX, tileY, side);
+      }
+    } else {
+      const frontPorts = getBuildingFrontOutputPorts({
+        x: tileX,
+        y: tileY,
+        direction,
+        type,
+        variantId,
+      });
+      for (const port of frontPorts) {
+        drawOutputArrowAtTile(graphics, port.portX, port.portY, port.direction);
+      }
     }
   }
 }
@@ -211,9 +271,11 @@ function drawSensorProtectionZone(
   sensorX: number,
   sensorY: number,
   faulted: boolean = false,
-  alphaScale: number = 1
+  alphaScale: number = 1,
+  range: number = 1
 ): void {
-  const sensorRange = getRectDiamondPoints(sensorX - 1, sensorY - 1, 3, 3);
+  const span = range * 2 + 1;
+  const sensorRange = getRectDiamondPoints(sensorX - range, sensorY - range, span, span);
   const strokeColor = faulted ? 0x64748b : 0x34b89a;
   graphics.fillStyle(strokeColor, 0.08 * alphaScale);
   tracePolygon(graphics, sensorRange);
@@ -233,41 +295,49 @@ export interface UndergroundGhostAnalysis {
 }
 
 /**
- * Analyze underground_belt ghost pairing within UNDERGROUND_RANGE (4 tiles) and
- * out-of-range scan up to 8 tiles, following intervening chain-blocking rules.
+ * Analyze underground_belt ghost pairing within variant range (4 tiles standard, 8 tiles long_bridge)
+ * and out-of-range scan up to 2× range, following same-variant and chain-blocking rules.
  */
 export function analyzeUndergroundGhostLink(
   world: WorldState,
   tileX: number,
   tileY: number,
   direction: Direction,
-  undergroundMode?: UndergroundMode | null
+  undergroundMode?: UndergroundMode | null,
+  variantId?: string
 ): UndergroundGhostAnalysis | null {
   if (!Number.isInteger(tileX) || !Number.isInteger(tileY)) return null;
   if (!world.tiles || world.tiles.length === 0 || !inBounds(world, tileX, tileY)) return null;
 
   const currentTile = getTile(world, tileX, tileY);
   const existing = currentTile?.buildingId ? world.buildings[currentTile.buildingId] : undefined;
+  const effectiveVariant = normalizeVariantId(
+    variantId ?? (existing?.type === "underground_belt" ? existing.variantId : undefined)
+  );
   const effectiveMode: UndergroundMode =
     undergroundMode === "in" || undergroundMode === "out"
       ? undergroundMode
       : existing?.type === "underground_belt"
         ? (existing.undergroundMode ?? "in")
-        : inferUndergroundMode(world, tileX, tileY, direction);
+        : inferUndergroundMode(world, tileX, tileY, direction, effectiveVariant);
+  const range = getUndergroundRange({
+    type: "underground_belt",
+    variantId: effectiveVariant,
+  });
 
   const { dx, dy } = directionDelta(direction);
   const stepSign = effectiveMode === "in" ? 1 : -1;
   const partnerMode: UndergroundMode = effectiveMode === "in" ? "out" : "in";
 
   let guideEndTile: { x: number; y: number } | null = null;
-  for (let step = 1; step <= UNDERGROUND_RANGE; step++) {
+  for (let step = 1; step <= range; step++) {
     const gx = tileX + dx * step * stepSign;
     const gy = tileY + dy * step * stepSign;
     if (!inBounds(world, gx, gy)) break;
     guideEndTile = { x: gx, y: gy };
   }
 
-  const maxScan = UNDERGROUND_RANGE * 2;
+  const maxScan = range * 2;
   for (let step = 1; step <= maxScan; step++) {
     const nx = tileX + dx * step * stepSign;
     const ny = tileY + dy * step * stepSign;
@@ -277,7 +347,12 @@ export function analyzeUndergroundGhostLink(
     if (!targetTile?.buildingId) continue;
 
     const target = world.buildings[targetTile.buildingId];
-    if (!target || target.type !== "underground_belt" || target.direction !== direction) {
+    if (
+      !target ||
+      target.type !== "underground_belt" ||
+      target.direction !== direction ||
+      normalizeVariantId(target.variantId) !== effectiveVariant
+    ) {
       continue;
     }
 
@@ -285,14 +360,14 @@ export function analyzeUndergroundGhostLink(
     if (targetMode === partnerMode) {
       return {
         mode: effectiveMode,
-        status: step <= UNDERGROUND_RANGE ? "paired" : "out_of_range",
+        status: step <= range ? "paired" : "out_of_range",
         partner: target,
         distance: step,
         guideEndTile,
       };
     }
 
-    // Intervening same-direction, same-mode underground_belt blocks pairing/chaining
+    // Intervening same-direction, same-variant, same-mode underground_belt blocks pairing/chaining
     break;
   }
 
@@ -355,7 +430,11 @@ export class PlacementGhost {
     building: BuildingType,
     direction: Direction,
     validOrStatus: boolean | PlacementValidity = true,
-    options?: { world?: WorldState; undergroundMode?: UndergroundMode | null }
+    options?: {
+      world?: WorldState;
+      undergroundMode?: UndergroundMode | null;
+      variantId?: string;
+    }
   ): void {
     const status: PlacementValidity =
       typeof validOrStatus === "boolean"
@@ -369,17 +448,41 @@ export class PlacementGhost {
         tileX,
         tileY,
         direction,
-        options.undergroundMode
+        options.undergroundMode,
+        options.variantId
       );
     }
 
+    const variantId = options?.variantId;
     const effectiveUgMode: UndergroundMode | null | undefined =
       building === "underground_belt"
         ? (ugAnalysis?.mode ?? options?.undergroundMode ?? "in")
         : undefined;
     const textureVariant =
       building === "underground_belt" && effectiveUgMode === "out" ? "out" : undefined;
-    const textureKey = `${getBuildingTextureKey(building, direction, 0, textureVariant)}_ok`;
+    const steamExtra =
+      building === "coal_generator" && variantId === "steam_turbine"
+        ? {
+            inland: options?.world
+              ? !isSteamTurbineLakeside(options.world, {
+                  x: tileX,
+                  y: tileY,
+                  type: building,
+                  variantId,
+                })
+              : false,
+          }
+        : undefined;
+    const textureKey = getBuildingTextureKey(
+      building,
+      direction,
+      0,
+      textureVariant,
+      effectiveUgMode ?? undefined,
+      false,
+      variantId,
+      steamExtra
+    );
     if (!this.sprite) {
       this.sprite = this.scene.add.sprite(0, 0, textureKey);
       this.sprite.setOrigin?.(0.5, 0.75);
@@ -391,10 +494,12 @@ export class PlacementGhost {
       this.sprite.setDepth(GHOST_DEPTH);
     }
 
-    const isHub = building === "hub";
-    const screenPos = isHub
-      ? tileToScreen(tileX + 0.5, tileY + 0.5)
-      : tileToScreen(tileX, tileY);
+    const footprint = getBuildingFootprint(building, variantId);
+    const isMultiTile = footprint.width > 1 || footprint.height > 1;
+    const screenPos = tileToScreen(
+      tileX + (footprint.width - 1) * 0.5,
+      tileY + (footprint.height - 1) * 0.5
+    );
     this.sprite.setPosition(screenPos.x, screenPos.y);
     if (ugAnalysis?.status === "out_of_range") {
       this.sprite.setTint?.(0xf59e0b);
@@ -413,8 +518,8 @@ export class PlacementGhost {
     this.graphics.clear();
 
     const color = getPlacementStatusColor(status);
-    const diamond = isHub
-      ? getRectDiamondPoints(tileX, tileY, 2, 2)
+    const diamond = isMultiTile
+      ? getRectDiamondPoints(tileX, tileY, footprint.width, footprint.height)
       : getTileDiamondPoints(tileX, tileY);
 
     this.graphics.fillStyle(color, 0.14);
@@ -425,21 +530,26 @@ export class PlacementGhost {
     tracePolygon(this.graphics, diamond);
     this.graphics.strokePath();
 
-    // Render existing placed sensors' 3x3 protection zones when placing a sensor or thermal machine
+    // Render existing placed sensors' protection zones when placing a sensor or thermal machine
     if (
       options?.world &&
-      (building === "sensor" || THERMAL_MACHINE_TYPES.has(building))
+      (building === "sensor" ||
+        THERMAL_MACHINE_TYPES.has(building) ||
+        variantId === "strip_excavator")
     ) {
       for (const placed of Object.values(options.world.buildings)) {
         if (placed.type !== "sensor") continue;
         if (building === "sensor" && placed.x === tileX && placed.y === tileY) continue;
-        drawSensorProtectionZone(this.graphics, placed.x, placed.y, placed.faulted, 0.7);
+        const range = placed.variantId === "wide_radar" ? 2 : 1;
+        drawSensorProtectionZone(this.graphics, placed.x, placed.y, placed.faulted, 0.7, range);
       }
     }
 
-    // Sensor 3x3 Chebyshev monitoring perimeter outline on placement ghost
+    // Sensor 3x3 (standard) or 5x5 (wide_radar) Chebyshev monitoring perimeter outline on placement ghost
     if (building === "sensor") {
-      const sensorRange = getRectDiamondPoints(tileX - 1, tileY - 1, 3, 3);
+      const range = variantId === "wide_radar" ? 2 : 1;
+      const span = range * 2 + 1;
+      const sensorRange = getRectDiamondPoints(tileX - range, tileY - range, span, span);
       this.graphics.lineStyle(1.5, 0x34b89a, 0.65);
       tracePolygon(this.graphics, sensorRange);
       this.graphics.strokePath();
@@ -518,7 +628,8 @@ export class PlacementGhost {
       building,
       direction,
       effectiveUgMode,
-      1
+      1,
+      variantId
     );
 
     // Draw isometric direction arrow from footprint center (sensor uses 3x3 zone only)
@@ -593,7 +704,11 @@ export class PlacementGhost {
     building: BuildingType,
     direction: Direction,
     validOrStatus: boolean | PlacementValidity = true,
-    options?: { world?: WorldState; undergroundMode?: UndergroundMode | null }
+    options?: {
+      world?: WorldState;
+      undergroundMode?: UndergroundMode | null;
+      variantId?: string;
+    }
   ): void {
     this.show(tileX, tileY, building, direction, validOrStatus, options);
   }
@@ -795,12 +910,48 @@ export class ModeOverlay {
   private mode: "place" | "pan" | "demolish" | "inspect" = "place";
   private hoveredTile: { x: number; y: number } | null = null;
   private selectedTile: { x: number; y: number } | null = null;
+  private world: WorldState | null = null;
   private lastViewportKey: string | null = null;
+  private lastResolvedFootprintKey: string | null = null;
   private isHidden = false;
   private activeHighlights: WebMcpHighlightEntry[] = [];
 
   constructor(scene: Scene) {
     this.scene = scene;
+  }
+
+  /**
+   * Bind current WorldState for resolving multi-tile (2x2) building footprints on hover/select/highlight.
+   */
+  setWorld(world: WorldState | null): void {
+    this.world = world;
+  }
+
+  private resolveTileFootprint(
+    x: number,
+    y: number,
+    world: WorldState | null = this.world
+  ): { x: number; y: number; width: number; height: number } {
+    if (world) {
+      const building = resolveBuildingAt(world, x, y);
+      if (building) {
+        const fp = getBuildingFootprint(building.type, building.variantId);
+        return { x: building.x, y: building.y, width: fp.width, height: fp.height };
+      }
+    }
+    return { x, y, width: 1, height: 1 };
+  }
+
+  private computeActiveFootprintKey(): string {
+    if (this.mode === "demolish" && this.hoveredTile) {
+      const fp = this.resolveTileFootprint(this.hoveredTile.x, this.hoveredTile.y);
+      return `d:${fp.x},${fp.y},${fp.width},${fp.height}`;
+    }
+    if (this.mode === "inspect" && this.selectedTile) {
+      const fp = this.resolveTileFootprint(this.selectedTile.x, this.selectedTile.y);
+      return `i:${fp.x},${fp.y},${fp.width},${fp.height}`;
+    }
+    return "";
   }
 
   private isGridMode(
@@ -896,6 +1047,9 @@ export class ModeOverlay {
     if (this.graphics === null || this.isHidden || !propertyUnchanged) {
       return false;
     }
+    if (this.computeActiveFootprintKey() !== this.lastResolvedFootprintKey) {
+      return false;
+    }
     if (!this.isGridMode()) {
       return true;
     }
@@ -920,7 +1074,10 @@ export class ModeOverlay {
   /**
    * Update the hovered tile for demolish mode
    */
-  setHoveredTile(x: number | null, y: number | null): void {
+  setHoveredTile(x: number | null, y: number | null, world?: WorldState | null): void {
+    if (world !== undefined) {
+      this.world = world;
+    }
     const nextHovered = x === null || y === null ? null : { x, y };
     const isSame =
       (this.hoveredTile === null && nextHovered === null) ||
@@ -938,7 +1095,10 @@ export class ModeOverlay {
   /**
    * Update the selected tile for inspect mode
    */
-  setSelectedTile(x: number | null, y: number | null): void {
+  setSelectedTile(x: number | null, y: number | null, world?: WorldState | null): void {
+    if (world !== undefined) {
+      this.world = world;
+    }
     const nextSelected = x === null || y === null ? null : { x, y };
     const isSame =
       (this.selectedTile === null && nextSelected === null) ||
@@ -961,15 +1121,17 @@ export class ModeOverlay {
   }
 
   /**
-   * Highlight a single tile for WebMCP tool feedback (WEBMCP_HIGHLIGHT_DEPTH = 2800)
+   * Highlight a single tile (or full multi-tile building footprint if resolved in world) for WebMCP tool feedback
    */
   highlightTile(
     x: number,
     y: number,
     durationMs: number = 1500,
-    nowMs: number = Date.now()
+    nowMs: number = Date.now(),
+    world?: WorldState | null
   ): void {
-    this.highlightRect(x, y, 1, 1, durationMs, nowMs);
+    const fp = this.resolveTileFootprint(x, y, world ?? this.world);
+    this.highlightRect(fp.x, fp.y, fp.width, fp.height, durationMs, nowMs);
   }
 
   /**
@@ -1109,6 +1271,7 @@ export class ModeOverlay {
       this.drawInspectSelection(this.selectedTile.x, this.selectedTile.y);
     }
 
+    this.lastResolvedFootprintKey = this.computeActiveFootprintKey();
     this.updateHighlight();
     this.graphics.setVisible(true);
   }
@@ -1156,12 +1319,16 @@ export class ModeOverlay {
   }
 
   /**
-   * Draw a red dashed isometric diamond around the hovered tile in demolish mode
+   * Draw a red dashed isometric diamond around the hovered tile/building footprint in demolish mode
    */
   private drawDemolishHover(x: number, y: number): void {
     if (!this.graphics) return;
 
-    const diamond = getTileDiamondPoints(x, y);
+    const fp = this.resolveTileFootprint(x, y);
+    const diamond =
+      fp.width > 1 || fp.height > 1
+        ? getRectDiamondPoints(fp.x, fp.y, fp.width, fp.height)
+        : getTileDiamondPoints(x, y);
     this.graphics.lineStyle(2, 0xff0000, 0.85);
     this.graphics.beginPath();
 
@@ -1181,25 +1348,38 @@ export class ModeOverlay {
   }
 
   /**
-   * Draw a cyan solid isometric diamond around the selected tile in inspect mode
+   * Draw a cyan solid isometric diamond around the selected tile/building footprint in inspect mode
    */
   private drawInspectSelection(x: number, y: number): void {
     if (!this.graphics) return;
 
-    const diamond = getTileDiamondPoints(x, y);
+    const fp = this.resolveTileFootprint(x, y);
+    const diamond =
+      fp.width > 1 || fp.height > 1
+        ? getRectDiamondPoints(fp.x, fp.y, fp.width, fp.height)
+        : getTileDiamondPoints(x, y);
     this.graphics.lineStyle(3, 0x00ffff, 0.9);
     tracePolygon(this.graphics, diamond);
     this.graphics.strokePath();
   }
 
   /**
-   * Update port indicators and sensor 3x3 protection zones for inspected/hovered buildings.
+   * Update port indicators and sensor protection zones for inspected/hovered buildings.
    */
   setInspectionContext(
     world: WorldState | null,
     inspectedBuilding: BuildingState | null,
     hoveredBuilding: BuildingState | null = null
   ): void {
+    this.world = world;
+    if (
+      this.graphics !== null &&
+      !this.isHidden &&
+      this.computeActiveFootprintKey() !== this.lastResolvedFootprintKey
+    ) {
+      this.update();
+    }
+
     const showInspected = inspectedBuilding !== null;
     const showHovered =
       hoveredBuilding !== null &&
@@ -1219,35 +1399,43 @@ export class ModeOverlay {
     this.detailGraphics.setDepth(OVERLAY_DEPTH + 5);
     this.detailGraphics.clear();
 
-    // Render all placed sensors' 3x3 zones when inspecting any sensor or thermal machine
+    // Render all placed sensors' zones when inspecting any sensor or thermal machine
     const inspectedNeedsSensorZones =
       inspectedBuilding !== null &&
       (inspectedBuilding.type === "sensor" ||
-        THERMAL_MACHINE_TYPES.has(inspectedBuilding.type));
+        THERMAL_MACHINE_TYPES.has(inspectedBuilding.type) ||
+        inspectedBuilding.variantId === "strip_excavator");
     const hoveredIsSensor = hoveredBuilding?.type === "sensor";
 
     if (world && inspectedNeedsSensorZones) {
       for (const candidate of Object.values(world.buildings)) {
         if (candidate.type !== "sensor") continue;
+        const range = candidate.variantId === "wide_radar" ? 2 : 1;
         drawSensorProtectionZone(
           this.detailGraphics,
           candidate.x,
           candidate.y,
           candidate.faulted,
-          1
+          1,
+          range
         );
       }
     } else if (hoveredIsSensor && hoveredBuilding) {
+      const range = hoveredBuilding.variantId === "wide_radar" ? 2 : 1;
       drawSensorProtectionZone(
         this.detailGraphics,
         hoveredBuilding.x,
         hoveredBuilding.y,
         hoveredBuilding.faulted,
-        0.75
+        0.75,
+        range
       );
     }
 
     if (inspectedBuilding) {
+      if (world && inspectedBuilding.type === "underground_belt") {
+        this.drawUndergroundInspectionSpan(world, inspectedBuilding, 1);
+      }
       drawPortIndicators(
         this.detailGraphics,
         inspectedBuilding.x,
@@ -1255,11 +1443,15 @@ export class ModeOverlay {
         inspectedBuilding.type,
         inspectedBuilding.direction,
         inspectedBuilding.undergroundMode,
-        1
+        1,
+        inspectedBuilding.variantId
       );
     }
 
     if (showHovered && hoveredBuilding) {
+      if (world && hoveredBuilding.type === "underground_belt") {
+        this.drawUndergroundInspectionSpan(world, hoveredBuilding, 0.75);
+      }
       drawPortIndicators(
         this.detailGraphics,
         hoveredBuilding.x,
@@ -1267,11 +1459,65 @@ export class ModeOverlay {
         hoveredBuilding.type,
         hoveredBuilding.direction,
         hoveredBuilding.undergroundMode,
-        0.75
+        0.75,
+        hoveredBuilding.variantId
       );
     }
 
     this.detailGraphics.setVisible(true);
+  }
+
+  private drawUndergroundInspectionSpan(
+    world: WorldState,
+    building: BuildingState,
+    alphaScale: number
+  ): void {
+    if (!this.detailGraphics) return;
+    const analysis = analyzeUndergroundGhostLink(
+      world,
+      building.x,
+      building.y,
+      building.direction,
+      building.undergroundMode ?? "in",
+      building.variantId
+    );
+    if (!analysis) return;
+
+    const originPos = tileToScreen(building.x, building.y);
+    if (analysis.guideEndTile) {
+      const endPos = tileToScreen(analysis.guideEndTile.x, analysis.guideEndTile.y);
+      drawDashedIsoLine(
+        this.detailGraphics,
+        originPos.x,
+        originPos.y,
+        endPos.x,
+        endPos.y,
+        0x94a3b8,
+        0.45 * alphaScale,
+        1.5
+      );
+      const reachDiamond = getTileDiamondPoints(
+        analysis.guideEndTile.x,
+        analysis.guideEndTile.y
+      );
+      this.detailGraphics.lineStyle(1, 0x94a3b8, 0.45 * alphaScale);
+      tracePolygon(this.detailGraphics, reachDiamond);
+      this.detailGraphics.strokePath();
+    }
+
+    if (analysis.status === "paired" && analysis.partner) {
+      const partnerPos = tileToScreen(analysis.partner.x, analysis.partner.y);
+      drawDashedIsoLine(
+        this.detailGraphics,
+        originPos.x,
+        originPos.y,
+        partnerPos.x,
+        partnerPos.y,
+        0x34b89a,
+        0.85 * alphaScale,
+        2
+      );
+    }
   }
 
   /**
@@ -1289,6 +1535,7 @@ export class ModeOverlay {
     this.clearHighlight();
     this.isHidden = true;
     this.lastViewportKey = null;
+    this.lastResolvedFootprintKey = null;
   }
 
   /**
@@ -1310,5 +1557,7 @@ export class ModeOverlay {
     this.activeHighlights = [];
     this.isHidden = false;
     this.lastViewportKey = null;
+    this.lastResolvedFootprintKey = null;
+    this.world = null;
   }
 }

@@ -2,7 +2,7 @@
 // Pure TypeScript - ZERO imports or references to Phaser, window, document
 
 import type { WorldState, BuildingState, Tile, Direction, MaterialId, RecipeId } from "./types";
-import { RECIPE_CATALOG, MINING_INTERVAL, BELT_MOVE_INTERVAL, MAX_OUTPUT_BUFFER } from "./catalog";
+import { RECIPE_CATALOG, MINING_INTERVAL, MAX_OUTPUT_BUFFER, getBeltMoveInterval } from "./catalog";
 import { directionDelta, inBounds, nextRandom } from "./world";
 import {
   processFilterSplitters,
@@ -28,8 +28,124 @@ import { updateQuestProgress, processQuests } from "./quests";
 import { updateSpmStats } from "./stats";
 import { TICKS_PER_MINUTE } from "./constants";
 import { canAcceptItem, canAcceptBeltItem, canAcceptFromDirection, addItemToBuilding, addToBuffer, countBufferItems, transferItem } from "./buffers";
+import { captureUtilizationPreStep, recordUtilizationTick } from "./utilization";
+import { syncAgentAp } from "./agentPolicy";
+import {
+  getActiveMinerDepositTiles,
+  getBuildingFrontOutputPorts,
+  getVariantDef,
+  getVariantSlagChance,
+  getVariantSpeedMultiplier,
+} from "./variants";
 
 const MAX_DELIVERY_HISTORY_TICKS = TICKS_PER_MINUTE * 10;
+
+function drainOutputBufferAcrossPorts(world: WorldState, building: BuildingState): void {
+  const ports = getBuildingFrontOutputPorts(building);
+  if (ports.length === 1) {
+    const port = ports[0]!;
+    if (!inBounds(world, port.targetX, port.targetY)) return;
+    const targetTile = world.tiles[port.targetY]![port.targetX]!;
+    if (!targetTile.buildingId) return;
+    const targetBuilding = world.buildings[targetTile.buildingId];
+    if (!targetBuilding) return;
+
+    for (const [material, amount] of Object.entries(building.outputBuffer)) {
+      if ((amount || 0) <= 0) continue;
+      const matKey = material as MaterialId;
+      if (canAcceptItem(targetBuilding, matKey, port.direction)) {
+        transferItem(building.outputBuffer, targetBuilding, matKey, amount!, world.tick, port.direction);
+      }
+    }
+    return;
+  }
+
+  // 2x2 buildings have 2 front output ports: [frontLeft, frontRight]
+  if (building.outputSplit === "slag_right") {
+    const leftPort = ports[0]!;
+    const rightPort = ports[1]!;
+    for (const [material, amount] of Object.entries(building.outputBuffer)) {
+      if ((amount || 0) <= 0) continue;
+      const matKey = material as MaterialId;
+      const targetPort = matKey === "slag" ? rightPort : leftPort;
+      if (!inBounds(world, targetPort.targetX, targetPort.targetY)) continue;
+      const targetTile = world.tiles[targetPort.targetY]![targetPort.targetX]!;
+      if (!targetTile.buildingId) continue;
+      const targetBuilding = world.buildings[targetTile.buildingId];
+      if (!targetBuilding) continue;
+      if (canAcceptItem(targetBuilding, matKey, targetPort.direction)) {
+        transferItem(building.outputBuffer, targetBuilding, matKey, amount!, world.tick, targetPort.direction);
+      }
+    }
+    return;
+  }
+
+  // "balanced" (default): round-robin across front ports with same-tick fallback
+  for (const [material, amount] of Object.entries(building.outputBuffer)) {
+    let remaining = amount || 0;
+    if (remaining <= 0) continue;
+    const matKey = material as MaterialId;
+
+    while (remaining > 0) {
+      const startIdx = building.roundRobinIndex % ports.length;
+      let sent = false;
+      for (let offset = 0; offset < ports.length; offset++) {
+        const idx = (startIdx + offset) % ports.length;
+        const port = ports[idx]!;
+        if (!inBounds(world, port.targetX, port.targetY)) continue;
+        const targetTile = world.tiles[port.targetY]![port.targetX]!;
+        if (!targetTile.buildingId) continue;
+        const targetBuilding = world.buildings[targetTile.buildingId];
+        if (!targetBuilding) continue;
+        if (canAcceptItem(targetBuilding, matKey, port.direction)) {
+          const moved = transferItem(building.outputBuffer, targetBuilding, matKey, 1, world.tick, port.direction);
+          if (moved > 0) {
+            building.roundRobinIndex = (idx + 1) % ports.length;
+            remaining--;
+            sent = true;
+            break;
+          }
+        }
+      }
+      if (!sent) break;
+    }
+  }
+}
+
+function pushSingleMinedItem(world: WorldState, building: BuildingState, material: MaterialId): void {
+  const ports = getBuildingFrontOutputPorts(building);
+  if (ports.length === 1) {
+    const port = ports[0]!;
+    if (inBounds(world, port.targetX, port.targetY)) {
+      const targetTile = world.tiles[port.targetY]![port.targetX]!;
+      if (targetTile.buildingId) {
+        const targetBuilding = world.buildings[targetTile.buildingId];
+        if (targetBuilding && canAcceptItem(targetBuilding, material, port.direction)) {
+          addItemToBuilding(targetBuilding, material, world.tick);
+          return;
+        }
+      }
+    }
+    addToBuffer(building.outputBuffer, material, 1);
+    return;
+  }
+
+  const startIdx = building.roundRobinIndex % ports.length;
+  for (let offset = 0; offset < ports.length; offset++) {
+    const idx = (startIdx + offset) % ports.length;
+    const port = ports[idx]!;
+    if (!inBounds(world, port.targetX, port.targetY)) continue;
+    const targetTile = world.tiles[port.targetY]![port.targetX]!;
+    if (!targetTile.buildingId) continue;
+    const targetBuilding = world.buildings[targetTile.buildingId];
+    if (targetBuilding && canAcceptItem(targetBuilding, material, port.direction)) {
+      addItemToBuilding(targetBuilding, material, world.tick);
+      building.roundRobinIndex = (idx + 1) % ports.length;
+      return;
+    }
+  }
+  addToBuffer(building.outputBuffer, material, 1);
+}
 
 /**
  * Process miners on tiles with deposits
@@ -39,33 +155,14 @@ function processMiners(world: WorldState): void {
   for (const building of Object.values(world.buildings)) {
     if (building.type !== "miner") continue;
 
-    const tile = world.tiles[building.y]![building.x]!;
-
-    // Drain accumulated output buffer to the forward building every tick,
+    // Drain accumulated output buffer to the forward building(s) every tick,
     // even when faulted (consistent with processCraftingBuildings and processRecyclers)
-    const { dx, dy } = directionDelta(building.direction);
-    const targetX = building.x + dx;
-    const targetY = building.y + dy;
-
-    if (inBounds(world, targetX, targetY)) {
-      const targetTile = world.tiles[targetY]![targetX]!;
-      if (targetTile.buildingId) {
-        const targetBuilding = world.buildings[targetTile.buildingId];
-        if (targetBuilding) {
-          for (const [material, amount] of Object.entries(building.outputBuffer)) {
-            if ((amount || 0) <= 0) continue;
-            const matKey = material as MaterialId;
-            if (canAcceptItem(targetBuilding, matKey, building.direction)) {
-              transferItem(building.outputBuffer, targetBuilding, matKey, amount!, world.tick, building.direction);
-            }
-          }
-        }
-      }
-    }
+    drainOutputBufferAcrossPorts(world, building);
 
     if (building.faulted) continue; // Skip faulted buildings
 
-    if (!tile.deposit || tile.deposit.remaining <= 0) {
+    const activeTiles = getActiveMinerDepositTiles(world, building);
+    if (activeTiles.length === 0) {
       if (countBufferItems(building.outputBuffer) < MAX_OUTPUT_BUFFER) {
         building.idleTicks++;
       }
@@ -76,38 +173,44 @@ function processMiners(world: WorldState): void {
     // do not advance craftProgress, consume the deposit, or add to the buffer
     if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) continue;
 
-    // Mine at power- and endless-research-scaled rate with fractional overflow
+    const variantDef = getVariantDef("miner", building.variantId);
+    const variantSpeed = variantDef.speedMultiplier ?? 1.0;
+    const consumeMult = variantDef.depositConsumeMultiplier ?? 1.0;
+
+    // Mine at power-, endless-research-, and variant-scaled rate with fractional overflow
     building.idleTicks = 0;
-    building.craftProgress += minerSpeed;
+    building.craftProgress += minerSpeed * variantSpeed;
 
     while (building.craftProgress >= MINING_INTERVAL) {
-      if (tile.deposit.remaining <= 0 || countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) {
+      const currentActiveTiles = getActiveMinerDepositTiles(world, building);
+      if (currentActiveTiles.length === 0 || countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) {
         building.craftProgress = 0;
         break;
       }
       building.craftProgress -= MINING_INTERVAL;
 
-      const material = tile.deposit.material;
-      tile.deposit.remaining--;
-
-      // Try to push to output buffer or adjacent building
-      if (inBounds(world, targetX, targetY)) {
-        const targetTile = world.tiles[targetY]![targetX]!;
-        if (targetTile.buildingId) {
-          const targetBuilding = world.buildings[targetTile.buildingId];
-          // Check if target can accept items (belt, splitter, smelter, assembler, hub)
-          if (targetBuilding && canAcceptItem(targetBuilding, material, building.direction)) {
-            addItemToBuilding(targetBuilding, material, world.tick);
-          } else {
-            // Add to output buffer
-            addToBuffer(building.outputBuffer, material, 1);
-          }
-        } else {
-          // Empty space - add to output buffer
-          addToBuffer(building.outputBuffer, material, 1);
+      for (const depositTile of currentActiveTiles) {
+        if (!depositTile.deposit || depositTile.deposit.remaining <= 0) continue;
+        if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) {
+          building.craftProgress = 0;
+          break;
         }
-      } else {
-        addToBuffer(building.outputBuffer, material, 1);
+
+        const material = depositTile.deposit.material;
+        if (consumeMult === 1.0) {
+          depositTile.deposit.remaining--;
+        } else {
+          const nextAcc = (building.depositConsumeAcc ?? 0) + consumeMult;
+          const deduct = Math.min(depositTile.deposit.remaining, Math.floor(nextAcc + 1e-12));
+          building.depositConsumeAcc = Math.max(0, nextAcc - deduct);
+          depositTile.deposit.remaining -= deduct;
+        }
+
+        pushSingleMinedItem(world, building, material);
+
+        if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) {
+          break;
+        }
       }
     }
   }
@@ -152,9 +255,12 @@ function processCraftingBuildings(world: WorldState): void {
       continue;
     }
 
+    const variantDef = getVariantDef(building.type, building.variantId);
+    const variantSpeed = getVariantSpeedMultiplier(building);
+
     // Advance craft progress
     building.idleTicks = 0;
-    building.craftProgress += craftSpeed;
+    building.craftProgress += craftSpeed * variantSpeed;
 
     // Complete crafting cycles while craftProgress >= recipe.craftTicks (supporting fractional overflow)
     while (building.craftProgress >= recipe.craftTicks) {
@@ -186,48 +292,44 @@ function processCraftingBuildings(world: WorldState): void {
         building.inputBuffer[matKey] = Math.max(0, (building.inputBuffer[matKey] || 0) - amount!);
       }
 
+      // Apply deterministic input rebate (e.g., cleanroom_fab 15% rebate to world.stockpile)
+      if (variantDef.inputRebateRate && variantDef.inputRebateRate > 0) {
+        building.rebateAcc ??= {};
+        world.stockpile ??= {};
+        for (const [mat, amount] of Object.entries(inputs)) {
+          if (amount === undefined || amount <= 0) continue;
+          const matKey = mat as MaterialId;
+          const nextAcc = (building.rebateAcc[matKey] ?? 0) + amount * variantDef.inputRebateRate;
+          const refund = Math.floor(nextAcc + 1e-12);
+          building.rebateAcc[matKey] = Math.max(0, nextAcc - refund);
+          if (refund > 0) {
+            world.stockpile[matKey] = (world.stockpile[matKey] ?? 0) + refund;
+          }
+        }
+      }
+
       // Add outputs to output buffer
       for (const [mat, amount] of Object.entries(recipe.outputs)) {
         const matKey = mat as MaterialId;
         addToBuffer(building.outputBuffer, matKey, amount!);
       }
 
-      // Emit slag probabilistically if recipe has slagChance (never exceed MAX_OUTPUT_BUFFER)
-      if (recipe.slagChance !== undefined && recipe.slagChance > 0) {
+      // Emit slag probabilistically if effective slagChance > 0 (never exceed MAX_OUTPUT_BUFFER)
+      const effectiveSlagChance = getVariantSlagChance(building, recipe.slagChance);
+      if (effectiveSlagChance > 0) {
         const { value, nextState } = nextRandom(world.rngState);
         world.rngState = nextState;
-        if (value < recipe.slagChance && countBufferItems(building.outputBuffer) < MAX_OUTPUT_BUFFER) {
+        if (value < effectiveSlagChance && countBufferItems(building.outputBuffer) < MAX_OUTPUT_BUFFER) {
           addToBuffer(building.outputBuffer, "slag", 1);
         }
       }
     }
   }
 
-  // Push output buffer items to adjacent buildings
+  // Push output buffer items to adjacent buildings (handles 1x1 and 2x2 front ports + outputSplit)
   for (const building of Object.values(world.buildings)) {
     if (building.type !== "smelter" && building.type !== "assembler") continue;
-
-    const { dx, dy } = directionDelta(building.direction);
-    const targetX = building.x + dx;
-    const targetY = building.y + dy;
-
-    if (!inBounds(world, targetX, targetY)) continue;
-
-    const targetTile = world.tiles[targetY]![targetX]!;
-    if (!targetTile.buildingId) continue;
-
-    const targetBuilding = world.buildings[targetTile.buildingId];
-    if (!targetBuilding) continue;
-
-    // Try to push each item in output buffer
-    for (const [material, amount] of Object.entries(building.outputBuffer)) {
-      if ((amount || 0) <= 0) continue;
-      const matKey = material as MaterialId;
-
-      if (canAcceptItem(targetBuilding, matKey, building.direction)) {
-        transferItem(building.outputBuffer, targetBuilding, matKey, amount!, world.tick, building.direction);
-      }
-    }
+    drainOutputBufferAcrossPorts(world, building);
   }
 }
 
@@ -272,12 +374,13 @@ function processSingleBelt(world: WorldState, building: BuildingState): void {
   if (building.blockedTicks === undefined) building.blockedTicks = 0;
   if (building.beltItems.length === 0) return;
 
-  // Enforce strict 6.0/s send pacing (1 item per BELT_MOVE_INTERVAL ticks)
-  if (world.tick - (building.lastSentTick ?? -BELT_MOVE_INTERVAL) < BELT_MOVE_INTERVAL) return;
+  // Enforce strict send pacing (1 item per moveInterval ticks)
+  const moveInterval = getBeltMoveInterval(building);
+  if (world.tick - (building.lastSentTick ?? -moveInterval) < moveInterval) return;
 
   const item = building.beltItems[0]!;
-  // Enforce BELT_MOVE_INTERVAL dwell time on belt
-  if (world.tick - item.movedAtTick < BELT_MOVE_INTERVAL) return;
+  // Enforce dwell time on belt
+  if (world.tick - item.movedAtTick < moveInterval) return;
 
   const { dx, dy } = directionDelta(building.direction);
   const targetX = building.x + dx;
@@ -541,6 +644,7 @@ function pruneDeliveryHistory(world: WorldState): void {
  */
 export function stepTick(world: WorldState): void {
   world.tick++;
+  const utilizationPreStep = captureUtilizationPreStep(world);
 
   // 0. Process coal generators and compute global power grid
   processCoalGenerators(world);
@@ -591,6 +695,10 @@ export function stepTick(world: WorldState): void {
       }
     }
   }
+
+  // 14. Record 600-tick rolling utilization window & sync AP regeneration
+  recordUtilizationTick(world, utilizationPreStep);
+  syncAgentAp(world);
 }
 
 /**

@@ -318,11 +318,12 @@ describe("Production Ratios at 60 TPS", () => {
 describe("Tech Catalog", () => {
   const expectedTechIds: string[] = [
     "filter_splitter", "underground_belt", "high_efficiency",
-    "sensor", "recycler", "advanced_smelting", "electronics", "automation"
+    "sensor", "recycler", "advanced_smelting", "electronics", "automation",
+    "heavy_industry", "precision_engineering", "express_logistics", "wide_telemetry",
   ];
 
-  it("should have all 8 tech entries", () => {
-    expect(Object.keys(TECH_CATALOG).length).toBe(8);
+  it("should have all 12 tech entries", () => {
+    expect(Object.keys(TECH_CATALOG).length).toBe(12);
     for (const id of expectedTechIds) {
       expect(TECH_CATALOG[id]).toBeDefined();
     }
@@ -341,7 +342,7 @@ describe("Tech Catalog", () => {
     }
   });
 
-  it("should have correct costs matching specification (2,200 RP total)", () => {
+  it("should have correct costs matching specification (2,890 RP total)", () => {
     expect(TECH_CATALOG["filter_splitter"]!.cost).toBe(80);
     expect(TECH_CATALOG["underground_belt"]!.cost).toBe(80);
     expect(TECH_CATALOG["sensor"]!.cost).toBe(100);
@@ -350,8 +351,12 @@ describe("Tech Catalog", () => {
     expect(TECH_CATALOG["advanced_smelting"]!.cost).toBe(240);
     expect(TECH_CATALOG["electronics"]!.cost).toBe(460);
     expect(TECH_CATALOG["automation"]!.cost).toBe(900);
+    expect(TECH_CATALOG["heavy_industry"]!.cost).toBe(180);
+    expect(TECH_CATALOG["precision_engineering"]!.cost).toBe(180);
+    expect(TECH_CATALOG["express_logistics"]!.cost).toBe(160);
+    expect(TECH_CATALOG["wide_telemetry"]!.cost).toBe(170);
     const total = Object.values(TECH_CATALOG).reduce((s, t) => s + t.cost, 0);
-    expect(total).toBe(2200);
+    expect(total).toBe(2890);
   });
 
   it("should have correct prerequisites for each tech", () => {
@@ -363,6 +368,10 @@ describe("Tech Catalog", () => {
     expect(TECH_CATALOG["advanced_smelting"]!.prerequisites).toEqual(["filter_splitter"]);
     expect(TECH_CATALOG["electronics"]!.prerequisites).toEqual(["advanced_smelting"]);
     expect(TECH_CATALOG["automation"]!.prerequisites).toEqual(["electronics"]);
+    expect(TECH_CATALOG["heavy_industry"]!.prerequisites).toEqual(["sensor"]);
+    expect(TECH_CATALOG["precision_engineering"]!.prerequisites).toEqual(["filter_splitter"]);
+    expect(TECH_CATALOG["express_logistics"]!.prerequisites).toEqual(["underground_belt"]);
+    expect(TECH_CATALOG["wide_telemetry"]!.prerequisites).toEqual(["sensor", "advanced_smelting"]);
   });
 
   it("should have correct unlocks for each tech", () => {
@@ -378,6 +387,10 @@ describe("Tech Catalog", () => {
     expect(TECH_CATALOG["electronics"]!.unlocks).toContain("circuit_board");
     expect(TECH_CATALOG["electronics"]!.unlocks).toContain("microchip");
     expect(TECH_CATALOG["automation"]!.unlocks).toContain("automation_module");
+    expect(TECH_CATALOG["heavy_industry"]!.unlocks).toEqual(["strip_excavator", "arc_smelter", "press_assembler", "steam_turbine"]);
+    expect(TECH_CATALOG["precision_engineering"]!.unlocks).toEqual(["deep_bore", "recuperative_kiln", "cleanroom_fab", "solar_array", "refining_separator"]);
+    expect(TECH_CATALOG["express_logistics"]!.unlocks).toEqual(["express_belt", "buffer_belt", "long_bridge"]);
+    expect(TECH_CATALOG["wide_telemetry"]!.unlocks).toEqual(["wide_radar"]);
   });
 });
 

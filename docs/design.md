@@ -9,7 +9,11 @@
 - **UI 表示言語**: **日本語 UI**（施設名・物質名・HUD・ミッション・インスペクタ・操作ガイドは日本語で統一。WebMCP のツール名・JSON Schema・返却ペイロードは AI エージェント精度のため **英語** とする）
 - **AI 連携方式**: **WebMCP（`document.modelContext` / `navigator.modelContext` フォールバック）のみ**
   - `window.ai` / `LanguageModel`（Prompt API）および BYOK（外部 LLM API キー設定 UI・サーバー通信）は**実装しない**。
-  - 静的サイト（GitHub Pages）上で完結し、外部のブラウザ AI エージェントへプレイヤー操作と完全対称な構造化ツール（全 13 ツール）を公開する。
+  - 静的サイト（GitHub Pages）上で完結し、外部のブラウザ AI エージェントへ構造化ツール（全 13 ツール）を公開する。
+- **手動 / WebMCP 対称性原則**:
+  - 工場物理・建設/解体/修理/回転ルール・全 64×64 マップへのアクセス・工場テック研究（`unlock_tech`、初期状態から常時利用可能）は**プレイヤーと WebMCP で 100% 対称**。
+  - **AI のツール能力拡張のみ（3 ブランチ / 8 ノード・計 1,135 RP）がプレイヤー手動専売**であり、HUD「研究」ドロワー内の **「AI ツール拡張（手動）」** タブから同一の RP・ハブ備蓄を消費して解放する。
+  - AI 側の制約は電力消費（**0 kW**）ではなく **AP（Action Points）時間スロットル** と段階的ツール／情報スコープ解放によって表現される（wait/sleep ツールは持たず、AP 不足時は `INSUFFICIENT_AP` を返却して時間経過での自然回復を待つ）。
 
 ---
 
@@ -19,67 +23,74 @@
 | :--- | :--- |
 | ビルド / 言語 | Vite 6 + TypeScript 5.7（`strict: true`, `noUncheckedIndexedAccess: true`, `isolatedModules: true`） |
 | 2D ゲームエンジン | Phaser 3（`pixelArt: true`, `roundPixels: true`, `antialias: false`） |
-| テスト | Vitest 3（非対話単発実行 `vitest run`） |
+| テスト | Vitest 3（`48` テストファイル、`1,390+` テスト、非対話単発実行 `vitest run`） |
 | デプロイ | GitHub Pages（Vite `base: '/factory-game/'` + `.github/workflows/deploy-pages.yml`） |
 
 ### アーキテクチャ境界（関心の厳密分離）
 
-Phaser やブラウザ DOM に依存せずにシミュレーションと WebMCP ハンドラを高速・決定論的に検証するため、以下の 4 層へ分離する。`src/sim/` は `phaser`, `window`, `document`, `localStorage` を一切参照しない。
+Phaser やブラウザ DOM に依存せずにシミュレーションと WebMCP ハンドラを高速・決定論的に検証するため、以下の 4 層へ分離する。`src/sim/` は `phaser`, `window`, `document`, `localStorage`, `src/webmcp/`, `src/game/`, `src/ui/` を一切参照せず、`src/webmcp/` は `manualUnlockToolNode` を一切インポートしない。
 
 ```text
 src/
 ├── sim/                    # 純 TypeScript ヘッドレスシミュレーション（DOM / Phaser / Storage 完全非依存）
-│   ├── types.ts            # Direction, MaterialId, BuildingType, RecipeId, TechId, EndlessTechId, WorldState
+│   ├── types.ts            # Direction, MaterialId, BuildingType, BuildingVariantId, TechId(12種), ToolNodeId(8種), WorldState
 │   ├── constants.ts        # 時間定数（TICKS_PER_SECOND=60, TICKS_PER_MINUTE=3600, QUEST_DURATION_TICKS=36000）
-│   ├── catalog.ts          # 物質・施設コスト/定数・レシピ・テックツリー（納品ゲート含む）・クエスト定義
-│   ├── buffers.ts          # 厳密ポート進入方向判定・バッファ上限・アイテム転送（鉱脈/センサー/ハブスラグ拒否）
-│   ├── power.ts            # グローバル電力網計算 & 石炭火力発電所（負荷連動燃焼・採掘下限 25%）
-│   ├── reliability.ts      # 段階的熱負荷・確率故障・3x3 センサー保護（55% クランプ）& SensorEvent 記録・地下/処理炉
-│   ├── progression.ts      # 単調増加 RP・テック/エンドレス研究・チュートリアル Phase 1-4
+│   ├── catalog.ts          # 物質(14)・施設(11)・修理/熱維持費控除・レシピ(11)・工場テック(12)・クエスト定義
+│   ├── variants.ts         # 10カテゴリ/23配置可能バリアント定義・2x2フットプリント/6入力2出力ポート・水辺/鉱床ヘルパー
+│   ├── agentPolicy.ts      # 手動専売 3ブランチ/8ノード AIツール拡張・AP回復/消費・リーク防止スコープフィルタ
+│   ├── utilization.ts      # 600ティック移動窓稼働率（40×30bit 循環ワード: utilizationPct/starvedPct/blockedPct/理論・実績毎分）
+│   ├── buffers.ts          # 厳密ポート進入方向判定・バッファ上限・パラメータ化ベルトヘルパー・アイテム転送
+│   ├── power.ts            # グローバル電力網計算（Hub/太陽光優先メリットオーダー電源）& 蒸気タービン/石炭火力
+│   ├── reliability.ts      # 段階的熱負荷・確率故障・3x3/5x5 センサー保護・自己冷却クランプ・異種ブリッジ独立ペアリング
+│   ├── progression.ts      # 単調増加 RP・12ノード/2,890 RP テック・エンドレス研究・5段階ハブ進化・チュートリアル Phase 1-4
 │   ├── quests.ts           # 動的納品クエスト生成・進捗（上限 2.65x スケーリング・二重報酬防止）
 │   ├── stats.ts            # IPM / 各種 SPM / EndgameRank（Bronze/Silver/Gold）算出
-│   ├── worldResources.ts   # 3 層 14 クラスタ鉱脈配置 & BFS 到達保証
-│   ├── world.ts            # シード付き 64x64 タイルマップ・初期備蓄・2x2 ハブ生成
-│   ├── engine.ts           # 固定ティック更新（60 TPS、下流順トポロジカル物流更新）
-│   ├── actions.ts          # プレイヤーと WebMCP で完全共通の対称コマンド実行エンジン（100% 返却・自動地下判定）
-│   ├── query.ts            # getFactorySummary, inspectRegion, findResources, listRecipes, getMetrics
-│   └── save.ts             # バージョン付き決定論的シリアライズ / 厳格検証デシリアライズ（SAVE_FORMAT_VERSION = 1）
-├── webmcp/                 # Phaser 非依存の WebMCP ツール登録・スキーマ・実行ログ記録層
-│   ├── types.ts            # WebMCP 型定義（ReadToolName 5種 / MutateToolName 8種 / WebMcpHandle）
-│   ├── schemas.ts          # catalog.ts 動的連動 JSON Schema 定義（全 13 ツール、hub 除外、整数型厳格化）
-│   ├── readTools.ts        # 読み取り系 5 ツール実装（find_resources の cluster 集約、list_recipes レート拡張）
-│   ├── buildTools.ts       # 変更系 8 ツール実装（rotate_building, repair_all, batch_actions 原子ロールバック）
-│   └── bridge.ts           # feature detection 登録・呼び出しフック・リングバッファログ管理
+│   ├── worldResources.ts   # 3層 14クラスタ鉱脈配置（hubCenter 基準）& BFS 到達保証
+│   ├── world.ts            # シード付き 64x64 タイルマップ・初期備蓄・2x2 ハブ生成・hubCenter 算出
+│   ├── engine.ts           # 固定ティック更新（60 TPS、下流順トポロジカル物流・600t稼働率・AP同期・15%還元・精製分離）
+│   ├── actions.ts          # プレイヤー/WebMCP 共通対称コマンド実行エンジン（2x2占有/4タイル解決/同サイズ置換/6種 batchActions）
+│   ├── query.ts            # getFactorySummary, inspectRegion, findResources (hubCenter基準), listRecipes, getMetrics
+│   └── save.ts             # バージョン付き決定論的シリアライズ / 厳格検証（SAVE_FORMAT_VERSION = 2 & V1→V2 自動マイグレーション）
+├── webmcp/                 # Phaser・manualUnlockToolNode 非依存の WebMCP 層
+│   ├── types.ts            # WebMCP 型定義（Read 5 / Mutate 8 / AbortSignal対応登録 / WebMcpHandle.syncTools）
+│   ├── schemas.ts          # 動的 JSON Schema 生成（buildActiveToolSchemas：解放状態に応じツール・上限・variantId 説明を動的更新）
+│   ├── readTools.ts        # 読み取り系 5 ツール実装（hubCenter 基準 find_resources 等）
+│   ├── buildTools.ts       # 変更系 8 ツール実装（actions.ts 統一 batch_actions 委譲・variantId / outputSplit 対応）
+│   └── bridge.ts           # 4段階検証/APゲート・情報リーク遮断・AbortController/unregisterTool 動的再登録・ログ履歴
 ├── game/                   # Phaser 3 2:1 アイソメトリック描画・カメラ・プロシージャル素材・入力/音響層
-│   ├── config.ts           # Phaser GameConfig（pixelArt: true, roundPixels: true, antialias: false）
-│   ├── iso.ts              # 2:1 ダイヤ投影（64x32 床 / 64x64 施設 / 128x128 ハブ / 16x16 アイテム）& ペインター深度計算
+│   ├── config.ts           # Phaser GameConfig（pixelArt: true, roundPixels: true, antialias: false, Canvas 自動フォールバック）
+│   ├── iso.ts              # 2:1 ダイヤ投影（64x32 床 / 64x64 1x1 / 128x128 2x2）& getMultiTileBuildingDepth / getHubDepth
 │   ├── palette.ts          # クラシック昼光 SC2K カラーパレット & 315° NW 3面陰影トークン
-│   ├── textures.ts         # 外部画像非依存の CanvasTexture 一括生成（地形・縁・鉱床・建物 272種・物質 14種）
+│   ├── textures.ts         # 外部画像非依存の CanvasTexture 一括生成（全 897 種・128x128 は 144 種）
 │   ├── sprites/
 │   │   ├── isoPrimitives.ts# 3面陰影ボックス・円柱・傾斜屋根・テーパー煙突・ディザ・輪郭プリミティブ
-│   │   ├── terrain.ts      # 草地 5種 / 掘込水面 / 隆起岩場 / 4種鉱床×4段階（枯渇クレーター含む）
+│   │   ├── terrain.ts      # 草地 5種 / 掘込水面 3種 / 隆起岩場 4種 / 4種鉱床×4段階（ベベル/スペキュラ強調）
 │   │   ├── terrainEdges.ts # 4方向ビットマスクによる水面護岸壁・岩盤段差エッジオーバーレイ
 │   │   ├── buildingHelpers.ts # スプライト方向矢印・状態ランプ共通ヘルパー
-│   │   ├── logistics.ts    # 4フレーム方向スクロール & 自動カーブベルト・地下ベルト（in/out）・分配機・センサー
-│   │   ├── machines.ts     # 採掘やぐら・煉瓦高炉・ノコギリ屋根組立機・破砕処理炉・ツイン煙突石炭火力
-│   │   ├── hub.ts          # 128x128 アーコロジー風 2x2 中枢ハブ
-│   │   ├── buildings.ts    # 施設スプライト統合レジストリ & 隣接カーブ判定
+│   │   ├── logistics.ts    # 標準 4f ベルト＆自動カーブ・4f 分配機/フィルター分配機・地下ベルト（in/out）
+│   │   ├── logisticsVariants.ts # express_belt (4f)・buffer_belt (4f)・long_bridge (2f in/out)
+│   │   ├── machines.ts     # 標準 1x1 採掘やぐら・煉瓦高炉・ノコギリ屋根組立機・破砕処理炉・ツイン煙突石炭火力
+│   │   ├── machineVariants.ts # Wave 1/2 機械スプライト（128x128 2x2 重工業 4種 + 64x64 精密/広域 6種）
+│   │   ├── hub.ts          # 128x128 アーコロジー風 2x2 中枢ハブ（5段階進化 Stage 0..4）
+│   │   ├── buildings.ts    # 施設スプライト統合レジストリ・複合テクスチャキー（標準互換）・隣接カーブ判定
 │   │   └── items.ts        # 16x16 斜め立体ピクセルアートアイテム（全 14 物質）
-│   ├── statusRenderer.ts   # アイテム補間・落ち影・過負荷/故障/枯渇オーバーレイ・X-Ray 半透明・パーティクルプール
-│   ├── overlays.ts         # 配置ゴースト・L字ベルト/矩形解体プレビュー・選択枠・WebMCP AI ハイライト枠
-│   ├── minimap.ts          # 45° 回転ダイヤミニマップ（128x128）& N/E/S/W コンパス・オフスクリーン地形キャッシュ
-│   ├── input.ts            # 配置・ベルトドラッグ・矩形解体ドラッグ・Qスポイト・Tabコーナー反転・検証ヘルパー
+│   ├── statusRenderer.ts   # 多速度ベルト補間・item_shadow Sprite・powerRatio 連動 4f位相・2px炉心グロー・グレード別納品演出
+│   ├── placementEffects.ts # 配置/AI一括構築ホログラム＆エフェクトコントローラ
+│   ├── overlays.ts         # 1x1/2x2 配置ゴースト（6入力/2出力矢印・3x3/5x5センサー圏・4/8マス地下ガイド）・AIハイライト枠
+│   ├── minimap.ts          # 45° 回転ダイヤミニマップ（128x128）& コンパス・オフスクリーン地形キャッシュ
+│   ├── input.ts            # バリアント/outputSplit 状態・配置・L字ドラッグ・矩形解体・Qスポイト・Tab反転
 │   ├── touchControls.ts    # マルチタッチ（中点ピボットピンチズーム・2本指パン・1本指タップ/ドラッグ）
 │   ├── audio.ts            # Web Audio API プロシージャル効果音（配置・解体・回転・解放・納品・故障）& ミュート
-│   └── FactoryScene.ts     # ジオラマ断面描画・差分同期・ショートカット・カメラ操作（ズーム 0.35〜2.5）
+│   └── FactoryScene.ts     # ジオラマ断面・depositCoordsキャッシュ・setTexture差分更新・水面リップル周期・カメラ操作（0.35〜2.5）
 ├── ui/                     # 日本語 HUD & オーバーレイ UI（container.ownerDocument のみ使用・Phaser 非依存）
-│   ├── hud.ts              # スリム上部バー（IPM/SPM・ランク・電力・資材備蓄・研究・シード・セーブ・X-Ray・音声・モバイル情報）
-│   ├── paletteBar.ts       # 下部建築パレット（32x32 アイコン・事前レシピ/フィルター/地下モード選択・透過/スポイト/反転）
-│   ├── inspector.ts        # 詳細インスペクタ（鉱脈残量・燃料残時間・レシピ/フィルター/地下モード変更・修理・3x3 センサー監視）
+│   ├── hud.ts              # スリム上部バー・研究ドロワー（「工場テック」12種+エンドレス / 「AI ツール拡張（手動）」8ノード）
+│   ├── paletteBar.ts       # 下部10スロットパレット・バリアントサブトレイチップ・事前設定（レシピ/フィルター/地下/outputSplit）
+│   ├── inspector.ts        # 詳細インスペクタ（2x2表示・600t稼働率・水辺/内陸判定・鉱脈残量・燃料残時間・修理・センサー監視）
+│   ├── iconHelpers.ts      # バリアント対応 32x32 建築アイコン・物質アイコン・SVG ヘルパー
 │   ├── tutorialCard.ts     # 折りたたみ可能なミッションガイドカード（Phase 1〜4 進捗・チェックリスト）
 │   └── webmcpPanel.ts      # 常時バッジ付き WebMCP 連携ログパネル（最大 50 件・座標クリックジャンプ・サマリーコピー）
 ├── style.css               # PC・タブレット・モバイル 5 解像度完全対応レスポンシブスタイル（44x44px タッチターゲット）
-└── main.ts                 # 固定ティックループ・10 Hz UI 間引き・localStorage オートセーブ（5s）& JSON 入出力・ベスト SPM
+└── main.ts                 # 固定ティックループ・10 Hz UI 間引き・localStorage オートセーブ（5s）& Save V2・syncTools 連動
 ```
 
 ### 必須検証コマンド契約（`package.json`）
@@ -93,42 +104,52 @@ src/
 ## 3. 空間モデルとシミュレーション仕様（60 TPS 基準）
 
 ### 3.1 完全タイルグリッド（64×64）＆ 3 層 14 クラスタ資源マップ
-- **座標系**: `(x, y)` (`0 <= x < 64`, `0 <= y < 64`)。ハブは `(31, 31)`〜`(32, 32)` の 2×2 占有。
-- **向き（`Direction`）**: `"N" | "E" | "S" | "W"`（N=上/画面右上、E=右/画面右下、S=下/画面左下、W=左/画面左上）。
+- **座標系**: `(x, y)` (`0 <= x < 64`, `0 <= y < 64`)。ハブは `(31, 31)`〜`(32, 32)` の 2×2 占有（中心 `hubCenter = (31.5, 31.5)`）。全 64×64 マップはティック 0 からプレイヤー・WebMCP 双方に開放（エリアロックなし）。
+- **向き（`Direction`）**: `"N" | "E" | "S" | "W"`（N=右上、E=右下、S=左下、W=左上）。
 - **地形（`TerrainType`）**: `"grass" | "rock" | "water"`。建築・鉱床は `grass` 上のみ（`worldResources.ts` で鉱床生成時に整地）。
 - **3 層 14 クラスタ鉱脈配置（`src/sim/worldResources.ts`）**:
-  - ハブ中心 `(31.5, 31.5)` からの距離別に 3 層・計 **14 クラスタ**を生成。クラスタ間最小ユークリッド距離 `>= 4`、上書き禁止、Tier 1 鉄・銅は角度差 `>= 90°`、中心高密度（1.25×）→外縁（0.75×）勾配を適用。
-  - 全 14 クラスタに対し、ハブ周囲からの草地経路を BFS 検証し、未到達の場合は岩・水タイルを草地へ切り開いて到達を保証する。
+  - `hubCenter (31.5, 31.5)` からの距離別に 3 層・計 **14 クラスタ**を生成。クラスタ間最小ユークリッド距離 `>= 4`、上書き禁止、Tier 1 鉄・銅は角度差 `>= 90°`、中心高密度（1.25×）→外縁（0.75×）勾配を適用。
+  - 全 14 クラスタに対しハブ周囲からの草地経路を BFS 検証し、未到達時は岩・水を草地へ切り開いて到達を保証。
 
 | 層 | ハブ距離 (タイル) | クラスタ構成 (計 14) | タイル数 / 塊 | 埋蔵量 / タイル | 役割 |
 | :--- | :---: | :--- | :---: | :---: | :--- |
-| **Tier 1** | 5.5 〜 10.0 | 鉄 1・銅 1 | 鉄 6–7 / 銅 5–6 | 450 〜 750 | 初期ライン用 |
-| **Tier 2** | 11.0 〜 18.5 | **鉄 2・銅 1・石炭 1・珪砂 1** | 6 〜 8 | 鉄 1,000–1,500<br>炭 900–1,400<br>銅・砂 800–1,300 | 中盤拡張・鋼鉄・ウェハ・火力発電用 |
-| **Tier 3** | 19.5 〜 29.0 | **鉄 2・銅 2・石炭 2・珪砂 1** | 8 〜 12 | 2,000 〜 3,500 | 30〜60 SPM 本格工場・エンドゲーム用 |
+| **Tier 1** | 5.5 〜 10.0 | 鉄 1・銅 1 | 鉄 6–7 / 銅 5–6 | 2,000 〜 3,000 | 初期ライン用 |
+| **Tier 2** | 11.0 〜 18.5 | **鉄 2・銅 1・石炭 1・珪砂 1** | 6 〜 8 | 鉄 3,500–5,500<br>銅・炭・砂 3,000–5,000 | 中盤拡張・鋼鉄・ウェハ・火力発電用 |
+| **Tier 3** | 19.5 〜 29.0 | **鉄 2・銅 2・石炭 2・珪砂 1** | 8 〜 12 | 6,000 〜 9,500 | 30〜60 SPM 本格工場・エンドゲーム用 |
 
-### 3.2 物流帯域（6.0/s）と厳密ポート制約
-- **コンベアベルト（`belt`）**: スロット容量 `3`、`BELT_MOVE_INTERVAL = 10` ticks、`lastSentTick` ペーシングおよび下流順トポロジカル post-order DFS 更新により、配置順に依存せず **厳密 6.0 items/s（360/min）** で搬送する（採掘機 6 基でちょうど 1 レーン飽和）。
-- **交差ブリッジ（`underground_belt`）**:
-  - 単一施設タイプに `undergroundMode: "in" | "out"` を持たせる（手動配置時は前後の同方向ブリッジから自動推定、インスペクタおよび WebMCP で変更可能）。
-  - 最大スパン **`UNDERGROUND_RANGE = 4`** マス。間の非地下施設・直交/逆向き地下ベルト・鉱床・岩・水を透過して横断する（同方向 `"in"` または既接続 `"out"` に当たると探索停止し 3 台目連鎖を防止）。
-  - `undergroundTransit` キュー（最大容量 `4`）へ `Math.max(10, step * 5)` ticks 後に到着予約し、最大 **6.0 items/s** で搬送する。満杯時のアイテム消滅は発生しない。
-- **ポート＆進入方向規則（`src/sim/buffers.ts`）**:
-  - `miner` / `sensor`: 入力を全方向拒否。
-  - `underground_belt` (`out`): 外部からの入力を拒否（地下トンネルからのみ排出）。
-  - `belt` / `splitter` / `filter_splitter` / `smelter` / `assembler` / `recycler` / `underground_belt` (`in`): 正面出力辺からの逆流進入（`moveDirection === oppositeDirection(target.direction)`）を拒否。3 入力レシピ（`microchip` / `automation_module`）は背面＋左右の 3 入力辺で受け入れる。
-  - `splitter`: 入力元方向を除いた接続可能出力辺へ `% outputs.length` でラウンドロビン均等分配。
-  - `filter_splitter`: `filterMaterial` 一致品を正面へ、それ以外を垂直左右辺へ均等分配。`filterMaterial` 未設定時（または `null` 解除時）は全出力辺へ均等分配。
-  - `recycler`: `slag` のみ受入。`coal_generator`: 全 4 方向から `coal` のみ受入。
-  - `hub`: 全 4 方向から受入、`slag` は搬入拒否。
+### 3.2 `2×2` マルチタイル建築と厳密ポート・物流制約
+- **マルチタイル占有＆4 タイル解決（`src/sim/variants.ts`, `src/sim/actions.ts`）**:
+  - `hub` および `2×2` 重工業バリアント 4 種（`strip_excavator`, `arc_smelter`, `press_assembler`, `steam_turbine`）はアンカー `(x, y)` を左上として 4 タイルを占領し、全占有タイルの `tile.buildingId` を双方向リンクする。
+  - `resolveBuildingAt(world, x, y)` により 4 タイルのどこをクリック／指定しても同一建物へ解決され、`removeArea` は矩形と 1 マスでも交差する `2×2` 建物を 1 回だけ解体・返却する。`replace: true` による置換は同一フットプリント（かつ `2×2` は同一アンカー座標）のみ許可し、不一致時は `SIZE_MISMATCH_ON_REPLACE` を返す。
+- **`2×2` 6 入力辺 & 2 正面出力ポート（`getBuildingFrontOutputPorts`）**:
+  - 正面を除く 3 面（各面 2 辺＝計 **6 入力辺**）から搬入を受け入れ、正面 2 タイル（進行方向左を **Front-Left**、右を **Front-Right**）から搬出する。
+  - **`outputSplit?: "balanced" | "slag_right"`**（`arc_smelter`, `press_assembler` 対応）:
+    - `"balanced"`（既定）: `roundRobinIndex` 側から出力を試み、詰まり／未接続時は同一ティック内にもう一方の正面ポートへフォールバックする（単線接続でも半減しない）。
+    - `"slag_right"`: 主産物を **Front-Left**、副産物 `slag` を **Front-Right** へ自動分離出力する。
+- **ベルト帯域（`src/sim/buffers.ts`, `src/sim/engine.ts`）**:
+  - パラメータ化された `getBeltMoveInterval` / `getBeltCapacity` と `lastSentTick`・下流順トポロジカル DFS により配置順非依存で搬送する：
+    - `standard`: `6.0/s`（`360/min`, `10t`, 容量 `3`, `0 kW`）
+    - `express_belt`: `10.0/s`（`600/min`, `6t`, 容量 `3`, 常時 `1 kW`）
+    - `buffer_belt`: `4.0/s`（`240/min`, `15t`, 容量 `6`, `0 kW`）
+  - `place_belt_line` は単一タイルの明示 `direction`、`variantId` 指定、および末端隣接消費者への自動向き合わせ（`resolveTerminalBeltDirection`）に対応。
+- **交差ブリッジ（`underground_belt`）＆異種バリアント独立ペアリング**:
+  - `standard`: 最大スパン **`4`** マス、`6.0/s`（`10t`）、容量 `3` / トンネル容量 `4`、通過時間 `max(10, step * 5)`、`0 kW`。
+  - `long_bridge`: 最大スパン **`8`** マス、`10.0/s`（`6t`）、容量 `3` / トンネル容量 `8`、通過時間 `max(6, step * 3)`、両端各 **`3 kW`**（1 ペア `6 kW`）。
+  - `findUndergroundPairs` は**同一バリアント同士（`standard ↔ standard` / `long_bridge ↔ long_bridge`）のみをペアリング**するため、標準ブリッジと長距離ブリッジが同一直線上で交差しても干渉しない。
+- **ポート＆進入方向規則**:
+  - `miner` / `sensor` / `coal_generator: solar_array` / `underground_belt (out)`: 外部入力を拒否。
+  - `belt` / `splitter` / `filter_splitter` / `smelter` / `assembler` / `recycler` / `underground_belt (in)`: 正面出力辺からの逆流進入を拒否。
+  - `splitter`: 接続可能出力辺へラウンドロビン均等分配。`filter_splitter`: `filterMaterial` 一致品を正面、それ以外を左右垂直辺へ分配（未設定/`null` で全辺均等）。
+  - `recycler`: `slag` のみ受入。`coal_generator`（`standard`, `steam_turbine`）: 全周から `coal` のみ受入。`hub`: 全周から受入、`slag` は拒否。
 
-### 3.3 実物質カタログ（全 14 種）＆ 生産チェーン比率（`src/sim/catalog.ts`）
+### 3.3 実物質カタログ（全 14 種）＆ レシピ（全 11 種）（`src/sim/catalog.ts`）
 
 | ID | 日本語名 | 区分 | 納品 RP | 入手・レシピ概要 |
 | :--- | :--- | :--- | :---: | :--- |
-| `iron_ore` | 鉄鉱石 | 原鉱 | — | 鉱脈から採掘（60t = 1.00/s） |
-| `copper_ore` | 銅鉱石 | 原鉱 | — | 鉱脈から採掘（60t = 1.00/s） |
-| `coal` | 石炭 | 原鉱・燃料 | — | 鉱脈から採掘（60t = 1.00/s）／火力発電・鋼鉄・ウェハ原料 |
-| `silica_sand` | 珪砂 | 原鉱 | — | 鉱脈から採掘（60t = 1.00/s）またはスラグ還元 |
+| `iron_ore` | 鉄鉱石 | 原鉱 | — | 鉱脈から採掘（標準 60/分, 露天 90/分×鉱床, 深層 45/分） |
+| `copper_ore` | 銅鉱石 | 原鉱 | — | 鉱脈から採掘 |
+| `coal` | 石炭 | 原鉱・燃料 | — | 鉱脈から採掘／火力発電・蒸気タービン・鋼鉄・ウェハ原料 |
+| `silica_sand` | 珪砂 | 原鉱 | — | 鉱脈から採掘またはスラグ処理 |
 | `iron_plate` | 鉄板 | 中間材 | **1** | 基本 `2鉄鉱→1` (60t) / 高効 `3鉄鉱→2` (60t, スラグ 20%) |
 | `copper_plate` | 銅板 | 中間材 | **1** | 基本 `2銅鉱→1` (60t) / 高効 `3銅鉱→2` (60t, スラグ 20%) |
 | `iron_gear` | 鉄歯車 | 部品 | **4** | `2鉄板→1` (60t = 1.00/s) |
@@ -138,36 +159,43 @@ src/
 | `circuit_board` | 電子基板 | 電子部品 | **20** | `1鉄板+3銅線→1` (120t = 0.50/s) |
 | `microchip` | マイクロチップ | 高度部品 | **70** | `1基板+2ウェハ+2銅線→1` (240t = 0.25/s) |
 | `automation_module` | 自動化モジュール | 最終研究品 | **320** | `2鋼板+4歯車+2チップ→1` (240t = 0.25/s) |
-| `slag` | スラグ | 副産物 | **0** | 高効率・鋼板・ウェハで確率生成。`recycler` で `1スラグ→1珪砂` (30t = 2.00/s) |
+| `slag` | スラグ | 副産物 | **0** | 高効/鋼鉄/ウェハ/アーク炉で生成。処理炉 `120/分`、精製分離炉 `60/分` で処理 |
 
-- **目標スループット対比**: **15 SPM**（`0.25 automation_module/s`）達成には概算で基板 1・チップ 2・モジュール 1・歯車 1・銅線 2・鋼板 1・ウェハ 2・処理炉 1・鉄板 4（高効 2）・銅板 2（高効 1）を要し、**30 SPM** ではその倍規模となる（高効精錬込み 30 SPM 時、スラグ総排出 1.60/s を処理炉 1 基で全量回収し珪砂需要の 40% を還流可能）。
+### 3.4 施設カタログ（全 10 配置カテゴリ / 23 バリアント + ハブ）＆ 電力網
 
-### 3.4 施設カタログ（全 11 施設）・備蓄経済・電力網
+人工的なシナジー倍率やバフ・ペナルティは持たず、建設コスト・待機電力・整数スループット比（`0.75× / 1.0× / 3.0×` 施設と `240 / 360 / 600 items/min` ベルト）のみで最適解が自然に分岐する。
 
-- **ハブ備蓄（`stockpile`）**: ハブへ納品した物質（`slag` 除く）は `delivered` と `stockpile` の双方に加算される。建設時に `stockpile` を消費し、解体時は**建設コストのみ 100% 返却**（修理は無料）。
-- **初期備蓄（`INITIAL_STOCKPILE`）**: `{ iron_plate: 80, copper_plate: 30, iron_gear: 16, copper_wire: 16 }`。
-- **グローバル電力網（`src/sim/power.ts`）**: 電柱配線不要の全マップ共有グリッド。`powerRatio = min(1, supplyKw / demandKw)`。
-  - **停電死の螺旋防止**: 採掘ドリルは `max(0.25, powerRatio)` の最低 25% 稼働を保証。石炭火力発電所は負荷率 `max(0.2, min(1, demandKw / supplyKw))` に連動して石炭燃焼を抑制する（1 石炭 = `240` ticks = 4 秒フル負荷）。
-  - **センサー電源閾値**: `powerRatio < 0.5` の間は 3×3 保護・イベント記録が停止する。
+| カテゴリ | `variantId` | サイズ | テックゲート | 建築コスト | 稼働 / 供給 | 待機消費 | 固有仕様・熱/物流特性 |
+| :--- | :--- | :---: | :--- | :--- | :---: | :---: | :--- |
+| `miner` | `standard` | 1×1 | *(初期)* | 鉄板6, 歯車2 | `60/分` / 10 kW | 3 kW | 停電時最低 25% 保証、鉱床消費 `1.0×`、発熱 0 |
+| `miner` | `strip_excavator` | **2×2** | `heavy_industry` | 鉄板26, 歯車14 | `k×90/分` / `30+15k kW` | 22 kW | 1〜4 鉱床(`k`)同時採掘(最大360/分)、消費 `1.15×`、稼働時発熱 `+0.25/t`、2出力 |
+| `miner` | `deep_bore` | 1×1 | `precision_engineering` | 鉄板8, 銅板8, 銅線10 | `45/分` / 8 kW | 2 kW | 鉱床消費 **`0.70×`**（寿命約 1.43×）、発熱 0 |
+| `smelter` | `standard` | 1×1 | *(初期)* | 鉄板8 | `1.0×` / 20(基本)・30(上位) kW | 6 kW | スラグ `1.0×`、高負荷レシピ時のみ発熱 `1.0×` |
+| `smelter` | `arc_smelter` | **2×2** | `heavy_industry` | 鉄板32, 歯車12, 銅線16 | **`3.0×`** / 110・160 kW | 35 kW | 6入力/2出力(`outputSplit`)、スラグ **`+0.10`**、全レシピ発熱 `1.6×` |
+| `smelter` | `recuperative_kiln` | 1×1 | `precision_engineering` | 鉄板8, 銅板10, 銅線8 | `0.75×` / 13・20 kW | 3 kW | スラグ **`0.5×`**、**自己冷却平衡**（熱負荷 50% クランプ・無センサー無故障） |
+| `assembler` | `standard` | 1×1 | *(初期)* | 鉄板8, 歯車4, 銅線4 | `1.0×` / 20(基本)・35(上位) kW | 6 kW | 高負荷レシピ時のみ発熱 `1.0×` |
+| `assembler` | `press_assembler` | **2×2** | `heavy_industry` | 鉄板28, 歯車18, 銅板12 | **`3.0×`** / 105・175 kW | 35 kW | 6入力/2出力(`outputSplit`)、全レシピ発熱 `1.5×` |
+| `assembler` | `cleanroom_fab` | 1×1 | `precision_engineering` | 鉄板10, 銅板10, 銅線16 | `0.75×` / 13・23 kW | 3 kW | **自己冷却平衡**（50% クランプ）、**素材 15% 還元**（`rebateAcc` で整数化し `stockpile` へ返還） |
+| `belt` | `standard` | 1×1 | *(初期)* | 鉄板1 | `360/分` (`10t`) | 0 kW | 容量 `3` |
+| `belt` | `express_belt` | 1×1 | `express_logistics` | 鉄板2, 歯車1, 銅線1 | `600/分` (`6t`) / 1 kW | 1 kW | 容量 `3`、常時 `1 kW/タイル` 消費 |
+| `belt` | `buffer_belt` | 1×1 | `express_logistics` | 鉄板3, 歯車1 | `240/分` (`15t`) | 0 kW | 容量 **`6`**（2 倍蓄圧） |
+| `splitter` | `standard` | 1×1 | *(初期)* | 鉄板4, 歯車2 | `360/分` | 0 kW | ラウンドロビン均等分配（4f アニメ） |
+| `filter_splitter` | `standard` | 1×1 | `filter_splitter` | 鉄板4, 歯車2, 銅線4 | `360/分` | 0 kW | 全 14 物質選別（4f アニメ） |
+| `underground_belt` | `standard` | 1×1 | `underground_belt` | 鉄板6, 歯車2 | `360/分` (`10t`) | 0 kW | 最大スパン `4`、トンネル容量 `4` |
+| `underground_belt` | `long_bridge` | 1×1 | `express_logistics` | 鉄板10, 歯車6, 銅線4 | `600/分` (`6t`) / 3 kW | 3 kW | 最大スパン **`8`**、トンネル容量 `8`、同種ペア独立交差 |
+| `recycler` | `standard` | 1×1 | `recycler` | 鉄板8, 歯車4, 銅板4 | `120/分` (`30t`) / 25 kW | 6 kW | `1 スラグ → 1 珪砂` |
+| `recycler` | `refining_separator` | 1×1 | `precision_engineering` (+`recycler`) | 鉄板10, 歯車6, 銅板8, 銅線8 | `60/分` (`60t`) / 35 kW | 8 kW | `1 スラグ → 1 珪砂` ＋ **4 スラグ毎に鉄板/銅板を交互に 1 個 `stockpile` 抽出** |
+| `sensor` | `standard` | 1×1 | `sensor` | 鉄板4, 銅線6 | 3×3 保護 / 5 kW | 5 kW | 熱速度 50% 軽減＋**55% クランプ保護** |
+| `sensor` | `wide_radar` | 1×1 | `wide_telemetry` (+`sensor`) | 鋼板4, ウェハ4, 銅線10 | 5×5 監視 / 18 kW | 18 kW | 熱速度 -20%（クランプなし）・5×5 稼働率カバレッジ・`repair_all` 全域化シナジー |
+| `coal_generator` | `standard` | 1×1 | *(初期)* | 鉄板10, 歯車4, 銅板4 | **+150 kW** (15炭/分) | 0 kW | `COAL_FUEL_TICKS = 240`、負荷連動燃焼 |
+| `coal_generator` | `steam_turbine` | **2×2** | `heavy_industry` | 鉄板34, 歯車18, 銅板20 | **水辺 +720 kW / 内陸 +480 kW** | 0 kW | 外周 12 マスの水隣接判定、60炭/分（4×燃焼） |
+| `coal_generator` | `solar_array` | 1×1 | `precision_engineering` | 鉄板6, 銅板6, 銅線10 | **+45 kW** (無燃料) | 0 kW | メリットオーダー最優先給電、石炭入力拒否 |
+| `hub` | `standard` | 2×2 | *(配置不可)* | — (初期配置) | **+100 kW** (無燃料) | 0 kW | 解体不可、`slag` 搬入拒否、**5 段階進化（0..4）** |
 
-| BuildingType | 日本語名 | 初期解放 | 建築コスト | 稼働消費 / 供給 | 待機消費 | 備考 |
-| :--- | :--- | :---: | :--- | :---: | :---: | :--- |
-| `miner` | 採掘ドリル | ○ | 鉄板 6, 鉄歯車 2 | 10 kW | 2 kW | 停電時も最低 25% 稼働保証 |
-| `belt` | コンベアベルト | ○ | 鉄板 1 | 0 kW | 0 kW | 6.0 items/s、容量 3 |
-| `splitter` | 分配機 | ○ | 鉄板 4, 鉄歯車 2 | 0 kW | 0 kW | ラウンドロビン均等分配 |
-| `filter_splitter` | フィルター分配機 | × | 鉄板 4, 鉄歯車 2, 銅線 4 | 0 kW | 0 kW | 全 14 物質選別（未設定時均等） |
-| `underground_belt` | 交差ブリッジ | × | 鉄板 6, 鉄歯車 2 | 0 kW | 0 kW | `in`/`out`、最大スパン 4、6.0/s |
-| `smelter` | 溶鉱炉 | ○ | 鉄板 8 | 基本 20 / 上位・高効 30 kW | 4 kW | 金属精錬・鋼鉄・ウェハ |
-| `assembler` | 組立機 | ○ | 鉄板 8, 鉄歯車 4, 銅線 4 | 基本 20 / 電子・最終 35 kW | 4 kW | 部品・基板・チップ・モジュール |
-| `recycler` | 不純物処理炉 | × | 鉄板 8, 鉄歯車 4, 銅板 4 | 25 kW | 4 kW | `1 slag → 1 silica_sand` (30t) |
-| `sensor` | 流量・異常センサー | × | 鉄板 4, 銅線 6 | 5 kW | 5 kW | 周囲 3×3 監視＆熱負荷保護 |
-| `coal_generator` | 石炭火力発電所 | ○ | 鉄板 10, 鉄歯車 4, 銅板 4 | **+150 kW 供給** | 0 kW | 負荷連動燃焼、全 4 方向石炭受入 |
-| `hub` | 中枢納品ハブ | ○(配置不可) | — (2×2 初期配置) | **+100 kW 供給** | 0 kW | 解体不可、`slag` 搬入拒否 |
+- **備蓄経済（`stockpile`）＆初期備蓄**: `INITIAL_STOCKPILE = { iron_plate: 80, copper_plate: 30, iron_gear: 16, copper_wire: 16 }`。ハブ納品分（`slag` 除く）が `delivered` と `stockpile` に加算される。正常施設の解体時は 100% 返却、故障施設は修理費（各資材 25%、最低 1）、高負荷施設（`loadRatio >= 0.50`）は負荷率比例の熱維持費を返却から控除（`getDismantleDeduction`）。
+- **グローバル電力網（`src/sim/power.ts`）**: メリットオーダー給電により、無燃料電源（ハブ `+100 kW` + `solar_array` `+45 kW`）を優先充当し、残余負荷 `fuelDemandKw = max(0, demandKw - fuelFreeSupplyKw)` に対して石炭火力・蒸気タービンが `burnRate = max(0.2, min(1, fuelDemandKw / fuelSupplyKw))` で燃焼する。
 
-### 3.5 単調増加 RP・テックツリー・エンドレス研究・チュートリアル・クエスト・ランク
-
-- **単調増加 RP**: 原鉱投入あたりの RP が上位製品ほど増加する設計（鉄板 1 / 銅板 1 / 銅線 1 / 鉄歯車 4 / 鋼板 10 / ウェハ 8 / 基板 20 / チップ 70 / モジュール 320 / スラグ 0）。
-- **テックツリー（8 種・計 2,200 RP ＋ 納品ゲート）**:
+### 3.5 統合工場テックツリー（12 ノード / 計 2,890 RP）＆ ハブ 5 段階進化
 
 | Tech ID | 日本語名 | RP コスト | 前提技術 | 納品ゲート | 解放内容 |
 | :--- | :--- | :---: | :--- | :--- | :--- |
@@ -177,87 +205,80 @@ src/
 | `recycler` | 不純物処理炉 | 140 | `filter_splitter` | — | `recycler` |
 | `high_efficiency` | 高効率製錬 | 200 | `filter_splitter`, `recycler` | — | `iron_plate_high`, `copper_plate_high` |
 | `advanced_smelting` | 高度精錬技術 | 240 | `filter_splitter` | `iron_gear >= 20` | `steel_plate`, `silicon_wafer` |
+| `heavy_industry` | 重工業機械化 | 180 | `sensor` | `iron_gear >= 15` | `strip_excavator`, `arc_smelter`, `press_assembler`, `steam_turbine` |
+| `precision_engineering` | 精密省エネ工学 | 180 | `filter_splitter` | `copper_wire >= 24` | `deep_bore`, `recuperative_kiln`, `cleanroom_fab`, `solar_array`, `refining_separator` |
+| `express_logistics` | 高速物流ネットワーク | 160 | `underground_belt` | — | `express_belt`, `buffer_belt`, `long_bridge` |
+| `wide_telemetry` | 広域テレメトリ | 170 | `sensor`, `advanced_smelting` | — | `wide_radar` & WebMCP `repair_all` 全域化シナジー |
 | `electronics` | 電子工業 | 460 | `advanced_smelting` | `steel_plate >= 10`, `silicon_wafer >= 10` | `circuit_board`, `microchip` |
 | `automation` | 自動化研究 | 900 | `electronics` | `microchip >= 10` | `automation_module` |
 
-- **エンドレス効率研究（`automation` 解放後・無制限段階強化）**:
-  - `endless_mining`（採掘効率強化）・`endless_crafting`（加工速度強化）：コスト `300 * (level + 1)` RP、1 レベルごとに採掘／加工速度 `+10%`。
-- **チュートリアル Phase 1〜4（計 640 RP）**:
-  - **Phase 1 (50 RP)**: 手動採掘(`miner`) / 手動製錬(`smelter`) / 鉄板 10 納品 / 銅板 10 納品
-  - **Phase 2 (90 RP)**: バッチ建設（**WebMCP 構築操作 ≥ 1 回 または ドリル 4＋溶鉱炉 2＋分配機 1** のデュアルルート）/ 鉄板 50 & 銅板 50 納品 / 交差ブリッジまたは石炭火力設置
-  - **Phase 3 (200 RP)**: `advanced_smelting` & `electronics` 解放 / 交差ブリッジ実通過（`undergroundMovedTotal > 0`）またはフィルター設定 / 銅線 20 & 電子基板 5 納品
-  - **Phase 4 (300 RP)**: `automation` 解放 / スラグ 10 個実処理（`recycledSlagTotal >= 10`）/ 稼働施設周囲 3×3 に正常センサー配置 / マイクロチップ 10 & 自動化モジュール 5 納品
-- **動的納品クエスト（`src/sim/quests.ts`）**: 最大 3 件同時、有効期限 `36,000` ticks（10 分 @ 1x）。進行倍率 `min(2.65, 1 + unlockedTechs * 0.25 + tutorialPhase * 0.25)`（最大 `2.65×`）。完了フラグチェックにより二重報酬を防止。
-- **目標 SPM ランク（`src/sim/stats.ts`）**: `automation_module` の毎分納品数に基づき **Bronze (15+ SPM) / Silver (30+ SPM) / Gold (60+ SPM)** を判定し、シード別最高 SPM を永続化する。
+- **エンドレス効率研究（`automation` 解放後）**: `endless_mining`・`endless_crafting`（コスト `300 * (level + 1)` RP、+10%/Lv）。
+- **5 段階ハブ進化（`getHubEvolutionStage`）**: `unlockedTechs.length + unlockedToolNodes.length` の累計解放数 **`0 / 3 / 6 / 10 / 15`** に応じて **Stage 0〜4** へ外観が段階進化する。
+- **チュートリアル Phase 1〜4（計 640 RP）・動的クエスト（最大 3 件、36,000t、最大 2.65×）・ランク**: **Bronze (15+ SPM) / Silver (30+ SPM) / Gold (60+ SPM)**。
 
-### 3.6 段階的信頼性工学＆3×3 センサー監視（`src/sim/reliability.ts`）
-- **定数**: `OVERLOAD_THRESHOLD = 7200`（120s @ 1x）、`HIGH_LOAD_WARNING_RATIO = 0.60`、`SENSOR_HIGH_LOAD_ALERT_RATIO = 0.65`、`SENSOR_NORMAL_CLAMP_RATIO = 0.55`（`3960`）、`FAULT_PROB_START_RATIO = 0.80`、`JAM_ALERT_THRESHOLD = 180`（3s）。
-- **高負荷レシピ**: `iron_plate_high`, `copper_plate_high`, `steel_plate`, `silicon_wafer`, `circuit_board`, `microchip`, `automation_module`（Phase 1–2 基本レシピは通常稼働時熱蓄積 0）。
-- **熱負荷増減**:
-  - 出力接続あり＆詰まり中: `+1.0/t`（3×3 センサー保護下は `+0.5/t`）。
-  - 高負荷レシピ通常稼働中: `+0.25/t`（3×3 センサー保護下は `+0.125/t` かつ上限 **55% = 3,960** でクランプ → 警告バー 60%・`high_load` アラート 65% を超えず誤警告ゼロ＆無故障）。
-  - 冷却: `-3.0/t`（出力未接続時は `-4.0/t`）。
-- **故障抽選**: 60 ticks ごとに判定。負荷率 `0.80` 未満は 0%、`0.80〜1.00` は `p = 0.01 + 0.09 * ((r - 0.8) / 0.2)^2` をシード PRNG で抽選、`>= 1.00` で確定 `faulted = true`。修理は無料（個別修理・一括修理・WebMCP `repair_all` / `set_recipe({ repair: true })`）。
-- **センサー監視**: 通電中（`powerRatio >= 0.5`）かつ正常な `sensor` が周囲 3×3 の `high_load`, `jam`, `low_deposit (< 15%)`, `depleted`, `overload` を検知し、最大 64 件の `SensorEvent` リングバッファへクールダウン `300` ticks で記録する。
+### 3.6 段階的信頼性工学＆600 ティック稼働率テレメトリ
 
-### 3.7 決定論的セーブ／ロード（`src/sim/save.ts` & `src/main.ts`）
-- **`src/sim/save.ts`**: `SAVE_FORMAT_VERSION = 1`。`serializeWorldToData` / `serializeWorld` / `deserializeWorld` を純粋関数として提供。
-  - `WorldState`・`Tile`・`BuildingState` 全フィールド（`rngState`, `undergroundTransit`, `fuelTicksRemaining`, `endlessResearch`, `sensorEvents`, `buildings` キー順序含む）を完全複製し、同一ティックからのビット同一な決定論的リプレイを保証する。
-  - `deserializeWorld` は JSON 構文・プロトタイプ汚染キー（`__proto__`, `constructor`, `prototype`）・バージョン・マップ範囲・ハブ一意性・カタログ参照整合性・タイル↔建物双方向リンクを厳格検証し、例外を投げず `{ success: false, error }` を返す。
-- **`src/main.ts` 永続化**: `localStorage` キー `agentcraft_autosave_v1`（5 秒間隔オートセーブ、`beforeunload`/`pagehide` 保存、起動時復元）、`agentcraft_best_spm_v1`（シード別ベスト SPM）、および HUD `セーブ` ポップオーバーからの手動セーブ・JSON 書き出し・JSON 読み込みに対応。
+- **熱負荷・センサー優先順位（`src/sim/reliability.ts`）**:
+  - `OVERLOAD_THRESHOLD = 7200`（120s）、警告 `0.60`、センサー警報 `0.65`、通常センサー上限 `0.55`（`3,960`）、確率故障開始 `0.80`（60t 毎抽選）。
+  - `standard` センサー（3×3）は発熱 50% 軽減＋**55% クランプ保護**、`wide_radar`（5×5）は発熱 **-20%**（クランプなし）。両者の保護圏が重複した場合は `standard` の 55% クランプが優先される。
+  - `recuperative_kiln` / `cleanroom_fab` は `selfCoolingClampRatio = 0.50` によりセンサーなしでも 50%（`3,600`）で熱平衡し故障しない。
+- **600 ティック移動窓稼働率（`src/sim/utilization.ts`）**:
+  - 対象：機械・発電・物流（`sensor` と `hub` は対象外）。各施設に 40 個の 30bit 整数ワード（600 ティック分の 2bit 状態：`0=中立/故障`, `1=稼働`, `2=原料不足(starved)`, `3=出力詰まり(blocked)`）を保持。
+  - `BuildingUtilization`：`windowTicks`（最大 `600`）、`utilizationPct`、`starvedPct`、`blockedPct`、`theoreticalPerMin`、`actualPerMin` を算出し、インスペクタおよび WebMCP（`tool_telemetry` 以降）へ提供する。
+
+### 3.7 決定論的セーブ／ロード（`SAVE_FORMAT_VERSION = 2`）
+
+- **`src/sim/save.ts`**: `SAVE_FORMAT_VERSION = 2`。V1 セーブデータも自動受理し、`migrateV1ToV2` により既存の決定論的状態を維持したまま `agentPolicy`・`variantId`・`utilizationHistory` を補完移行する。
+- `deserializeWorld` は `agentPolicy`（`unlockedToolNodes`, `ap`, `maxAp`, `apRegenPerMinute`, `lastApTick`）、`variantId`、`outputSplit`、`depositConsumeAcc`、`rebateAcc`、`recycleExtractCounter`、`utilizationHistory`、および `2×2` 双方向リンクを厳格検証する。
+- **`src/main.ts`**: `localStorage` キー `agentcraft_autosave_v1`（5 秒毎・`beforeunload`/`pagehide`）、`agentcraft_best_spm_v1`、手動セーブ／JSON 入出力に対応。
 
 ---
 
-## 4. SC2K 風 2:1 アイソメトリック・グラフィック＆UX 仕様
+## 4. SC2K 風 2:1 アイソメトリック・グラフィック＆UI 仕様
 
-### 4.1 2:1 ダイヤ投影仕様（`src/game/iso.ts`）
-- **規格サイズ**:
-  - 床ダイヤ（地形・鉱床）: **`64 × 32 px`**（`HALF_W = 32`, `HALF_H = 16`、隆起岩場・護岸壁マスクは `64 × 48 px`）
-  - 1×1 施設キャンバス: **`64 × 64 px`**
-  - 2×2 中枢ハブ（`hub`）: **`128 × 128 px`**
-  - ベルト上アイテム: **`16 × 16 px`**（斜め立体ピクセルアート）
-  - マップ全体: `4096 × 2240 px`（`ISO_ORIGIN_X = 2048`, `ISO_ORIGIN_Y = 96`）
-- **投影式・逆ピック式**:
-  - `tileToScreen(tx, ty)`: `cx = 2048 + (tx - ty) * 32`, `cy = 96 + (tx + ty + 1) * 16`
-  - `screenToTile(wx, wy)`: `u = (dx / 32 + dy / 16) / 2`, `v = (dy / 16 - dx / 32) / 2` → `{ x: Math.floor(u), y: Math.floor(v) }`
-  - `directionToIsoDelta(dir)`: `N → (+32, -16)`, `E → (+32, +16)`, `S → (-32, +16)`, `W → (-32, -16)`
-- **ペインター法深度バンド**:
-  1. `0` (`DIORAMA_DEPTH`): 南西・南東外周の表土＋岩盤カット断面ジオラマ（背景 `#141923`）
-  2. `100 + (tx + ty)` / `+0.5`: 地形ダイヤ / 護岸壁・岩盤エッジオーバーレイ
-  3. `300 + (tx + ty)`: 立体鉱床アウトクロップ（残量 4 段階、枯渇時は採掘クレーター）
-  4. `500 + (tx + ty) * 10 + sub`: 床物流(`0`) → アイテム影(`2`) → アイテム(`3`) → 1×1 施設(`5`) → 煙/蒸気/納品パーティクル(`7`)。**2×2 ハブの深度キーは `500 + (ox + oy + 1.5) * 10 + 5`**。
-  5. `2000`: モードオーバーレイ・ドラッグプレビュー、`2100`: 配置ゴースト、`2500`: ステータス/警告/故障/枯渇オーバーレイ、`2800`: WebMCP AI ハイライト枠。
+### 4.1 2:1 ダイヤ投影・深度バンド（`src/game/iso.ts`）
+- **規格サイズ**: 床ダイヤ `64×32`（隆起岩/護岸 `64×48`）、1×1 施設 `64×64`、2×2 施設・ハブ `128×128`、アイテム `16×16`、マップ `4096×2240`。
+- **深度バンド**: ジオラマ(`0`) → 地形/縁(`100+tx+ty/+0.5`) → 鉱床(`300+tx+ty`) → 物流/影/アイテム/1×1施設/パーティクル(`500+(tx+ty)*10+sub`) → オーバーレイ(`2000`) → ゴースト(`2100`) → ステータス(`2500`) → AI ハイライト(`2800`)。
+- **2×2 深度ヘルパー**: `getMultiTileBuildingDepth(ox, oy, width, height)`（`2×2` は `500 + (ox + oy + 1.5) * 10 + 5`、`getHubDepth` は後方互換ラッパーとして委譲）。
 
-### 4.2 プロシージャル立体アート・可視性・音響・モバイル UX
-- **昼光 SC2K パレット＆立体表現**: 左上 315° 統一光源の 3 面陰影、`#1E222A` 濃紺スレート輪郭、南東落ち影。外部画像ゼロで起動時に 272 種の施設テクスチャ・地形・鉱床・14 種アイテムを Canvas2D 生成する。
-- **ベルト＆施設**: 4 フレーム方向スクロール＋自動カーブ（`straight` / `curve_left` / `curve_right`）、地下ベルト入口/出口、煉瓦高炉の煙・石炭火力の蒸気・ハブ納品スパークルを軽量 `ParticlePool` で描画。
-- **X-Ray 半透明表示**: `V` キーまたは HUD/パレットのボタンで背の高い施設を半透明（`alpha = 0.42`）にし、裏側のベルト・ポートを視認可能にする。
-- **45° ダイヤミニマップ（`src/game/minimap.ts`）**: `N`=右上・`E`=右下・`S`=左下・`W`=左上の 45° 回転表示、コンパスラベル、`worldView` 準拠の視界枠、オフスクリーン地形キャッシュで 60 FPS 再描画負荷を削減。
-- **プロシージャル Web Audio（`src/game/audio.ts`）**: 配置・解体・回転・テック解放・納品・故障の効果音を合成し、HUD 音声ボタンでミュート切替可能。
-- **5 解像度完全対応＆操作性（`src/style.css`, `src/game/touchControls.ts`）**: 375×667 / 390×844 / 768×1024 / 1280×720 / 1920×1080 で重なり・クリップゼロ。中点ピボットのピンチズーム（`0.35〜2.5`）、44×44px タッチターゲット、モバイル情報ドロワー＆ボトムシート型インスペクタ、ドラッグ矩形解体、`Q` スポイト、`Tab` コーナー反転、10 Hz DOM 更新間引きを備える。
+### 4.2 プロシージャル素材（全 897 種）・VFX・UI
+- **テクスチャ総数 `897` 種（`src/game/textures.ts`）**: 地形 `12`（草5・岩4・水3）・護岸/段差縁 `30`・鉱床 `16`・施設 **`824`**（標準 `304` + Wave 1 `408` + Wave 2/ハブ進化 `112`；うち **`128×128` は `144` 種**）・物質 `14`・楕円影 `item_shadow` `1`。
+- **アニメーション＆ホットパス最適化**:
+  - ベルト全 3 種・分配機 2 種・全 Wave 1/2 生産/サポートバリアントが **4 フレーム** アニメーション対応。`visualAnimPhase` が有効 `powerRatio` に比例して滑らかに進行し、多速度ベルト（`6t / 10t / 15t`）補間は 4× 倍速時でも 5t クランプにより逆戻りなし。
+  - 共有 `Graphics` レイヤーによる **2px レシピ炉心グロー**（鉄=橙 `#E86F1A`、銅=青緑 `#34B89A`、鋼=白橙 `#FFE8B3`、ウェハ=淡シアン `#9EE6EB`、追加テクスチャ 0）、高負荷(`>=0.60`)黒煙＋赤熱ティント、故障時スパーク、水面タイル 3 種の 450ms 位相差リップル循環、**グレード別ハブ納品スパークル**（基本=白/青、電子部品=シアン `#7FD4FF`、最終品=ゴールド `#FFD166`＋リング）を搭載。
+  - `depositCoords[]` キャッシュ、`setTexture` 差分更新、`item_shadow` Sprite プール、`crossedInterval` による倍速対応エフェクトを備える。
+- **UI 構成**:
+  - **下部 10 スロットパレット（`1`〜`0`）＋バリアントサブトレイ**: バリアントが複数ある施設選択時に `.palette-variant-chips` に `32×32` アイコン付きチップと `outputSplit`（`均等` / `右口スラグ`）チップを表示。
+  - **インスペクタ**: `2×2` フットプリント表示、`600t` 稼働率（`稼働率 / 不足 / 詰まり / 理論・実績毎分`）、`steam_turbine` 水辺/内陸判定、X-Ray（`V`、フラット系バリアントは透過対象外・背の高い施設は半透明 `0.42`）に対応。
+  - **5 解像度完全対応**: `375×667`, `390×844`, `768×1024`, `1280×720`, `1920×1080` で重なり/クリップゼロ・44×44px タッチターゲットを保証。
 
 ---
 
-## 5. WebMCP 公開ツール仕様（全 13 ツール・完全対称操作）
+## 5. WebMCP 公開ツール・手動専売 AI ツール拡張仕様
 
-起動時に `document.modelContext ?? navigator.modelContext` を検出し（未対応時は手動プレイモードとして安全に動作）、以下の **13 ツール（Read 5 + Mutate 8）** を登録する。全列挙型は `src/sim/catalog.ts` から動的生成され、全ミューテーションは `src/sim/actions.ts` を通じて手動操作と同一の検証・コスト消費・100% 返却・エラー返却を行う。ツール成功時は対象領域にハイライトアニメーションを表示する。
+起動時に `document.modelContext ?? navigator.modelContext` を検出し、**最大 13 ツール（Read 5 + Mutate 8）** を `AbortController` (`{ signal }`) ＋ `unregisterTool` フォールバックで動的登録する。
 
-### 読み取りツール（Read — 5 ツール）
-1. `get_factory_summary`: マップ寸法・ハブ位置・`delivered`・`stockpile`・`power`・`endlessResearch`・`endgameRank`・`totalIpm`/`electronicSpm`/`spm`・稼働/故障/枯渇数・`unlockedTechs`・`techTree`・`tutorialProgress`・`activeQuests`・`researchPoints`。
-2. `inspect_region`: `{ x, y, width, height }`（最大 24×24、整数必須）内の地形・鉱床・施設（`beltItems`, `inputBuffer`, `outputBuffer`, `load`, `loadRatio`, `blockedTicks`, `idleTicks`, `sensorProtected`, `filterMaterial`, `undergroundMode`, `fuelTicksRemaining`）。
-3. `find_resources`: `{ material?, onlyAvailable?, limit?, groupByCluster? }` — `material` は原鉱 4 種（`iron_ore`, `copper_ore`, `coal`, `silica_sand`）に厳格化。`groupByCluster: true` で連結クラスタ単位の座標・総埋蔵量を返却。
-4. `list_recipes`: `{ onlyUnlocked? }` — 入出力、処理ティック、解放状況に加え `slagChance`, `inputsPerMin`, `outputsPerMin`, `highLoad` を返却。
-5. `get_metrics`: `{ windowTicks? }` — 全 14 物質の `deliveriesPerMinute`, `totalIpm`, `electronicSpm`, `spm`, `endgameRank`, `power`, 閾値付き `bottlenecks`（`blockedTicks >= 30 || idleTicks >= 60`）, `alerts`, `sensorEvents`, `researchPoints`。
+### 5.1 初期公開（7 ツール）と手動専売拡張ツリー（3 ブランチ / 8 ノード・計 1,135 RP）
 
-### 変更ツール（Mutate — 8 ツール）
-6. `place_building`: `{ x, y, type, direction, recipeId?, filterMaterial?, undergroundMode? }` — `"hub"` を除く全 10 施設（`coal_generator` 含む）を配置し、`stockpile` コストを消費。
-7. `place_belt_line`: `{ startX, startY, endX, endY, cornerFirst? }` — 2 点間を L 字または直線でベルト敷設（備蓄不足・衝突・範囲外時は変更をロールバック）。
-8. `remove_area`: `{ x, y, width, height }` — 指定矩形内の施設・ベルトを解体撤去し、建設コストを 100% 返却（`hub` は保護）。
-9. `set_recipe`: `{ x, y, recipeId?, filterMaterial?, undergroundMode?, repair? }` — 全検証を事前実行したうえでレシピ変更・フィルター設定/`null` 解除・地下モード（`in`/`out`）変更・無料修理を行う。
-10. `rotate_building`: `{ x, y, direction? }` — 指定施設を目標方向または時計回り 90° 回転（`actions.ts` 経由で手動回転と完全共通）。
-11. `repair_all`: `{}` — 工場内の全故障施設を一括修理（HUD「一括修理」と完全対称）。
-12. `batch_actions`: `{ actions: Array<{ kind, input }>, atomic?: boolean }` — `place_building`, `place_belt_line`, `remove_area`, `set_recipe`, `rotate_building`, `unlock_tech` を一括実行。`atomic: true` 時は `tiles`/`buildings`/`stockpile`/`researchPoints`/`unlockedTechs`/`endlessResearch` を含めて完全ロールバック。`atomic: false` でも 1 件以上成功時は UI/シーン再同期を発火。
-13. `unlock_tech`: `{ techId }` — 通常テック 8 種およびエンドレス研究（`endless_mining`, `endless_crafting`）をアンロックし、前提技術・納品ゲート・RP 不足時は構造化エラーを返す。
+- **初期公開 7 ツール**: `get_factory_summary` (`0 AP`), `inspect_region` (`1 AP`, 最大 `7×7`, 鉱床残量/内部バッファ非開示), `list_recipes` (`0 AP`, `onlyUnlocked: true` 強制・レート非開示), `place_building` (機械 `2 AP`/ベルト `1 AP`, `replace: false`, オプション不可), `remove_area` (`1 AP`, `1×1` のみ), `set_recipe` (`1 AP`, `recipeId` のみ), `unlock_tech` (`1 AP`, 常時利用可・工場テック専用)。
+- **AP 回復**: 初期 `maxAp = 12`・`20 AP/分`（`180t/AP`） → `tool_belt_line` (`20` / `35/分`) → `tool_batch_small` (`36` / `60/分`) → `tool_batch_atomic` (`64` / `100/分` = `36t/AP`)。
+
+| ブランチ | Node ID | RP | 資材コスト | 前提 | 解放・拡張内容 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| **偵察・計測** | `tool_survey` | 60 | 鉄板20, 銅板10 | — | `find_resources` (`2 AP`, 上限12件) 解放、`inspect_region` `11×11` ＆鉱床残量開示 |
+| **偵察・計測** | `tool_telemetry` | 120 | 歯車12, 銅線18 | `tool_survey` | `get_metrics` (`1 AP`, ハブ半径8＋センサー圏) 解放、バッファ/負荷/600t稼働率/レシピレート開示 |
+| **偵察・計測** | `tool_wide_scan` | 220 | 鋼板12, 基板8 | `tool_telemetry` | `find_resources` クラスタ/無制限 (`1 AP`)、`inspect_region` `24×24` (`0 AP`)、`get_metrics` 全域/任意窓 `60..36000` (`0 AP`) |
+| **施工・展開** | `tool_belt_line` | 70 | 鉄板24, 歯車8 | — | `place_belt_line` (長12) 解放、`place_building(replace: true)`・一律 `1 AP`、`remove_area` `3×3`、AP `20 / 35/分` |
+| **施工・展開** | `tool_batch_small` | 150 | 鉄板35, 歯車16, 銅線16 | `tool_belt_line` | `batch_actions` (最大8件, `atomic: false`) 解放、`place_belt_line` 長24 (`2 AP`)、`remove_area` `8×8`、AP `36 / 60/分` |
+| **施工・展開** | `tool_batch_atomic` | 300 | 鋼板20, 基板12 | `tool_batch_small` | `batch_actions` 最大32件・`atomic: true`・**AP 20% 割引**、`place_belt_line` 無制限 (`1 AP`)、`remove_area` `16×16`、AP `64 / 100/分` |
+| **精密運用** | `tool_ops_control` | 55 | 鉄板16, 銅線12 | — | `rotate_building` (`1 AP`) 解放、`filterMaterial` / `undergroundMode` / `outputSplit` / `set_recipe({ repair: true })` 解放 |
+| **精密運用** | `tool_auto_repair` | 160 | 歯車16, 銅線20, 鋼板8 | `tool_ops_control` | `repair_all` (`2 AP`, センサー圏最大4棟 / `wide_radar`+`wide_telemetry` 時全域) 解放、回転・設定専用 `set_recipe` が毎ティック 10 回まで `0 AP` |
+
+### 5.2 4 段階検証パイプライン（`src/webmcp/bridge.ts`）
+1. **Stage 1 — 構文・型・列挙検証（0 AP）**: 不正入力は `INVALID_INPUT` / `INVALID_TECH` / `HUB_PROTECTED`。
+2. **Stage 2 — ツール/オプション/バリアント解放検証（0 AP）**: 未解放ツール・オプション・上限超過は `TOOL_LOCKED`、未解放バリアントは `VARIANT_LOCKED`。
+3. **Stage 3 — AP 残高確認（0 AP）**: `syncAgentAp` 後、不足時は `INSUFFICIENT_AP`（`apRequired`, `apAvailable`, `nextApInTicks`, `hint`）を返却。
+4. **Stage 4 — 実行・スコープフィルタ・AP 精算**: タイル依存の配置失敗や `atomic: true` 失敗時は `1 AP` 探索/計画手数料、`atomic: false` 部分成功時は成功分の AP＋手数料を精算。
 
 ---
 
