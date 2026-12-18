@@ -174,7 +174,9 @@ export class PlacementEffectsController {
 
     if (!this.initialized) {
       this.knownBuildings.clear();
-      for (const [id, b] of Object.entries(world.buildings)) {
+      for (const id in world.buildings) {
+        const b = world.buildings[id];
+        if (!b) continue;
         this.knownBuildings.set(id, {
           type: b.type,
           variantId: b.variantId,
@@ -184,6 +186,32 @@ export class PlacementEffectsController {
         });
       }
       this.initialized = true;
+      return;
+    }
+
+    // Fast path: steady-state frame with no additions or removals (avoids per-frame Map/Set/object churn)
+    let hasRemovals = false;
+    for (const id of this.knownBuildings.keys()) {
+      if (!(id in world.buildings)) {
+        hasRemovals = true;
+        break;
+      }
+    }
+    let hasAdditions = false;
+    for (const id in world.buildings) {
+      if (!this.knownBuildings.has(id)) {
+        hasAdditions = true;
+        break;
+      }
+    }
+    if (!hasRemovals && !hasAdditions) {
+      for (const id in world.buildings) {
+        const b = world.buildings[id];
+        const snap = this.knownBuildings.get(id);
+        if (b && snap && snap.direction !== b.direction) {
+          snap.direction = b.direction;
+        }
+      }
       return;
     }
 
@@ -223,7 +251,9 @@ export class PlacementEffectsController {
     }> = [];
 
     const matchedRemovedIds = new Set<string>();
-    for (const [id, b] of Object.entries(world.buildings)) {
+    for (const id in world.buildings) {
+      const b = world.buildings[id];
+      if (!b) continue;
       if (!this.knownBuildings.has(id)) {
         const coordKey = `${b.x},${b.y}`;
         const candidates = removedByCoord.get(coordKey);
@@ -260,16 +290,25 @@ export class PlacementEffectsController {
       (entry) => !matchedRemovedIds.has(entry.id)
     );
 
-    // Update baseline cache
-    this.knownBuildings.clear();
-    for (const [id, b] of Object.entries(world.buildings)) {
-      this.knownBuildings.set(id, {
-        type: b.type,
-        variantId: b.variantId,
-        x: b.x,
-        y: b.y,
-        direction: b.direction,
-      });
+    // Update baseline cache only for changed entries
+    for (const { id } of removedList) {
+      this.knownBuildings.delete(id);
+    }
+    for (const id in world.buildings) {
+      const b = world.buildings[id];
+      if (!b) continue;
+      const existing = this.knownBuildings.get(id);
+      if (existing) {
+        existing.direction = b.direction;
+      } else {
+        this.knownBuildings.set(id, {
+          type: b.type,
+          variantId: b.variantId,
+          x: b.x,
+          y: b.y,
+          direction: b.direction,
+        });
+      }
     }
 
     // Spawn demolition rubble/ring particles immediately at cached coords

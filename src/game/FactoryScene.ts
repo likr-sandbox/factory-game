@@ -985,7 +985,13 @@ export class FactoryScene extends Scene {
     const unlockedTechCount = world.unlockedTechs.length;
     const currentFaultedIds = new Set<string>();
     let newlyFaulted = false;
-    for (const building of Object.values(world.buildings)) {
+    let hasUndergroundBelt = false;
+    for (const id in world.buildings) {
+      const building = world.buildings[id];
+      if (!building) continue;
+      if (building.type === "underground_belt") {
+        hasUndergroundBelt = true;
+      }
       if (building.faulted) {
         currentFaultedIds.add(building.id);
         if (this.audioCacheInitialized && !this.lastFaultedIds.has(building.id)) {
@@ -1038,17 +1044,23 @@ export class FactoryScene extends Scene {
     advanceVisualAnimPhases(this.visualAnimPhase, world, animTickDelta);
     this.lastAnimWorldTick = world.tick;
 
-    const undergroundPairs = findUndergroundPairs(world);
+    const undergroundPairs = hasUndergroundBelt
+      ? findUndergroundPairs(world)
+      : new Map<string, { exit: BuildingState; step: number }>();
     const exitToInPair = new Map<string, { inBelt: BuildingState; step: number }>();
-    for (const [inId, pair] of undergroundPairs.entries()) {
-      const inBelt = world.buildings[inId];
-      if (inBelt) {
-        exitToInPair.set(pair.exit.id, { inBelt, step: pair.step });
+    if (hasUndergroundBelt) {
+      for (const [inId, pair] of undergroundPairs.entries()) {
+        const inBelt = world.buildings[inId];
+        if (inBelt) {
+          exitToInPair.set(pair.exit.id, { inBelt, step: pair.step });
+        }
       }
     }
     this.beltVisualTracker.sync(world, subTickAlpha, undergroundPairs);
 
-    for (const building of Object.values(world.buildings)) {
+    for (const id in world.buildings) {
+      const building = world.buildings[id];
+      if (!building) continue;
       activeBuildingIds.add(building.id);
 
       const fp = getBuildingFootprint(building.type, building.variantId);

@@ -163,6 +163,20 @@ export function getBuildingDisplayAlpha(
 // Animation Frame Calculation
 // ============================================================================
 
+// Precomputed recipe input/output metadata to avoid per-frame Object.values/Object.entries churn
+const RECIPE_OUTPUT_TOTALS: Partial<Record<RecipeId, number>> = {};
+const RECIPE_INPUT_PAIRS: Partial<Record<RecipeId, ReadonlyArray<readonly [MaterialId, number]>>> = {};
+for (const recipe of Object.values(RECIPE_CATALOG)) {
+  let outSum = 0;
+  for (const val of Object.values(recipe.outputs)) {
+    outSum += val ?? 0;
+  }
+  RECIPE_OUTPUT_TOTALS[recipe.id] = outSum;
+  RECIPE_INPUT_PAIRS[recipe.id] = Object.entries(recipe.inputs).map(
+    ([mat, amt]) => [mat as MaterialId, amt ?? 0] as const
+  );
+}
+
 /**
  * Returns true if the building is currently able to actively operate
  * (not faulted, adequately powered, supplied with required inputs/deposit/fuel, and not blocked).
@@ -224,14 +238,18 @@ export function isBuildingActivelyOperating(
         return false;
       }
       const outputCount = countBufferItems(building.outputBuffer);
-      const baseOutputCount = Object.values(recipe.outputs).reduce((s, v) => s + (v || 0), 0);
+      const baseOutputCount = RECIPE_OUTPUT_TOTALS[recipe.id] ?? 0;
       if (outputCount >= MAX_OUTPUT_BUFFER || outputCount + baseOutputCount > MAX_OUTPUT_BUFFER) {
         return false;
       }
-      for (const [mat, amount] of Object.entries(recipe.inputs)) {
-        const available = building.inputBuffer[mat as MaterialId] ?? 0;
-        if (available < (amount ?? 0)) {
-          return false;
+      const inputPairs = RECIPE_INPUT_PAIRS[recipe.id];
+      if (inputPairs) {
+        for (let i = 0; i < inputPairs.length; i++) {
+          const pair = inputPairs[i]!;
+          const available = building.inputBuffer[pair[0]] ?? 0;
+          if (available < pair[1]) {
+            return false;
+          }
         }
       }
       return true;
@@ -298,7 +316,9 @@ export function advanceVisualAnimPhases(
   tickDelta: number
 ): void {
   const dt = Math.max(0, tickDelta);
-  for (const building of Object.values(world.buildings)) {
+  for (const id in world.buildings) {
+    const building = world.buildings[id];
+    if (!building) continue;
     const prev = phases.get(building.id) ?? 0;
     if (dt > 0 && isBuildingActivelyOperating(building, world)) {
       const ratio = getEffectiveAnimPowerRatio(building, world);
@@ -1253,8 +1273,9 @@ export function renderRecipeCoreGlows(
     0.78 + 0.22 * (0.5 + 0.5 * Math.sin(((world.tick % 30) / 30) * Math.PI * 2));
   const alpha = (xRayEnabled ? 0.5 : 1) * pulse;
 
-  for (const building of Object.values(world.buildings)) {
-    if (building.type !== "smelter") continue;
+  for (const id in world.buildings) {
+    const building = world.buildings[id];
+    if (!building || building.type !== "smelter") continue;
     if (!isBuildingActivelyOperating(building, world)) continue;
 
     const color = getRecipeCoreGlowColor(building.recipeId);
@@ -1611,7 +1632,9 @@ export class ParticlePool {
     if (prevTick !== world.tick) {
       this.update(tickDelta);
 
-      for (const building of Object.values(world.buildings)) {
+      for (const id in world.buildings) {
+        const building = world.buildings[id];
+        if (!building) continue;
         const phase = building.x + building.y;
 
         if (building.faulted) {
