@@ -334,4 +334,54 @@ describe("buildActiveToolSchemas", () => {
     const srProps = (TOOL_SCHEMAS.set_recipe.inputSchema.properties ?? {}) as Record<string, Record<string, unknown>>;
     expect(srProps.outputSplit?.enum).toEqual(["balanced", "slag_right"]);
   });
+
+  it("attaches readOnlyHint annotations across TOOL_SCHEMAS and buildActiveToolSchemas without leaking mutations", () => {
+    const expectedRead = {
+      readOnlyHint: true,
+      consequentialHint: false,
+      untrustedContentHint: false,
+    };
+    const expectedMutate = {
+      readOnlyHint: false,
+      consequentialHint: false,
+      untrustedContentHint: false,
+    };
+
+    for (const name of READ_TOOL_NAMES) {
+      expect(TOOL_SCHEMAS[name].annotations).toEqual(expectedRead);
+    }
+    for (const name of MUTATE_TOOL_NAMES) {
+      expect(TOOL_SCHEMAS[name].annotations).toEqual(expectedMutate);
+    }
+
+    const world = createWorld(42);
+    world.researchPoints = 5000;
+    world.stockpile = {
+      iron_plate: 500,
+      copper_plate: 500,
+      iron_gear: 500,
+      copper_wire: 500,
+      steel_plate: 500,
+      circuit_board: 500,
+    };
+    for (const nodeId of TOOL_NODE_ORDER) {
+      expect(manualUnlockToolNode(world, nodeId).success).toBe(true);
+    }
+
+    const active = buildActiveToolSchemas(world);
+    expect(active).toHaveLength(13);
+    for (const schema of active) {
+      if ((READ_TOOL_NAMES as readonly string[]).includes(schema.name)) {
+        expect(schema.annotations).toEqual(expectedRead);
+      } else {
+        expect(schema.annotations).toEqual(expectedMutate);
+      }
+    }
+
+    // Mutating returned annotations must not affect TOOL_SCHEMAS
+    const summarySchema = active.find((s) => s.name === "get_factory_summary")!;
+    summarySchema.annotations.readOnlyHint = false;
+    summarySchema.annotations.consequentialHint = true;
+    expect(TOOL_SCHEMAS.get_factory_summary.annotations).toEqual(expectedRead);
+  });
 });

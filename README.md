@@ -47,6 +47,28 @@ WebMCP 対応ブラウザ環境（`document.modelContext` / `navigator.modelCont
 
 非対応環境でも手動プレイ・シミュレーション・セーブ/ロードはそのまま動作します。
 
+### AI エージェントとの協働プレイ方法
+
+1. **ブラウザ内蔵エージェント（Gemini in Chrome 等・正規ルート）**
+   - GitHub Pages 公開版には **Chrome WebMCP Origin Trial トークン**（Chrome 149+ 対象）を組み込み済みのため、通常の Chrome で開くだけで `chrome://flags` 設定なしに WebMCP ツール公開が有効になります（対応環境・プランでそのまま指示可能）。
+2. **外部 AI エージェント × 公式 [`chrome-devtools-mcp`](https://github.com/ChromeDevTools/chrome-devtools-mcp)（開発者・MCP クライアント向け）**
+   - Claude Code / Gemini CLI / Cursor などの MCP クライアント設定に `--categoryExperimentalWebmcp` を追加すると、WebMCP ツール（`list_webmcp_tools` / `execute_webmcp_tool`）経由で工場操作を自律実行できます。
+   ```json
+   {
+     "mcpServers": {
+       "chrome-devtools": {
+         "command": "npx",
+         "args": ["chrome-devtools-mcp@latest", "--categoryExperimentalWebmcp"]
+       }
+     }
+   }
+   ```
+3. **検証用ブラウザ拡張（お試し・代替ルート）**
+   - Chrome Web Store の **[Model Context Tool Inspector](https://chromewebstore.google.com/detail/model-context-tool-inspec/gbpdfapgefenggkahomfgkhfehlcenpd)** や GoogleChromeLabs の **[Example Agentic Chrome Extension](https://github.com/GoogleChromeLabs/webmcp-extension/)** でも対話実行できます（ローカル開発サーバー等で試す場合は `chrome://flags/#enable-webmcp-testing` を有効化してください）。
+
+**最初にエージェントへ渡すプロンプト例**:
+> まず `get_factory_summary` と `list_recipes` で現在の工場と解放済みレシピを確認し、ハブ周辺の鉄鉱脈から鉄板の自動生産・納品ラインを構築してください。
+
 ## 開発・ビルド・検証コマンド
 
 ```sh
@@ -73,5 +95,7 @@ npm run build    # vite build
 
 ### ブラウザ要件
 
-- WebMCP 機能利用時: Chrome（Origin Trial 参加または `chrome://flags/#enable-webmcp-testing` 有効化）
+- WebMCP 機能利用時:
+  - GitHub Pages 公開版: Chrome 149+（Chrome WebMCP Origin Trial トークン組み込み済みのため `chrome://flags` 設定不要）
+  - ローカル開発時（`localhost` 等）: Chrome 146+ で `chrome://flags/#enable-webmcp-testing` を有効化
 - 基本プレイ: ES Modules 対応のモダンブラウザ（PC / タブレット / モバイル対応）

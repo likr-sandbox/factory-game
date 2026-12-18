@@ -1,7 +1,7 @@
 // WebMCP bridge tests
 import { describe, it, expect, vi } from "vitest";
 import { detectModelContext, RingBufferLogHistory, registerFactoryWebMcpTools } from "../../src/webmcp/bridge";
-import { ALL_TOOL_NAMES } from "../../src/webmcp/schemas";
+import { ALL_TOOL_NAMES, READ_TOOL_NAMES, MUTATE_TOOL_NAMES } from "../../src/webmcp/schemas";
 import { BASELINE_TOOLS, TOOL_NODE_ORDER, manualUnlockToolNode } from "../../src/sim/agentPolicy";
 import type { ModelContextLike, ModelContextToolDefinition } from "../../src/webmcp/types";
 import { createWorld } from "../../src/sim/world";
@@ -277,5 +277,144 @@ describe("registerFactoryWebMcpTools", () => {
       toolName: "place_building",
       success: true,
     });
+  });
+
+  it("should pass readOnlyHint annotations to registerTool for read and mutate tools", () => {
+    const world = createWorld(42);
+    world.researchPoints = 5000;
+    world.stockpile = {
+      iron_plate: 500,
+      copper_plate: 500,
+      iron_gear: 500,
+      copper_wire: 500,
+      steel_plate: 500,
+      circuit_board: 500,
+    };
+    for (const nodeId of TOOL_NODE_ORDER) {
+      expect(manualUnlockToolNode(world, nodeId).success).toBe(true);
+    }
+
+    const registeredDefs = new Map<string, ModelContextToolDefinition>();
+    const mockContext: ModelContextLike = {
+      registerTool: vi.fn((tool: ModelContextToolDefinition) => {
+        registeredDefs.set(tool.name, tool);
+      }),
+    };
+
+    registerFactoryWebMcpTools({
+      getWorld: () => world,
+      env: { document: { modelContext: mockContext } },
+    });
+
+    expect(registeredDefs.size).toBe(13);
+    for (const name of READ_TOOL_NAMES) {
+      expect(registeredDefs.get(name)?.annotations).toEqual({
+        readOnlyHint: true,
+        consequentialHint: false,
+        untrustedContentHint: false,
+      });
+    }
+    for (const name of MUTATE_TOOL_NAMES) {
+      expect(registeredDefs.get(name)?.annotations).toEqual({
+        readOnlyHint: false,
+        consequentialHint: false,
+        untrustedContentHint: false,
+      });
+    }
+  });
+
+  it("should notify waitForToolsUntil for async registerTool and settle only after all registrations complete", async () => {
+    const resolvers: Array<() => void> = [];
+    const waitPromises: Array<Promise<unknown>> = [];
+    const mockContext: ModelContextLike = {
+      registerTool: vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolvers.push(resolve);
+          })
+      ),
+      waitForToolsUntil: vi.fn((promise: Promise<unknown>) => {
+        waitPromises.push(promise);
+      }),
+    };
+
+    registerFactoryWebMcpTools({
+      getWorld,
+      env: { document: { modelContext: mockContext } },
+    });
+
+    expect(mockContext.registerTool).toHaveBeenCalledTimes(7);
+    expect(mockContext.waitForToolsUntil).toHaveBeenCalledTimes(1);
+    expect(waitPromises).toHaveLength(1);
+
+    let settled = false;
+    void waitPromises[0]!.then(() => {
+      settled = true;
+    });
+
+    // Resolve first 6 registrations -> waitForToolsUntil promise must remain pending
+    for (let i = 0; i < 6; i++) {
+      resolvers[i]!();
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    // Resolve final registration -> waitForToolsUntil promise settles
+    resolvers[6]!();
+    await waitPromises[0]!;
+    expect(settled).toBe(true);
+  });
+
+  it("should catch async registerTool/unregisterTool rejections safely and suppress warnings for aborted syncs", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const world = createWorld(42);
+      const firstRejectors: Array<(err: unknown) => void> = [];
+      const waitPromises: Array<Promise<unknown>> = [];
+      let phase = 1;
+
+      const mockContext: ModelContextLike = {
+        registerTool: vi.fn(() => {
+          if (phase === 1) {
+            return new Promise<void>((_resolve, reject) => {
+              firstRejectors.push(reject);
+            });
+          }
+          return Promise.reject(new Error("async register failed"));
+        }),
+        unregisterTool: vi.fn(() => Promise.reject(new Error("async unregister failed"))),
+        waitForToolsUntil: vi.fn((promise: Promise<unknown>) => {
+          waitPromises.push(promise);
+        }),
+      };
+
+      const handle = registerFactoryWebMcpTools({
+        getWorld: () => world,
+        env: { document: { modelContext: mockContext } },
+      });
+
+      expect(waitPromises).toHaveLength(1);
+
+      // Rapid re-invocation aborts prior syncTools signal before its promises reject
+      phase = 2;
+      handle.syncTools?.();
+      expect(waitPromises).toHaveLength(2);
+
+      // Reject all promises from the superseded first sync -> no warning should be emitted
+      for (const reject of firstRejectors) {
+        reject(new Error("aborted sync failure"));
+      }
+      await Promise.all([waitPromises[0]!, waitPromises[1]!]);
+
+      // Warnings should only come from active phase 2 (7 unregister + 7 register rejections)
+      expect(warnSpy).toHaveBeenCalledTimes(14);
+      for (const call of warnSpy.mock.calls) {
+        const err = call[1] as Error;
+        expect(err.message).not.toBe("aborted sync failure");
+      }
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

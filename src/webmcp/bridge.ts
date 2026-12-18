@@ -86,6 +86,51 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === "object" || typeof value === "function") &&
+    typeof (value as PromiseLike<unknown>).then === "function"
+  );
+}
+
+function warnWebMcpSyncError(
+  action: string,
+  toolName: string,
+  err: unknown,
+  signal?: AbortSignal
+): void {
+  if (signal?.aborted) {
+    return;
+  }
+  if (typeof console !== "undefined" && typeof console.warn === "function") {
+    console.warn(`[WebMCP] Failed to ${action} tool "${toolName}":`, err);
+  }
+}
+
+function trackModelContextOp(
+  op: () => unknown,
+  action: string,
+  toolName: string,
+  pendingPromises: Promise<unknown>[],
+  signal?: AbortSignal
+): boolean {
+  try {
+    const res = op();
+    if (isPromiseLike(res)) {
+      pendingPromises.push(
+        Promise.resolve(res).catch((err) => {
+          warnWebMcpSyncError(action, toolName, err, signal);
+        })
+      );
+    }
+    return true;
+  } catch (err) {
+    warnWebMcpSyncError(action, toolName, err, signal);
+    return false;
+  }
+}
+
 function invalidInput(message: string, details?: unknown): ActionResultFailure {
   return {
     success: false,
@@ -1146,38 +1191,64 @@ export function registerFactoryWebMcpTools(options: {
       return;
     }
 
-    if (typeof detection.context.unregisterTool === "function") {
-      for (const prevName of registeredTools) {
-        detection.context.unregisterTool(prevName);
-      }
-    }
-
+    const ctx = detection.context;
     const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
     activeAbortController = controller;
+    const pendingPromises: Promise<unknown>[] = [];
+
+    if (typeof ctx.unregisterTool === "function") {
+      for (const prevName of registeredTools) {
+        trackModelContextOp(
+          () => ctx.unregisterTool!(prevName),
+          "unregister",
+          prevName,
+          pendingPromises,
+          controller?.signal
+        );
+      }
+    }
 
     const activeSchemas = buildActiveToolSchemas(getWorld());
     const nextNames: WebMcpToolName[] = [];
 
     for (const schema of activeSchemas) {
       const regOptions = controller ? { signal: controller.signal } : undefined;
-      detection.context.registerTool(
-        {
-          name: schema.name,
-          description: schema.description,
-          inputSchema: schema.inputSchema,
-          execute: async (input: Record<string, unknown>) => {
-            if (!allHandlers[schema.name]) {
-              throw new Error(`No handler found for tool: ${schema.name}`);
-            }
-            return executeAndLog(schema.name, input);
-          },
-        },
-        regOptions
+      const registered = trackModelContextOp(
+        () =>
+          ctx.registerTool(
+            {
+              name: schema.name,
+              description: schema.description,
+              inputSchema: schema.inputSchema,
+              annotations: schema.annotations,
+              execute: async (input: Record<string, unknown>) => {
+                if (!allHandlers[schema.name]) {
+                  throw new Error(`No handler found for tool: ${schema.name}`);
+                }
+                return executeAndLog(schema.name, input);
+              },
+            },
+            regOptions
+          ),
+        "register",
+        schema.name,
+        pendingPromises,
+        controller?.signal
       );
-      nextNames.push(schema.name);
+      if (registered) {
+        nextNames.push(schema.name);
+      }
     }
 
     registeredTools.splice(0, registeredTools.length, ...nextNames);
+
+    if (pendingPromises.length > 0 && typeof ctx.waitForToolsUntil === "function") {
+      try {
+        ctx.waitForToolsUntil(Promise.allSettled(pendingPromises).then(() => undefined));
+      } catch {
+        // Ignore errors from experimental waitForToolsUntil
+      }
+    }
   };
 
   // Initial registration

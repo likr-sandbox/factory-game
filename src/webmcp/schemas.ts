@@ -1,7 +1,12 @@
 // WebMCP JSON Schemas for factory game tools
 // Pure TypeScript - ZERO Phaser dependencies
 
-import type { WebMcpToolName, ReadToolName, MutateToolName } from "./types";
+import type {
+  WebMcpToolName,
+  ReadToolName,
+  MutateToolName,
+  ModelContextToolAnnotations,
+} from "./types";
 import type {
   BuildingType,
   BuildingVariantId,
@@ -90,10 +95,23 @@ export const ALL_TECH_IDS: readonly AnyTechId[] = [
 // Tool Schema Definitions
 // ============================================================================
 
+export const READ_TOOL_ANNOTATIONS: Readonly<ModelContextToolAnnotations> = {
+  readOnlyHint: true,
+  consequentialHint: false,
+  untrustedContentHint: false,
+};
+
+export const MUTATE_TOOL_ANNOTATIONS: Readonly<ModelContextToolAnnotations> = {
+  readOnlyHint: false,
+  consequentialHint: false,
+  untrustedContentHint: false,
+};
+
 export interface ToolSchema {
   name: WebMcpToolName;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations: ModelContextToolAnnotations;
 }
 
 export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
@@ -108,6 +126,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: [],
       additionalProperties: false,
     },
+    annotations: { ...READ_TOOL_ANNOTATIONS },
   },
   inspect_region: {
     name: "inspect_region",
@@ -124,6 +143,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: ["x", "y", "width", "height"],
       additionalProperties: false,
     },
+    annotations: { ...READ_TOOL_ANNOTATIONS },
   },
   find_resources: {
     name: "find_resources",
@@ -153,6 +173,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: [],
       additionalProperties: false,
     },
+    annotations: { ...READ_TOOL_ANNOTATIONS },
   },
   list_recipes: {
     name: "list_recipes",
@@ -166,6 +187,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: [],
       additionalProperties: false,
     },
+    annotations: { ...READ_TOOL_ANNOTATIONS },
   },
   get_metrics: {
     name: "get_metrics",
@@ -182,6 +204,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: [],
       additionalProperties: false,
     },
+    annotations: { ...READ_TOOL_ANNOTATIONS },
   },
   // --- Mutate Tools ---
   place_building: {
@@ -237,6 +260,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: ["x", "y", "type", "direction"],
       additionalProperties: false,
     },
+    annotations: { ...MUTATE_TOOL_ANNOTATIONS },
   },
   place_belt_line: {
     name: "place_belt_line",
@@ -268,6 +292,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: ["startX", "startY", "endX", "endY"],
       additionalProperties: false,
     },
+    annotations: { ...MUTATE_TOOL_ANNOTATIONS },
   },
   remove_area: {
     name: "remove_area",
@@ -284,6 +309,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: ["x", "y", "width", "height"],
       additionalProperties: false,
     },
+    annotations: { ...MUTATE_TOOL_ANNOTATIONS },
   },
   set_recipe: {
     name: "set_recipe",
@@ -321,6 +347,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: ["x", "y"],
       additionalProperties: false,
     },
+    annotations: { ...MUTATE_TOOL_ANNOTATIONS },
   },
   rotate_building: {
     name: "rotate_building",
@@ -340,6 +367,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: ["x", "y"],
       additionalProperties: false,
     },
+    annotations: { ...MUTATE_TOOL_ANNOTATIONS },
   },
   repair_all: {
     name: "repair_all",
@@ -350,6 +378,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: [],
       additionalProperties: false,
     },
+    annotations: { ...MUTATE_TOOL_ANNOTATIONS },
   },
   batch_actions: {
     name: "batch_actions",
@@ -385,6 +414,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: ["actions"],
       additionalProperties: false,
     },
+    annotations: { ...MUTATE_TOOL_ANNOTATIONS },
   },
   unlock_tech: {
     name: "unlock_tech",
@@ -402,6 +432,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
       required: ["techId"],
       additionalProperties: false,
     },
+    annotations: { ...MUTATE_TOOL_ANNOTATIONS },
   },
 };
 
@@ -569,6 +600,7 @@ export function buildActiveToolSchemas(world: WorldState): ToolSchema[] {
       name: base.name,
       description,
       inputSchema,
+      annotations: { ...base.annotations },
     });
   }
 

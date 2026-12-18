@@ -28,10 +28,18 @@ export type WebMcpToolName = ReadToolName | MutateToolName;
 // Model Context Types
 // ============================================================================
 
+export interface ModelContextToolAnnotations {
+  readOnlyHint?: boolean;
+  consequentialHint?: boolean;
+  untrustedContentHint?: boolean;
+  debugging?: boolean;
+}
+
 export interface ModelContextToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: ModelContextToolAnnotations;
   execute: (input: Record<string, unknown>) => Promise<unknown> | unknown;
 }
 
@@ -45,6 +53,7 @@ export interface ModelContextLike {
     options?: ModelContextRegisterOptions
   ) => void | Promise<void>;
   unregisterTool?: (name: string) => void | Promise<void>;
+  waitForToolsUntil?: (promise: Promise<unknown>) => void;
 }
 
 // ============================================================================
