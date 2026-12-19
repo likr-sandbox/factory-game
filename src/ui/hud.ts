@@ -1675,7 +1675,7 @@ export function mountHud(container: HTMLElement, options: HudOptions = {}): HudH
         const totalCost: Partial<Record<MaterialId, number>> = {};
         for (const b of Object.values(world.buildings)) {
           if (!b.faulted) continue;
-          const bCost = getRepairCost(b.type, b.variantId);
+          const bCost = getRepairCost(b.type, b.variantId, b.upgradeLevel);
           for (const [mat, amt] of Object.entries(bCost)) {
             if (typeof amt === "number" && amt > 0) {
               const matId = mat as MaterialId;

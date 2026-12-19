@@ -1,9 +1,11 @@
 // Icon Canvas & Catalog Name Helpers - Pure TypeScript, ZERO Phaser dependencies
 // 100% safe in Node Vitest DOM stubs where Canvas2D or style properties may be partial
 
-import type { BuildingType, BuildingVariantId, Direction, MaterialId } from "../sim/types";
-import { BUILDING_CATALOG } from "../sim/catalog";
+import type { BuildingType, BuildingVariantId, Direction, MaterialId, UpgradeLevel } from "../sim/types";
+import { BUILDING_CATALOG, formatRecipeSpec, type RecipeDefinition } from "../sim/catalog";
+import { TICKS_PER_MINUTE, TICKS_PER_SECOND } from "../sim/constants";
 import { findVariantDef, normalizeVariantId } from "../sim/variants";
+import { getEffectiveSlagChance, getEffectiveSpeedMultiplier } from "../sim/upgrades";
 import { drawItemSprite } from "../game/sprites/items";
 import {
   drawBuildingSprite,
@@ -200,4 +202,44 @@ export function getVariantDisplayName(type: BuildingType, variantId?: string): s
  */
 export function formatRecipeSummaryForUi(summaryText: string): string {
   return summaryText.replace(/\s*->\s*/g, " → ").replace(/鉱滓/g, "スラグ");
+}
+
+/**
+ * Format a recipe summary string reflecting effective speed and slag chance
+ * for a given building variant and upgrade level (Lv.1–Lv.3).
+ * Shared by both Inspector and PaletteBar preselect chips.
+ */
+export function formatEffectiveRecipeSummary(
+  recipe: RecipeDefinition,
+  buildingType: "smelter" | "assembler",
+  variantId?: string,
+  upgradeLevel: UpgradeLevel = 1
+): string {
+  const baseSpec = formatRecipeSpec(recipe);
+  const probe = {
+    type: buildingType,
+    variantId: normalizeVariantId(variantId),
+    upgradeLevel,
+  };
+  const speed = getEffectiveSpeedMultiplier(probe);
+  const effectiveSlag = getEffectiveSlagChance(probe, recipe.slagChance);
+  if (speed === 1 && Math.abs(effectiveSlag - (recipe.slagChance ?? 0)) < 1e-9) {
+    return formatRecipeSummaryForUi(baseSpec.summaryText);
+  }
+  const effectiveSeconds = recipe.craftTicks / (TICKS_PER_SECOND * speed);
+  const secondsRounded = Math.round(effectiveSeconds * 100) / 100;
+  const craftSecondsText =
+    Math.round(secondsRounded * 100) % 10 === 0
+      ? `${secondsRounded.toFixed(1)}秒`
+      : `${secondsRounded.toFixed(2)}秒`;
+  const totalOutputQty = Object.values(recipe.outputs).reduce((sum, qty) => sum + (qty ?? 0), 0);
+  const ratePerMin =
+    recipe.craftTicks > 0 ? (TICKS_PER_MINUTE / recipe.craftTicks) * totalOutputQty * speed : 0;
+  const roundedRate = Math.round(ratePerMin * 10) / 10;
+  const ratePerMinText = `${Number.isInteger(roundedRate) ? roundedRate : roundedRate.toFixed(1)}/分`;
+  const metaParts = [craftSecondsText, ratePerMinText];
+  if (effectiveSlag > 0) {
+    metaParts.push(`スラグ ${Math.round(effectiveSlag * 100)}%`);
+  }
+  return `${baseSpec.inputsText} → ${baseSpec.outputsText} (${metaParts.join(", ")})`;
 }

@@ -9,6 +9,7 @@ import type {
   RecipeId,
   MaterialId,
   UndergroundMode,
+  UpgradeLevel,
   ResourceDeposit,
   Direction,
 } from "../sim/types";
@@ -17,8 +18,10 @@ import {
   MATERIAL_CATALOG,
   MINING_INTERVAL,
   COAL_FUEL_TICKS,
-  formatRecipeSpec,
+  getBeltCapacity,
+  getBeltMoveInterval,
   getRepairCost,
+  getUndergroundRange,
 } from "../sim/catalog";
 import { resolveBuildingAt } from "../sim/actions";
 import {
@@ -26,11 +29,25 @@ import {
   findVariantDef,
   getBuildingFootprint,
   getFootprintTiles,
-  getVariantActivePowerKw,
   isSteamTurbineLakeside,
   normalizeVariantId,
   supportsOutputSplit,
 } from "../sim/variants";
+import {
+  MAX_UPGRADE_LEVEL,
+  formatUpgradeEffectSummaryJa,
+  getBuildingUpgradeLevel,
+  getEffectiveActivePowerKw,
+  getEffectiveFuelBurnMultiplier,
+  getEffectivePowerSupplyKw,
+  getEffectiveRecycleExtractInterval,
+  getEffectiveSensorClampRatio,
+  getEffectiveSensorHeatFactor,
+  getEffectiveSensorRange,
+  getEffectiveSpeedMultiplier,
+  getUpgradeStepCost,
+  isBuildingUpgradeable,
+} from "../sim/upgrades";
 import { TICKS_PER_SECOND } from "../sim/constants";
 import { getHubEvolutionStage, isRecipeUnlocked } from "../sim/progression";
 import { getBuildingUtilization } from "../sim/utilization";
@@ -42,13 +59,13 @@ import {
   SENSOR_LOW_DEPOSIT_RATIO,
   JAM_ALERT_THRESHOLD,
   RECYCLER_CRAFT_TICKS,
-  isSensorProtected,
+  getSensorProtectionInfo,
 } from "../sim/reliability";
 import {
   createBuildingIconCanvas,
   createMaterialIconCanvas,
   createWrenchSvg,
-  formatRecipeSummaryForUi,
+  formatEffectiveRecipeSummary,
   getBuildingDisplayName,
   getVariantDisplayName,
 } from "./iconHelpers";
@@ -59,6 +76,7 @@ export interface InspectorCallbacks {
   onSetFilter?: (x: number, y: number, material: MaterialId | null) => void;
   onSetUndergroundMode?: (x: number, y: number, mode: UndergroundMode) => void;
   onSetOutputSplit?: (x: number, y: number, mode: OutputSplitMode) => void;
+  onUpgrade?: (x: number, y: number) => void;
   onRotate?: (x: number, y: number) => void;
   onEyedrop?: (x: number, y: number) => void;
   onDemolish?: (x: number, y: number) => void;
@@ -85,21 +103,30 @@ const LABELS = {
 function getRecipePowerKw(
   recipeId: RecipeId,
   buildingType: "smelter" | "assembler",
-  variantId?: string
+  variantId?: string,
+  upgradeLevel?: UpgradeLevel
 ): number {
-  return getVariantActivePowerKw({
+  return getEffectiveActivePowerKw({
     type: buildingType,
     variantId: normalizeVariantId(variantId),
     recipeId,
+    upgradeLevel,
   });
 }
 
-function formatRepairCostText(type: BuildingState["type"], variantId?: string): string {
-  const cost = getRepairCost(type, variantId);
+function formatMaterialCostText(cost: Partial<Record<MaterialId, number>>): string {
   const parts = Object.entries(cost)
     .filter(([, amt]) => typeof amt === "number" && amt > 0)
     .map(([mat, amt]) => `${MATERIAL_CATALOG[mat as MaterialId]?.nameJa ?? mat}×${amt}`);
   return parts.length > 0 ? parts.join(" ") : "資材不要";
+}
+
+function formatRepairCostText(
+  type: BuildingState["type"],
+  variantId?: string,
+  upgradeLevel?: UpgradeLevel
+): string {
+  return formatMaterialCostText(getRepairCost(type, variantId, upgradeLevel));
 }
 
 const ACTIVE_MACHINE_TYPES = new Set(["miner", "smelter", "assembler", "recycler"]);
@@ -200,6 +227,13 @@ export function createInspector(
   footprintBadgeEl.setAttribute?.("data-testid", "inspector-footprint");
   setDisplay(footprintBadgeEl, "none");
   metaRow.appendChild(footprintBadgeEl);
+
+  const levelBadgeEl = doc.createElement("span");
+  levelBadgeEl.className = "inspector-level-badge";
+  levelBadgeEl.setAttribute?.("data-testid", "inspector-level-badge");
+  levelBadgeEl.setAttribute?.("data-level", "1");
+  setDisplay(levelBadgeEl, "none");
+  metaRow.appendChild(levelBadgeEl);
 
   const ledEl = doc.createElement("span");
   ledEl.className = "inspector-led ok";
@@ -447,6 +481,43 @@ export function createInspector(
   sensorAlertSection.appendChild(sensorAlertInfo);
   body.appendChild(sensorAlertSection);
 
+  // Building performance upgrade section (.inspector-upgrade-section)
+  const upgradeSection = doc.createElement("div");
+  upgradeSection.className = "inspector-upgrade-section";
+  upgradeSection.setAttribute?.("data-testid", "inspector-upgrade-section");
+  setDisplay(upgradeSection, "none");
+
+  const upgradeLabel = doc.createElement("div");
+  upgradeLabel.className = "inspector-section-label";
+  upgradeLabel.textContent = "施設強化";
+  upgradeSection.appendChild(upgradeLabel);
+
+  const upgradeSpecEl = doc.createElement("div");
+  upgradeSpecEl.id = "inspector-upgrade-spec";
+  upgradeSpecEl.className = "inspector-upgrade-spec";
+  upgradeSpecEl.setAttribute?.("data-testid", "inspector-upgrade-spec");
+  upgradeSection.appendChild(upgradeSpecEl);
+
+  const upgradeCostEl = doc.createElement("div");
+  upgradeCostEl.id = "inspector-upgrade-cost";
+  upgradeCostEl.className = "inspector-upgrade-cost";
+  upgradeCostEl.setAttribute?.("data-testid", "inspector-upgrade-cost");
+  upgradeSection.appendChild(upgradeCostEl);
+
+  const upgradeBtn = doc.createElement("button") as HTMLButtonElement;
+  upgradeBtn.type = "button";
+  upgradeBtn.className = "inspector-upgrade-btn";
+  upgradeBtn.setAttribute?.("data-testid", "inspector-upgrade-btn");
+  upgradeBtn.setAttribute?.("aria-describedby", "inspector-upgrade-spec inspector-upgrade-cost");
+  upgradeBtn.textContent = "強化 Lv.1 → Lv.2";
+  upgradeBtn.addEventListener?.("click", () => {
+    if (currentCoord && !upgradeBtn.disabled) {
+      callbacks.onUpgrade?.(currentCoord.x, currentCoord.y);
+    }
+  });
+  upgradeSection.appendChild(upgradeBtn);
+  body.appendChild(upgradeSection);
+
   // Action footer buttons (.inspector-actions)
   const actionsBar = doc.createElement("div");
   actionsBar.className = "inspector-actions";
@@ -562,7 +633,8 @@ export function createInspector(
 
   function populateRecipeChips(
     buildingType: "smelter" | "assembler",
-    variantId?: string
+    variantId?: string,
+    upgradeLevel: UpgradeLevel = 1
   ): void {
     clearElementChildren(recipeChipGroup);
     recipeChipEntries = [];
@@ -582,8 +654,7 @@ export function createInspector(
         btn.appendChild(icon);
       }
 
-      const spec = formatRecipeSpec(recipe);
-      const powerKw = getRecipePowerKw(id as RecipeId, buildingType, normalizedVariant);
+      const powerKw = getRecipePowerKw(id as RecipeId, buildingType, normalizedVariant, upgradeLevel);
 
       const textWrap = doc.createElement("span");
       textWrap.className = "inspector-chip-text";
@@ -595,7 +666,12 @@ export function createInspector(
 
       const specSpan = doc.createElement("span");
       specSpan.className = "inspector-chip-spec";
-      const uiSummary = formatRecipeSummaryForUi(spec.summaryText);
+      const uiSummary = formatEffectiveRecipeSummary(
+        recipe,
+        buildingType,
+        normalizedVariant,
+        upgradeLevel
+      );
       specSpan.textContent = `${uiSummary} · ${powerKw}kW`;
       textWrap.appendChild(specSpan);
 
@@ -615,7 +691,7 @@ export function createInspector(
       recipeChipGroup.appendChild(btn);
       recipeChipEntries.push({ id: recipeId, btn });
     }
-    lastPopulatedRecipeKey = `${buildingType}:${normalizedVariant}`;
+    lastPopulatedRecipeKey = `${buildingType}:${normalizedVariant}:${upgradeLevel}`;
   }
 
   function populateFilterChips(): void {
@@ -788,7 +864,7 @@ export function createInspector(
 
     const alerts: string[] = [];
     const seenBuildings = new Set<string>();
-    const range = sensor?.variantId === "wide_radar" ? 2 : 1;
+    const range = sensor ? getEffectiveSensorRange(sensor) : 1;
 
     for (let dy = -range; dy <= range; dy++) {
       for (let dx = -range; dx <= range; dx++) {
@@ -913,6 +989,8 @@ export function createInspector(
       setDisplay(dirBadgeEl, "none");
       footprintBadgeEl.textContent = "";
       setDisplay(footprintBadgeEl, "none");
+      levelBadgeEl.textContent = "";
+      setDisplay(levelBadgeEl, "none");
       setDisplay(ledEl, "none");
 
       infoDiv.textContent = deposit && coord ? `${LABELS.none}${coordText}` : LABELS.none;
@@ -928,6 +1006,7 @@ export function createInspector(
       setDisplay(undergroundSection, "none");
       setDisplay(outputSplitSection, "none");
       setDisplay(sensorAlertSection, "none");
+      setDisplay(upgradeSection, "none");
       setDisplay(actionsBar, "none");
       setDisplay(repairBtn, "none");
       setDisplay(footer, "none");
@@ -935,6 +1014,7 @@ export function createInspector(
     }
 
     const variantId = normalizeVariantId(building.variantId);
+    const upgradeLevel = getBuildingUpgradeLevel(building);
     const variantDef = safeVariantDef(building.type, variantId);
     const footprint = variantDef ? getBuildingFootprint(building.type, variantId) : { width: 1, height: 1 };
     const displayName = getVariantDisplayName(building.type, variantId);
@@ -952,43 +1032,76 @@ export function createInspector(
       setDisplay(footprintBadgeEl, "none");
     }
 
+    if (isBuildingUpgradeable(building.type)) {
+      levelBadgeEl.textContent = `Lv.${upgradeLevel}`;
+      levelBadgeEl.setAttribute?.("data-level", String(upgradeLevel));
+      setDisplay(levelBadgeEl, "");
+    } else {
+      levelBadgeEl.textContent = "";
+      setDisplay(levelBadgeEl, "none");
+    }
+
     setLedStatus(ledEl, computeLedStatus(building, deposit));
     setDisplay(ledEl, "");
 
     let infoText = displayName + coordText + (building.faulted ? ` ${LABELS.faulted}` : "");
     infoDiv.removeAttribute?.("data-lakeside");
     if (building.type === "coal_generator") {
+      const supplyKw = getEffectivePowerSupplyKw(world, building);
       if (variantDef?.fuelFree) {
-        infoText += ` | 燃料不要 (+${variantDef.powerSupplyKw ?? 45} kW)`;
+        infoText += ` | 燃料不要 (+${supplyKw} kW)`;
       } else {
         const fuelTicks = Math.max(0, Math.round(building.fuelTicksRemaining ?? 0));
-        const fuelSeconds = (fuelTicks / TICKS_PER_SECOND).toFixed(1);
+        const burnMult = Math.max(1e-6, getEffectiveFuelBurnMultiplier(building));
+        const fuelSeconds = (fuelTicks / (TICKS_PER_SECOND * burnMult)).toFixed(1);
         if (variantId === "steam_turbine") {
           const lakeside = isSteamTurbineLakeside(world, building);
           infoDiv.setAttribute?.("data-lakeside", lakeside ? "true" : "false");
-          infoText += lakeside ? " | 湖畔 +720 kW" : " | 内陸 +480 kW";
+          infoText += lakeside ? ` | 湖畔 +${supplyKw} kW` : ` | 内陸 +${supplyKw} kW`;
         }
         infoText += ` | 残り燃料: ${fuelSeconds}秒`;
       }
+    } else if (building.type === "belt") {
+      const ratePerMin = Math.round(3600 / getBeltMoveInterval(building));
+      const capacity = getBeltCapacity(building);
+      const kw = getEffectiveActivePowerKw(building);
+      infoText +=
+        kw > 0
+          ? ` | ${ratePerMin}/分 · 容量 ${capacity} (${kw}kW)`
+          : ` | ${ratePerMin}/分 · 容量 ${capacity}`;
+    } else if (building.type === "miner") {
+      const ratePerTile = Math.round(60 * getEffectiveSpeedMultiplier(building));
+      infoText +=
+        variantId === "strip_excavator"
+          ? ` | ${ratePerTile}/分/マス (最大 ${ratePerTile * 4}/分)`
+          : ` | ${ratePerTile}/分`;
     } else if (building.type === "sensor") {
+      const span = getEffectiveSensorRange(building) * 2 + 1;
+      const heatRedPct = Math.round((1 - getEffectiveSensorHeatFactor(building)) * 100);
+      const clampRatio = getEffectiveSensorClampRatio(building);
       infoText +=
-        variantId === "wide_radar"
-          ? " | 5×5 監視 / 熱負荷 -20% (上限保護なし)"
-          : " | 3×3 監視 / 熱負荷 -50% (上限55%)";
+        clampRatio !== undefined
+          ? ` | ${span}×${span} 監視 / 熱負荷 -${heatRedPct}% (上限${Math.round(clampRatio * 100)}%)`
+          : ` | ${span}×${span} 監視 / 熱負荷 -${heatRedPct}% (上限保護なし)`;
     } else if (building.type === "underground_belt") {
+      const range = getUndergroundRange(building);
+      const ratePerMin = Math.round(3600 / getBeltMoveInterval(building));
+      const kw = getEffectiveActivePowerKw(building);
       infoText +=
-        variantId === "long_bridge"
-          ? " | 最大 8 マス / 600/分 (3kW/端)"
-          : " | 最大 4 マス / 360/分";
+        kw > 0
+          ? ` | 最大 ${range} マス / ${ratePerMin}/分 (${kw}kW/端)`
+          : ` | 最大 ${range} マス / ${ratePerMin}/分`;
     } else if (building.type === "recycler") {
+      const ratePerMin = Math.round(120 * getEffectiveSpeedMultiplier(building));
       if (variantId === "refining_separator") {
+        const interval = getEffectiveRecycleExtractInterval(building);
         const processed = building.recycleExtractCounter ?? 0;
-        const extractedPlates = Math.floor(processed / 4);
-        const mod4 = processed % 4;
-        const nextBonus = processed % 8 >= 4 ? "銅板" : "鉄板";
-        infoText += ` | 60/分 · 抽出済: ${extractedPlates}枚 (${mod4}/4 → 次:${nextBonus})`;
+        const extractedPlates = Math.floor(processed / interval);
+        const mod = processed % interval;
+        const nextBonus = (extractedPlates + 1) % 2 === 0 ? "銅板" : "鉄板";
+        infoText += ` | ${ratePerMin}/分 · 抽出済: ${extractedPlates}枚 (${mod}/${interval} → 次:${nextBonus})`;
       } else {
-        infoText += " | 120/分";
+        infoText += ` | ${ratePerMin}/分`;
       }
     } else if (building.type === "hub") {
       infoText += ` | Stage ${(hubStage ?? 0) + 1}/5`;
@@ -1042,14 +1155,25 @@ export function createInspector(
       setDisplay(craftMeter, "none");
     }
 
-    // Thermal load bar with sensor-gated 55% threshold marker
+    // Thermal load bar with sensor-gated threshold marker
     if (ACTIVE_MACHINE_TYPES.has(building.type) || building.load > 0) {
       const loadVal = Math.max(0, Math.round(building.load));
       const pct = Math.max(0, Math.min(100, Math.round((loadVal / OVERLOAD_THRESHOLD) * 100)));
-      const protectedBySensor = isSensorProtected(world, building);
-      if (protectedBySensor) {
-        loadTitle.textContent = "熱負荷 (センサー保護上限 55%)";
+      const protection = getSensorProtectionInfo(world, building);
+      const protectedBySensor = protection.mode !== "none";
+      if (protectedBySensor && protection.clampRatio !== undefined) {
+        const clampPct = Math.round(protection.clampRatio * 100);
+        const clampThresholdVal = Math.round(OVERLOAD_THRESHOLD * protection.clampRatio);
+        loadTitle.textContent = `熱負荷 (センサー保護上限 ${clampPct}%)`;
+        loadThresholdMarker.title = `センサー保護上限 ${clampPct}%`;
+        loadThresholdMarker.setAttribute?.("data-threshold", String(clampThresholdVal));
+        if (loadThresholdMarker.style) {
+          loadThresholdMarker.style.left = `${clampPct}%`;
+        }
         setDisplay(loadThresholdMarker, "block");
+      } else if (protectedBySensor) {
+        loadTitle.textContent = "熱負荷 (広域レーダー監視中)";
+        setDisplay(loadThresholdMarker, "none");
       } else {
         loadTitle.textContent = "熱負荷 (センサー未保護)";
         setDisplay(loadThresholdMarker, "none");
@@ -1066,7 +1190,8 @@ export function createInspector(
     // Fuel remaining bar (fuel-consuming coal_generator / steam_turbine)
     if (building.type === "coal_generator" && !variantDef?.fuelFree) {
       const fuelTicks = Math.max(0, Math.round(building.fuelTicksRemaining ?? 0));
-      const fuelSeconds = (fuelTicks / TICKS_PER_SECOND).toFixed(1);
+      const burnMult = Math.max(1e-6, getEffectiveFuelBurnMultiplier(building));
+      const fuelSeconds = (fuelTicks / (TICKS_PER_SECOND * burnMult)).toFixed(1);
       const pct = Math.max(0, Math.min(100, Math.round((fuelTicks / COAL_FUEL_TICKS) * 100)));
       fuelValue.textContent = `${fuelSeconds}秒 (${pct}%)`;
       if (fuelFill.style) fuelFill.style.width = `${pct}%`;
@@ -1085,18 +1210,23 @@ export function createInspector(
       setDisplay(undergroundSection, "none");
       setDisplay(sensorAlertSection, "none");
 
-      const expectedRecipeKey = `${building.type}:${variantId}`;
+      const expectedRecipeKey = `${building.type}:${variantId}:${upgradeLevel}`;
       if (expectedRecipeKey !== lastPopulatedRecipeKey) {
-        populateRecipeChips(building.type, variantId);
+        populateRecipeChips(building.type, variantId, upgradeLevel);
       }
       const activeRecipe =
         building.recipeId && Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, building.recipeId)
           ? RECIPE_CATALOG[building.recipeId]
           : undefined;
       if (activeRecipe && activeRecipe.building === building.type) {
-        const activeSpec = formatRecipeSpec(activeRecipe);
-        const powerKw = getRecipePowerKw(activeRecipe.id, building.type, variantId);
-        recipeSpecEl.textContent = `${activeRecipe.nameJa}: ${formatRecipeSummaryForUi(activeSpec.summaryText)} · ${powerKw}kW`;
+        const powerKw = getRecipePowerKw(activeRecipe.id, building.type, variantId, upgradeLevel);
+        const uiSummary = formatEffectiveRecipeSummary(
+          activeRecipe,
+          building.type,
+          variantId,
+          upgradeLevel
+        );
+        recipeSpecEl.textContent = `${activeRecipe.nameJa}: ${uiSummary} · ${powerKw}kW`;
         setDisplay(recipeSpecEl, "block");
       } else {
         recipeSpecEl.textContent = "";
@@ -1166,6 +1296,58 @@ export function createInspector(
       setDisplay(sensorAlertSection, "none");
     }
 
+    // Upgrade section (shown for all upgradeable building types)
+    if (isBuildingUpgradeable(building.type)) {
+      setDisplay(upgradeSection, "flex");
+      if (upgradeLevel >= MAX_UPGRADE_LEVEL) {
+        upgradeSpecEl.textContent = `最大強化済み (Lv.${MAX_UPGRADE_LEVEL})`;
+        upgradeCostEl.textContent = "";
+        setDisplay(upgradeCostEl, "none");
+        upgradeBtn.textContent = `最大強化済み (Lv.${MAX_UPGRADE_LEVEL})`;
+        upgradeBtn.disabled = true;
+        upgradeBtn.setAttribute?.("data-upgrade-state", "max");
+      } else {
+        const nextLevel = (upgradeLevel + 1) as 2 | 3;
+        const stepCost = getUpgradeStepCost(building.type, variantId, nextLevel);
+        const missingParts: string[] = [];
+        for (const [mat, amt] of Object.entries(stepCost)) {
+          if (amt === undefined || amt <= 0) continue;
+          const have = world.stockpile?.[mat as MaterialId] ?? 0;
+          if (have < amt) {
+            missingParts.push(`${MATERIAL_CATALOG[mat as MaterialId]?.nameJa ?? mat} ${have}/${amt}`);
+          }
+        }
+        upgradeSpecEl.textContent = formatUpgradeEffectSummaryJa(
+          building.type,
+          variantId,
+          upgradeLevel,
+          nextLevel
+        );
+        const costText = formatMaterialCostText(stepCost);
+        upgradeCostEl.textContent =
+          missingParts.length > 0
+            ? `必要資材: ${costText} (不足: ${missingParts.join(" ")})`
+            : `必要資材: ${costText}`;
+        setDisplay(upgradeCostEl, "block");
+
+        if (building.faulted) {
+          upgradeBtn.textContent = "修理後に強化可能";
+          upgradeBtn.disabled = true;
+          upgradeBtn.setAttribute?.("data-upgrade-state", "faulted");
+        } else if (missingParts.length > 0) {
+          upgradeBtn.textContent = `資材不足 (Lv.${upgradeLevel} → Lv.${nextLevel})`;
+          upgradeBtn.disabled = true;
+          upgradeBtn.setAttribute?.("data-upgrade-state", "insufficient");
+        } else {
+          upgradeBtn.textContent = `強化 Lv.${upgradeLevel} → Lv.${nextLevel} [U]`;
+          upgradeBtn.disabled = false;
+          upgradeBtn.setAttribute?.("data-upgrade-state", "ready");
+        }
+      }
+    } else {
+      setDisplay(upgradeSection, "none");
+    }
+
     // Action footer buttons
     const isHub = building.type === "hub";
     rotateBtn.disabled = isHub;
@@ -1176,7 +1358,7 @@ export function createInspector(
 
     // Repair button (shown when faulted) with repair cost
     if (building.faulted) {
-      const repairCostText = formatRepairCostText(building.type, building.variantId);
+      const repairCostText = formatRepairCostText(building.type, variantId, upgradeLevel);
       repairLabelSpan.textContent = `${LABELS.repair} (${repairCostText})`;
       repairBtn.title = `修理に必要: ${repairCostText}`;
     } else {

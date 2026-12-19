@@ -12,6 +12,7 @@ import type {
   OutputSplitMode,
   RecipeId,
   UndergroundMode,
+  UpgradeLevel,
   RepairAllChanges,
   BatchActionItem,
 } from "../sim/types";
@@ -25,6 +26,8 @@ import {
   DIRECTIONS,
   OUTPUT_SPLIT_MODES,
   UNDERGROUND_MODES,
+  UPGRADE_LEVELS,
+  TARGET_UPGRADE_LEVELS,
 } from "./schemas";
 import {
   placeBuilding,
@@ -69,6 +72,14 @@ function isValidTechId(id: unknown): id is AnyTechId {
   return typeof id === "string" && (ALL_TECH_IDS as readonly string[]).includes(id);
 }
 
+function isValidUpgradeLevelValue(level: unknown): level is UpgradeLevel {
+  return typeof level === "number" && (UPGRADE_LEVELS as readonly number[]).includes(level);
+}
+
+function isValidTargetUpgradeLevelValue(level: unknown): level is Exclude<UpgradeLevel, 1> {
+  return typeof level === "number" && (TARGET_UPGRADE_LEVELS as readonly number[]).includes(level);
+}
+
 /**
  * Create build tool handlers for WebMCP mutate tools.
  * Wraps actions from src/sim/actions.ts with input validation and optional mutation callback.
@@ -82,7 +93,7 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "input must be an object" } };
     }
 
-    const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, outputSplit, variantId, replace } = input;
+    const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, outputSplit, variantId, upgradeLevel, replace } = input;
 
     if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
       return { success: false, error: { code: "INVALID_INPUT", message: "x and y must be integers" } };
@@ -121,6 +132,9 @@ export function createBuildToolHandlers(
     if (variantId !== undefined && !isValidVariantId(variantId)) {
       return { success: false, error: { code: "INVALID_INPUT", message: `Unknown variantId: ${String(variantId)}` } };
     }
+    if (upgradeLevel !== undefined && !isValidUpgradeLevelValue(upgradeLevel)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Invalid upgradeLevel: ${String(upgradeLevel)}` } };
+    }
     if (replace !== undefined && typeof replace !== "boolean") {
       return { success: false, error: { code: "INVALID_INPUT", message: "replace must be a boolean" } };
     }
@@ -136,6 +150,7 @@ export function createBuildToolHandlers(
       undergroundMode,
       outputSplit,
       variantId,
+      upgradeLevel,
       replace,
     });
 
@@ -151,7 +166,7 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "input must be an object" } };
     }
 
-    const { startX, startY, endX, endY, cornerFirst, direction, variantId } = input;
+    const { startX, startY, endX, endY, cornerFirst, direction, variantId, upgradeLevel } = input;
 
     if (
       typeof startX !== "number" ||
@@ -178,8 +193,12 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: `Invalid belt variantId: ${String(variantId)}` } };
     }
 
+    if (upgradeLevel !== undefined && !isValidUpgradeLevelValue(upgradeLevel)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Invalid upgradeLevel: ${String(upgradeLevel)}` } };
+    }
+
     const world = getWorld();
-    const result = placeBeltLine(world, { startX, startY, endX, endY, cornerFirst, direction, variantId });
+    const result = placeBeltLine(world, { startX, startY, endX, endY, cornerFirst, direction, variantId, upgradeLevel });
 
     if (result.success) {
       world.webmcpActionCount = (world.webmcpActionCount ?? 0) + 1;
@@ -227,7 +246,7 @@ export function createBuildToolHandlers(
       return { success: false, error: { code: "INVALID_INPUT", message: "input must be an object" } };
     }
 
-    const { x, y, recipeId, filterMaterial, undergroundMode, outputSplit, repair } = input;
+    const { x, y, recipeId, filterMaterial, undergroundMode, outputSplit, repair, upgrade, upgradeLevel } = input;
 
     if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
       return { success: false, error: { code: "INVALID_INPUT", message: "x and y must be integers" } };
@@ -247,6 +266,15 @@ export function createBuildToolHandlers(
     if (repair !== undefined && typeof repair !== "boolean") {
       return { success: false, error: { code: "INVALID_INPUT", message: "repair must be a boolean" } };
     }
+    if (upgrade !== undefined && typeof upgrade !== "boolean") {
+      return { success: false, error: { code: "INVALID_INPUT", message: "upgrade must be a boolean" } };
+    }
+    if (upgradeLevel !== undefined && !isValidTargetUpgradeLevelValue(upgradeLevel)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: `upgradeLevel must be 2 or 3: ${String(upgradeLevel)}` } };
+    }
+    if (upgrade === false && upgradeLevel !== undefined) {
+      return { success: false, error: { code: "INVALID_INPUT", message: "Cannot specify upgrade: false together with upgradeLevel" } };
+    }
 
     const world = getWorld();
     const result = setRecipe(world, {
@@ -257,6 +285,8 @@ export function createBuildToolHandlers(
       undergroundMode,
       outputSplit,
       repair,
+      upgrade,
+      upgradeLevel,
     });
 
     if (result.success) {
@@ -382,7 +412,7 @@ export function createBuildToolHandlers(
 
       switch (typedAction.kind) {
         case "place_building": {
-          const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, outputSplit, variantId, replace } = inp;
+          const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, outputSplit, variantId, upgradeLevel, replace } = inp;
           if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: x and y must be integers` } };
           }
@@ -417,6 +447,9 @@ export function createBuildToolHandlers(
           if (variantId !== undefined && !isValidVariantId(variantId)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid variantId` } };
           }
+          if (upgradeLevel !== undefined && !isValidUpgradeLevelValue(upgradeLevel)) {
+            return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid upgradeLevel` } };
+          }
           if (replace !== undefined && typeof replace !== "boolean") {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: replace must be a boolean` } };
           }
@@ -432,13 +465,14 @@ export function createBuildToolHandlers(
               undergroundMode,
               outputSplit,
               variantId,
+              upgradeLevel,
               replace,
             },
           });
           break;
         }
         case "place_belt_line": {
-          const { startX, startY, endX, endY, cornerFirst, direction, variantId } = inp;
+          const { startX, startY, endX, endY, cornerFirst, direction, variantId, upgradeLevel } = inp;
           if (
             typeof startX !== "number" ||
             typeof startY !== "number" ||
@@ -460,6 +494,9 @@ export function createBuildToolHandlers(
           if (variantId !== undefined && variantId !== "standard" && variantId !== "express_belt" && variantId !== "buffer_belt") {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid variantId` } };
           }
+          if (upgradeLevel !== undefined && !isValidUpgradeLevelValue(upgradeLevel)) {
+            return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid upgradeLevel` } };
+          }
           validatedActions.push({
             kind: "place_belt_line",
             input: {
@@ -470,6 +507,7 @@ export function createBuildToolHandlers(
               cornerFirst,
               direction,
               variantId,
+              upgradeLevel,
             },
           });
           break;
@@ -498,7 +536,7 @@ export function createBuildToolHandlers(
           break;
         }
         case "set_recipe": {
-          const { x, y, recipeId, filterMaterial, undergroundMode, outputSplit, repair } = inp;
+          const { x, y, recipeId, filterMaterial, undergroundMode, outputSplit, repair, upgrade, upgradeLevel } = inp;
           if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: x and y must be integers` } };
           }
@@ -517,6 +555,15 @@ export function createBuildToolHandlers(
           if (repair !== undefined && typeof repair !== "boolean") {
             return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: repair must be a boolean` } };
           }
+          if (upgrade !== undefined && typeof upgrade !== "boolean") {
+            return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: upgrade must be a boolean` } };
+          }
+          if (upgradeLevel !== undefined && !isValidTargetUpgradeLevelValue(upgradeLevel)) {
+            return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: invalid upgradeLevel` } };
+          }
+          if (upgrade === false && upgradeLevel !== undefined) {
+            return { success: false, error: { code: "INVALID_INPUT", message: `Action ${i}: cannot specify upgrade: false together with upgradeLevel` } };
+          }
           validatedActions.push({
             kind: "set_recipe",
             input: {
@@ -527,6 +574,8 @@ export function createBuildToolHandlers(
               undergroundMode,
               outputSplit,
               repair,
+              upgrade,
+              upgradeLevel,
             },
           });
           break;

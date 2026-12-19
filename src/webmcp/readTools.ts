@@ -15,6 +15,7 @@ import { TICKS_PER_MINUTE } from "../sim/constants";
 import { HIGH_LOAD_RECIPES } from "../sim/reliability";
 import { getHubCenter } from "../sim/world";
 import { getBuildingVariants } from "../sim/variants";
+import { getEffectiveSpeedMultiplier, getUpgradeStepCost } from "../sim/upgrades";
 import type { ReadToolName } from "./types";
 import { ORE_MATERIALS } from "./schemas";
 
@@ -31,7 +32,10 @@ export interface ResourceClusterInfo {
 
 export interface VariantRecipeRateInfo {
   speedMultiplier: number;
+  upgradeSpeedMultipliers: Record<1 | 2 | 3, number>;
   outputsPerMin: Partial<Record<MaterialId, number>>;
+  upgradeOutputsPerMin: Record<1 | 2 | 3, Partial<Record<MaterialId, number>>>;
+  upgradeCosts: Record<2 | 3, Partial<Record<MaterialId, number>>>;
   slagChance: number;
   inputRebateRate?: number;
 }
@@ -301,15 +305,34 @@ export function createReadToolHandlers(
         const variantRates: Record<string, VariantRecipeRateInfo> = {};
         for (const vDef of getBuildingVariants(r.building)) {
           const speedMult = vDef.speedMultiplier ?? 1.0;
-          const vOutputsPerMin: Partial<Record<MaterialId, number>> = {};
-          for (const [mat, amount] of Object.entries(outputsPerMin)) {
-            if (amount !== undefined) {
-              vOutputsPerMin[mat as MaterialId] = Math.round(amount * speedMult * 100) / 100;
+          const upgSpeeds: Record<1 | 2 | 3, number> = {
+            1: getEffectiveSpeedMultiplier({ type: r.building, variantId: vDef.id, upgradeLevel: 1 }),
+            2: getEffectiveSpeedMultiplier({ type: r.building, variantId: vDef.id, upgradeLevel: 2 }),
+            3: getEffectiveSpeedMultiplier({ type: r.building, variantId: vDef.id, upgradeLevel: 3 }),
+          };
+          const scaleOutputs = (mult: number): Partial<Record<MaterialId, number>> => {
+            const out: Partial<Record<MaterialId, number>> = {};
+            for (const [mat, amount] of Object.entries(outputsPerMin)) {
+              if (amount !== undefined) {
+                out[mat as MaterialId] = Math.round(amount * mult * 100) / 100;
+              }
             }
-          }
+            return out;
+          };
+          const vOutputsPerMin = scaleOutputs(speedMult);
           variantRates[vDef.id] = {
             speedMultiplier: speedMult,
+            upgradeSpeedMultipliers: upgSpeeds,
             outputsPerMin: vOutputsPerMin,
+            upgradeOutputsPerMin: {
+              1: scaleOutputs(upgSpeeds[1]),
+              2: scaleOutputs(upgSpeeds[2]),
+              3: scaleOutputs(upgSpeeds[3]),
+            },
+            upgradeCosts: {
+              2: getUpgradeStepCost(r.building, vDef.id, 2),
+              3: getUpgradeStepCost(r.building, vDef.id, 3),
+            },
             slagChance: Math.round((baseSlag * (vDef.slagMultiplier ?? 1.0) + (vDef.slagBonus ?? 0)) * 1000) / 1000,
             ...(vDef.inputRebateRate !== undefined ? { inputRebateRate: vDef.inputRebateRate } : {}),
           };

@@ -1,14 +1,13 @@
 // Symmetric action engine for manual UI and WebMCP
 // Pure headless TypeScript - ZERO imports of Phaser, window, document
 
-import type { WorldState, Tile, BuildingState, BuildingType, ActionResult, ActionError, Direction, MaterialId, RecipeId, UndergroundMode, AnyTechId, EndlessResearchState, RepairAllChanges } from "./types";
-import type { PlaceBuildingInput, PlaceBeltLineInput, RemoveAreaInput, SetRecipeInput, RotateBuildingInput, BatchActionsInput, BatchActionItem } from "./types";
-import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG, getUndergroundRange, getRepairCost, getDismantleDeduction } from "./catalog";
+import type { WorldState, Tile, BuildingState, BuildingType, ActionResult, ActionError, Direction, MaterialId, RecipeId, UndergroundMode, AnyTechId, EndlessResearchState, RepairAllChanges, UpgradeLevel } from "./types";
+import type { PlaceBuildingInput, PlaceBeltLineInput, RemoveAreaInput, SetRecipeInput, RotateBuildingInput, UpgradeBuildingInput, BatchActionsInput, BatchActionItem } from "./types";
+import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG, getBeltCapacity, getUndergroundRange, getRepairCost, getDismantleDeduction } from "./catalog";
 import { inBounds, getTile, isHubTile, directionDelta } from "./world";
 import { canAcceptFromDirection } from "./buffers";
 import { isBuildingUnlocked, isRecipeUnlocked, unlockTech, getMissingPrerequisites, getMissingDeliveries, isEndlessTechId, getEndlessResearchLevel, type TechId } from "./progression";
 import {
-  getBuildingCost,
   getBuildingFootprint,
   getFootprintTiles,
   getRequiredTechForVariant,
@@ -17,6 +16,16 @@ import {
   normalizeVariantId,
   supportsOutputSplit,
 } from "./variants";
+import {
+  MAX_UPGRADE_LEVEL,
+  getBuildingUpgradeLevel,
+  getTotalBuildingCost,
+  getUpgradeCostBetween,
+  isBuildingUpgradeable,
+  isValidUpgradeLevel,
+  normalizeUpgradeLevel,
+  rescaleRecycleExtractCounterOnUpgrade,
+} from "./upgrades";
 
 function hasOwn<T extends object>(obj: T, key: unknown): key is keyof T {
   return typeof key === "string" && Object.prototype.hasOwnProperty.call(obj, key);
@@ -48,9 +57,13 @@ export function inferUndergroundMode(
 ): UndergroundMode {
   const { dx, dy } = directionDelta(direction);
   const targetVariant = normalizeVariantId(variantId);
-  const range = getUndergroundRange({ type: "underground_belt", variantId: targetVariant });
+  const maxVariantRange = getUndergroundRange({
+    type: "underground_belt",
+    variantId: targetVariant,
+    upgradeLevel: MAX_UPGRADE_LEVEL,
+  });
 
-  for (let step = 1; step <= range; step++) {
+  for (let step = 1; step <= maxVariantRange; step++) {
     const px = x - dx * step;
     const py = y - dy * step;
     if (!inBounds(world, px, py)) break;
@@ -72,8 +85,12 @@ export function inferUndergroundMode(
       return "in";
     }
 
-    let firstForward: BuildingState | undefined;
     const bRange = getUndergroundRange(b);
+    if (step > bRange) {
+      return "in";
+    }
+
+    let firstForward: BuildingState | undefined;
     for (let k = 1; k <= bRange; k++) {
       const fx = b.x + dx * k;
       const fy = b.y + dy * k;
@@ -123,7 +140,7 @@ export function placeBuilding(
   world: WorldState,
   input: PlaceBuildingInput
 ): ActionResult {
-  const { x, y, type, direction, variantId, recipeId, filterMaterial, undergroundMode, outputSplit } = input;
+  const { x, y, type, direction, variantId, upgradeLevel, recipeId, filterMaterial, undergroundMode, outputSplit } = input;
   if (input.replace !== undefined && typeof input.replace !== "boolean") {
     return { success: false, error: { code: "INVALID_INPUT", message: `replace must be a boolean`, details: { replace: input.replace } } };
   }
@@ -154,6 +171,17 @@ export function placeBuilding(
     return { success: false, error: { code: "INVALID_INPUT", message: `Unknown or incompatible variantId "${String(variantId)}" for ${type}`, details: { x, y, type, variantId } } };
   }
   const normalizedVariant = normalizeVariantId(variantId);
+
+  // Validate upgradeLevel if provided
+  if (upgradeLevel !== undefined) {
+    if (!isValidUpgradeLevel(upgradeLevel)) {
+      return { success: false, error: { code: "INVALID_INPUT", message: `Invalid upgradeLevel: ${String(upgradeLevel)}`, details: { x, y, upgradeLevel } } };
+    }
+    if (upgradeLevel > 1 && !isBuildingUpgradeable(type)) {
+      return { success: false, error: { code: "INCOMPATIBLE_BUILDING", message: `Building ${type} cannot be upgraded`, details: { x, y, type, upgradeLevel } } };
+    }
+  }
+  const targetUpgradeLevel = normalizeUpgradeLevel(upgradeLevel);
 
   // Validate outputSplit if provided
   if (outputSplit !== undefined) {
@@ -366,21 +394,82 @@ export function placeBuilding(
     }
   }
 
-  // Rule 3: Same-type & same-variant 0-cost in-place update or no-op
+  // Rule 3: Same-type & same-variant 0-cost in-place update, incremental upgrade, or no-op
   if (existing && existing.type === type && existingVariant === normalizedVariant) {
+    const currentLevel = getBuildingUpgradeLevel(existing);
+    if (upgradeLevel !== undefined && upgradeLevel < currentLevel) {
+      return {
+        success: false,
+        error: {
+          code: "INVALID_STATE",
+          message: `Cannot downgrade ${type} from Lv.${currentLevel} to Lv.${upgradeLevel}`,
+          details: { x, y, currentLevel, targetLevel: upgradeLevel },
+        },
+      };
+    }
+
+    const willUpgrade = upgradeLevel !== undefined && upgradeLevel > currentLevel;
+    let upgradeCostToSpend: Partial<Record<MaterialId, number>> | null = null;
+    if (willUpgrade) {
+      if (existing.faulted) {
+        return {
+          success: false,
+          error: {
+            code: "INVALID_STATE",
+            message: `Cannot upgrade faulted ${type}; repair first`,
+            details: { x, y, type },
+          },
+        };
+      }
+      const incCost = getUpgradeCostBetween(type, normalizedVariant, currentLevel, upgradeLevel);
+      const reqUpg: Partial<Record<MaterialId, number>> = {};
+      const missUpg: Partial<Record<MaterialId, number>> = {};
+      for (const [mat, amt] of Object.entries(incCost)) {
+        if (amt === undefined || amt <= 0) continue;
+        const matId = mat as MaterialId;
+        reqUpg[matId] = amt;
+        const avail = world.stockpile?.[matId] ?? 0;
+        if (avail < amt) {
+          missUpg[matId] = amt - avail;
+        }
+      }
+      if (Object.keys(missUpg).length > 0) {
+        return {
+          success: false,
+          error: {
+            code: "INSUFFICIENT_RESOURCES",
+            message: `Insufficient resources to upgrade ${type} to Lv.${upgradeLevel}`,
+            details: { type, variantId: normalizedVariant, fromLevel: currentLevel, toLevel: upgradeLevel, required: reqUpg, missing: missUpg },
+          },
+        };
+      }
+      upgradeCostToSpend = incCost;
+    }
+
     const sameDir = existing.direction === direction;
     const sameRecipe = type !== "smelter" && type !== "assembler" ? true : existing.recipeId === recipeId;
     const sameFilter = type !== "filter_splitter" ? true : existing.filterMaterial === filterMaterial;
     const sameUg = type !== "underground_belt" ? true : (existing.undergroundMode ?? "in") === resolvedUndergroundMode;
     const sameSplit = outputSplit === undefined ? true : (existing.outputSplit ?? "balanced") === outputSplit;
 
-    if (sameDir && sameRecipe && sameFilter && sameUg && sameSplit) {
+    if (!willUpgrade && sameDir && sameRecipe && sameFilter && sameUg && sameSplit) {
       return {
         success: true,
         worldTick: world.tick,
         buildingId: existing.id,
         changes: { unchanged: true },
       };
+    }
+
+    if (willUpgrade && upgradeCostToSpend) {
+      world.stockpile ??= {};
+      for (const [mat, amt] of Object.entries(upgradeCostToSpend)) {
+        if (amt === undefined || amt <= 0) continue;
+        const matId = mat as MaterialId;
+        world.stockpile[matId] = (world.stockpile[matId] ?? 0) - amt;
+      }
+      existing.upgradeLevel = upgradeLevel;
+      rescaleRecycleExtractCounterOnUpgrade(existing, currentLevel, upgradeLevel);
     }
 
     existing.direction = direction;
@@ -415,14 +504,25 @@ export function placeBuilding(
       success: true,
       worldTick: world.tick,
       buildingId: existing.id,
-      changes: { updatedInPlace: true, buildingId: existing.id },
+      changes: {
+        updatedInPlace: true,
+        buildingId: existing.id,
+        ...(willUpgrade
+          ? {
+              upgraded: true,
+              fromLevel: currentLevel,
+              toLevel: upgradeLevel,
+              costSpent: upgradeCostToSpend ?? {},
+            }
+          : {}),
+      },
     };
   }
 
   // Validate stockpile net costs before mutating any world state (Rules 1 & 2, or empty tile)
-  const refund = existing ? getBuildingCost(existing.type, existing.variantId) : {};
+  const refund = existing ? getTotalBuildingCost(existing.type, existing.variantId, existing.upgradeLevel) : {};
   const repairDeduction = existing ? getDismantleDeduction(existing) : {};
-  const newCost = getBuildingCost(type, normalizedVariant);
+  const newCost = getTotalBuildingCost(type, normalizedVariant, targetUpgradeLevel);
   const allMats = new Set<MaterialId>([
     ...(Object.keys(refund) as MaterialId[]),
     ...(Object.keys(newCost) as MaterialId[]),
@@ -481,6 +581,7 @@ export function placeBuilding(
     id: buildingId,
     type,
     variantId: normalizedVariant,
+    ...(targetUpgradeLevel > 1 ? { upgradeLevel: targetUpgradeLevel } : {}),
     x,
     y,
     direction,
@@ -591,7 +692,7 @@ export function placeBeltLine(
   world: WorldState,
   input: PlaceBeltLineInput
 ): ActionResult {
-  const { startX, startY, endX, endY, cornerFirst = "x", direction: inputDirection, variantId } = input;
+  const { startX, startY, endX, endY, cornerFirst = "x", direction: inputDirection, variantId, upgradeLevel } = input;
 
   // Validate all coordinates are integers to prevent infinite loops
   if (typeof startX !== "number" || typeof startY !== "number" || typeof endX !== "number" || typeof endY !== "number" ||
@@ -607,6 +708,11 @@ export function placeBeltLine(
     return { success: false, error: { code: "INVALID_INPUT", message: `Invalid belt variantId: ${String(variantId)}`, details: { variantId } } };
   }
   const normalizedVariant = normalizeVariantId(variantId);
+
+  if (upgradeLevel !== undefined && !isValidUpgradeLevel(upgradeLevel)) {
+    return { success: false, error: { code: "INVALID_INPUT", message: `Invalid upgradeLevel: ${String(upgradeLevel)}`, details: { upgradeLevel } } };
+  }
+  const targetUpgradeLevel = normalizeUpgradeLevel(upgradeLevel);
 
   // Compute L-shaped path using Manhattan distance
   const path: { x: number; y: number }[] = [];
@@ -640,7 +746,7 @@ export function placeBeltLine(
   path.push({ x: endX, y: endY });
 
   // Validate all tiles in path first (before any world mutations)
-  const targetBeltCost = getBuildingCost("belt", normalizedVariant);
+  const targetBeltCost = getTotalBuildingCost("belt", normalizedVariant, targetUpgradeLevel);
   const netDeltas: Partial<Record<MaterialId, number>> = {};
 
   for (let i = 0; i < path.length; i++) {
@@ -663,14 +769,46 @@ export function placeBeltLine(
       const existing = world.buildings[tile.buildingId];
       if (existing?.type === "belt" && !isHubTile(world, x, y)) {
         const existingVar = normalizeVariantId(existing.variantId);
-        if (variantId !== undefined && existingVar !== normalizedVariant) {
-          const oldCost = getBuildingCost("belt", existingVar);
+        const existingLvl = getBuildingUpgradeLevel(existing);
+        const variantChanging = variantId !== undefined && existingVar !== normalizedVariant;
+        if (!variantChanging && upgradeLevel !== undefined && upgradeLevel < existingLvl) {
+          return {
+            success: false,
+            error: {
+              code: "INVALID_STATE",
+              message: `Cannot downgrade belt at (${x},${y}) from Lv.${existingLvl} to Lv.${upgradeLevel}`,
+              details: { x, y, currentLevel: existingLvl, targetLevel: upgradeLevel },
+            },
+          };
+        }
+        if (variantChanging) {
+          const targetCap = getBeltCapacity({
+            type: "belt",
+            variantId: normalizedVariant,
+            upgradeLevel: targetUpgradeLevel,
+          });
+          if (existing.beltItems.length > targetCap) {
+            return {
+              success: false,
+              error: {
+                code: "INVALID_STATE",
+                message: `Cannot switch belt variant at (${x},${y}) while ${existing.beltItems.length} items exceed target capacity ${targetCap}`,
+                details: { x, y, itemCount: existing.beltItems.length, targetCapacity: targetCap },
+              },
+            };
+          }
+        }
+        if (variantChanging || (upgradeLevel !== undefined && upgradeLevel > existingLvl)) {
+          const oldCost = getTotalBuildingCost("belt", existingVar, existingLvl);
+          const nextCost = variantChanging
+            ? targetBeltCost
+            : getTotalBuildingCost("belt", existingVar, targetUpgradeLevel);
           const allMats = new Set<MaterialId>([
             ...(Object.keys(oldCost) as MaterialId[]),
-            ...(Object.keys(targetBeltCost) as MaterialId[]),
+            ...(Object.keys(nextCost) as MaterialId[]),
           ]);
           for (const matId of allMats) {
-            const delta = (targetBeltCost[matId] ?? 0) - (oldCost[matId] ?? 0);
+            const delta = (nextCost[matId] ?? 0) - (oldCost[matId] ?? 0);
             if (delta !== 0) {
               netDeltas[matId] = (netDeltas[matId] ?? 0) + delta;
             }
@@ -781,9 +919,18 @@ export function placeBeltLine(
 
     if (tile.buildingId !== null) {
       const existing = world.buildings[tile.buildingId]!;
+      const existingVar = normalizeVariantId(existing.variantId);
+      const existingLvl = getBuildingUpgradeLevel(existing);
       existing.direction = direction;
-      if (variantId !== undefined) {
+      if (variantId !== undefined && existingVar !== normalizedVariant) {
         existing.variantId = normalizedVariant;
+        if (targetUpgradeLevel > 1) {
+          existing.upgradeLevel = targetUpgradeLevel;
+        } else {
+          delete existing.upgradeLevel;
+        }
+      } else if (upgradeLevel !== undefined && upgradeLevel > existingLvl) {
+        existing.upgradeLevel = targetUpgradeLevel;
       }
       updatedIds.push(existing.id);
     } else {
@@ -792,6 +939,7 @@ export function placeBeltLine(
         id: buildingId,
         type: "belt",
         variantId: normalizedVariant,
+        ...(targetUpgradeLevel > 1 ? { upgradeLevel: targetUpgradeLevel } : {}),
         x,
         y,
         direction,
@@ -861,8 +1009,8 @@ export function removeArea(
       if (removedIds.has(building.id)) continue;
       removedIds.add(building.id);
 
-      // Refund 100% of construction cost, minus repair/thermal maintenance deduction if faulted or high-heat
-      const cost = getBuildingCost(building.type, building.variantId);
+      // Refund 100% of total invested cost (construction + upgrades), minus repair/thermal deduction
+      const cost = getTotalBuildingCost(building.type, building.variantId, building.upgradeLevel);
       const repairDeduction = getDismantleDeduction(building);
       world.stockpile ??= {};
       for (const [mat, amount] of Object.entries(cost)) {
@@ -891,6 +1039,124 @@ export function removeArea(
 }
 
 // ============================================================================
+// upgradeBuilding
+// ============================================================================
+
+export function upgradeBuilding(
+  world: WorldState,
+  input: UpgradeBuildingInput
+): ActionResult {
+  const { x, y, targetLevel } = input;
+
+  if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
+    return { success: false, error: { code: "INVALID_INPUT", message: `x and y must be integers`, details: { x, y } } };
+  }
+  if (targetLevel !== undefined && !isValidUpgradeLevel(targetLevel)) {
+    return { success: false, error: { code: "INVALID_INPUT", message: `Invalid targetLevel: ${String(targetLevel)}`, details: { x, y, targetLevel } } };
+  }
+  if (!inBounds(world, x, y)) {
+    return { success: false, error: { code: "OUT_OF_BOUNDS", message: `Position (${x},${y}) is out of bounds`, details: { x, y } } };
+  }
+
+  const tile = getTile(world, x, y)!;
+  if (!tile.buildingId) {
+    return { success: false, error: { code: "NO_BUILDING", message: `No building at (${x},${y})`, details: { x, y } } };
+  }
+
+  const building = resolveBuildingAt(world, x, y);
+  if (!building) {
+    return { success: false, error: { code: "BUILDING_NOT_FOUND", message: `Building ${tile.buildingId} not found`, details: { buildingId: tile.buildingId } } };
+  }
+
+  if (building.type === "hub") {
+    return { success: false, error: { code: "HUB_PROTECTED", message: `Cannot upgrade hub building`, details: { x, y } } };
+  }
+  if (!isBuildingUpgradeable(building.type)) {
+    return { success: false, error: { code: "INCOMPATIBLE_BUILDING", message: `Building ${building.type} cannot be upgraded`, details: { buildingType: building.type } } };
+  }
+  if (building.faulted) {
+    return { success: false, error: { code: "INVALID_STATE", message: `Cannot upgrade faulted ${building.type}; repair first`, details: { x, y, buildingId: building.id } } };
+  }
+
+  const currentLevel = getBuildingUpgradeLevel(building);
+  if (currentLevel >= MAX_UPGRADE_LEVEL) {
+    return {
+      success: false,
+      error: {
+        code: "MAX_UPGRADE_LEVEL",
+        message: `Building ${building.id} is already at maximum upgrade level (Lv.${MAX_UPGRADE_LEVEL})`,
+        details: { x, y, buildingId: building.id, currentLevel },
+      },
+    };
+  }
+
+  const nextLevel = (targetLevel ?? (currentLevel + 1)) as UpgradeLevel;
+  if (nextLevel <= currentLevel) {
+    return {
+      success: false,
+      error: {
+        code: "INVALID_STATE",
+        message: `Target upgrade level Lv.${nextLevel} must be greater than current Lv.${currentLevel}`,
+        details: { x, y, buildingId: building.id, currentLevel, targetLevel: nextLevel },
+      },
+    };
+  }
+
+  const upgradeCost = getUpgradeCostBetween(building.type, building.variantId, currentLevel, nextLevel);
+  const required: Partial<Record<MaterialId, number>> = {};
+  const missing: Partial<Record<MaterialId, number>> = {};
+  for (const [mat, amount] of Object.entries(upgradeCost)) {
+    if (amount === undefined || amount <= 0) continue;
+    const matId = mat as MaterialId;
+    required[matId] = amount;
+    const available = world.stockpile?.[matId] ?? 0;
+    if (available < amount) {
+      missing[matId] = amount - available;
+    }
+  }
+  if (Object.keys(missing).length > 0) {
+    return {
+      success: false,
+      error: {
+        code: "INSUFFICIENT_RESOURCES",
+        message: `Insufficient resources to upgrade ${building.type} to Lv.${nextLevel}`,
+        details: {
+          type: building.type,
+          variantId: building.variantId ?? "standard",
+          fromLevel: currentLevel,
+          toLevel: nextLevel,
+          required,
+          missing,
+        },
+      },
+    };
+  }
+
+  world.stockpile ??= {};
+  for (const [mat, amount] of Object.entries(upgradeCost)) {
+    if (amount === undefined || amount <= 0) continue;
+    const matId = mat as MaterialId;
+    world.stockpile[matId] = (world.stockpile[matId] ?? 0) - amount;
+  }
+
+  building.upgradeLevel = nextLevel;
+  rescaleRecycleExtractCounterOnUpgrade(building, currentLevel, nextLevel);
+
+  return {
+    success: true,
+    worldTick: world.tick,
+    buildingId: building.id,
+    changes: {
+      upgraded: true,
+      buildingId: building.id,
+      fromLevel: currentLevel,
+      toLevel: nextLevel,
+      costSpent: upgradeCost,
+    },
+  };
+}
+
+// ============================================================================
 // setRecipe
 // ============================================================================
 
@@ -898,7 +1164,7 @@ export function setRecipe(
   world: WorldState,
   input: SetRecipeInput
 ): ActionResult {
-  const { x, y, recipeId, filterMaterial, repair, undergroundMode, outputSplit } = input;
+  const { x, y, recipeId, filterMaterial, repair, upgrade, upgradeLevel, undergroundMode, outputSplit } = input;
 
   // Validate coordinates are integers
   if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
@@ -972,18 +1238,78 @@ export function setRecipe(
     }
   }
 
+  if (upgrade !== undefined && typeof upgrade !== "boolean") {
+    return { success: false, error: { code: "INVALID_INPUT", message: `upgrade must be a boolean`, details: { upgrade } } };
+  }
+  if (upgradeLevel !== undefined && !isValidUpgradeLevel(upgradeLevel)) {
+    return { success: false, error: { code: "INVALID_INPUT", message: `Invalid upgradeLevel: ${String(upgradeLevel)}`, details: { upgradeLevel } } };
+  }
+  if (upgrade === false && upgradeLevel !== undefined) {
+    return { success: false, error: { code: "INVALID_INPUT", message: `Cannot specify upgrade: false together with upgradeLevel`, details: { upgrade, upgradeLevel } } };
+  }
+
+  const wantsUpgrade = upgrade === true || upgradeLevel !== undefined;
+  let upgradeFromLevel: UpgradeLevel | null = null;
+  let upgradeToLevel: UpgradeLevel | null = null;
+  let upgradeCostToSpend: Partial<Record<MaterialId, number>> | null = null;
+
+  if (wantsUpgrade) {
+    if (building.type === "hub") {
+      return { success: false, error: { code: "HUB_PROTECTED", message: `Cannot upgrade hub building`, details: { x, y } } };
+    }
+    if (!isBuildingUpgradeable(building.type)) {
+      return { success: false, error: { code: "INCOMPATIBLE_BUILDING", message: `Building ${building.type} cannot be upgraded`, details: { buildingType: building.type } } };
+    }
+    if (building.faulted && repair !== true) {
+      return { success: false, error: { code: "INVALID_STATE", message: `Cannot upgrade faulted ${building.type}; repair first`, details: { x, y, buildingId: building.id } } };
+    }
+    const currentLevel = getBuildingUpgradeLevel(building);
+    if (currentLevel >= MAX_UPGRADE_LEVEL) {
+      return {
+        success: false,
+        error: {
+          code: "MAX_UPGRADE_LEVEL",
+          message: `Building ${building.id} is already at maximum upgrade level (Lv.${MAX_UPGRADE_LEVEL})`,
+          details: { x, y, buildingId: building.id, currentLevel },
+        },
+      };
+    }
+    const nextLevel = (upgradeLevel ?? (currentLevel + 1)) as UpgradeLevel;
+    if (nextLevel <= currentLevel) {
+      return {
+        success: false,
+        error: {
+          code: "INVALID_STATE",
+          message: `Target upgrade level Lv.${nextLevel} must be greater than current Lv.${currentLevel}`,
+          details: { x, y, buildingId: building.id, currentLevel, targetLevel: nextLevel },
+        },
+      };
+    }
+    upgradeFromLevel = currentLevel;
+    upgradeToLevel = nextLevel;
+    upgradeCostToSpend = getUpgradeCostBetween(building.type, building.variantId, currentLevel, nextLevel);
+  }
+
   let repairCostToSpend: Partial<Record<MaterialId, number>> | null = null;
   if (repair === true && building.faulted) {
-    const repairCost = getRepairCost(building.type, building.variantId);
+    repairCostToSpend = getRepairCost(building.type, building.variantId, building.upgradeLevel);
+  }
+
+  // Validate combined stockpile cost (repair + upgrade) atomically before mutating
+  if (repairCostToSpend || upgradeCostToSpend) {
     const required: Partial<Record<MaterialId, number>> = {};
     const missing: Partial<Record<MaterialId, number>> = {};
-    for (const [mat, amount] of Object.entries(repairCost)) {
-      if (amount === undefined || amount <= 0) continue;
-      const matId = mat as MaterialId;
-      required[matId] = amount;
+    const allMats = new Set<MaterialId>([
+      ...((repairCostToSpend ? Object.keys(repairCostToSpend) : []) as MaterialId[]),
+      ...((upgradeCostToSpend ? Object.keys(upgradeCostToSpend) : []) as MaterialId[]),
+    ]);
+    for (const matId of allMats) {
+      const totalReq = (repairCostToSpend?.[matId] ?? 0) + (upgradeCostToSpend?.[matId] ?? 0);
+      if (totalReq <= 0) continue;
+      required[matId] = totalReq;
       const available = world.stockpile?.[matId] ?? 0;
-      if (available < amount) {
-        missing[matId] = amount - available;
+      if (available < totalReq) {
+        missing[matId] = totalReq - available;
       }
     }
     if (Object.keys(missing).length > 0) {
@@ -991,12 +1317,13 @@ export function setRecipe(
         success: false,
         error: {
           code: "INSUFFICIENT_RESOURCES",
-          message: `Insufficient resources to repair ${building.type}`,
+          message: upgradeCostToSpend
+            ? `Insufficient resources to upgrade ${building.type}`
+            : `Insufficient resources to repair ${building.type}`,
           details: { type: building.type, required, missing },
         },
       };
     }
-    repairCostToSpend = repairCost;
   }
 
   // All validations passed - apply mutations
@@ -1018,10 +1345,25 @@ export function setRecipe(
       changes.costSpent = repairCostToSpend;
     } else {
       changes.repaired = false;
-      if (recipeId === undefined && filterMaterial === undefined && undergroundMode === undefined && outputSplit === undefined) {
+      if (!wantsUpgrade && recipeId === undefined && filterMaterial === undefined && undergroundMode === undefined && outputSplit === undefined) {
         changes.unchanged = true;
       }
     }
+  }
+
+  if (wantsUpgrade && upgradeCostToSpend && upgradeFromLevel !== null && upgradeToLevel !== null) {
+    world.stockpile ??= {};
+    for (const [mat, amount] of Object.entries(upgradeCostToSpend)) {
+      if (amount === undefined || amount <= 0) continue;
+      const matId = mat as MaterialId;
+      world.stockpile[matId] = (world.stockpile[matId] ?? 0) - amount;
+    }
+    building.upgradeLevel = upgradeToLevel;
+    rescaleRecycleExtractCounterOnUpgrade(building, upgradeFromLevel, upgradeToLevel);
+    changes.upgraded = true;
+    changes.fromLevel = upgradeFromLevel;
+    changes.toLevel = upgradeToLevel;
+    changes.upgradeCostSpent = upgradeCostToSpend;
   }
 
   if (recipeId !== undefined) {
@@ -1079,7 +1421,7 @@ export function repairAllBuildings(world: WorldState): ActionResult {
   world.stockpile ??= {};
 
   for (const building of faultedBuildings) {
-    const repairCost = getRepairCost(building.type, building.variantId);
+    const repairCost = getRepairCost(building.type, building.variantId, building.upgradeLevel);
     let canAfford = true;
     for (const [mat, amount] of Object.entries(repairCost)) {
       if (amount === undefined || amount <= 0) continue;

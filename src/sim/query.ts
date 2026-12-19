@@ -13,6 +13,7 @@ import type {
   SensorEvent,
   BuildingUtilization,
   OutputSplitMode,
+  UpgradeLevel,
 } from "./types";
 import { RECIPE_CATALOG } from "./catalog";
 import { getHubCenter } from "./world";
@@ -38,6 +39,12 @@ import {
   isMinerDepleted,
   isSteamTurbineLakeside,
 } from "./variants";
+import {
+  getBuildingUpgradeLevel,
+  getNextUpgradeCost,
+  getUpgradeCatalogSummary,
+  type UpgradeCatalogSummary,
+} from "./upgrades";
 
 // ============================================================================
 // Query Function Results
@@ -68,6 +75,7 @@ export interface FactorySummary {
   tutorialProgress: ReturnType<typeof getTutorialProgress>;
   activeQuests: ReturnType<typeof getActiveQuests>;
   agentCapabilities: AgentCapabilities;
+  upgradeCatalog: UpgradeCatalogSummary;
 }
 
 export interface TileEntry {
@@ -79,6 +87,8 @@ export interface TileEntry {
     id: string;
     type: string;
     variantId?: string;
+    upgradeLevel: UpgradeLevel;
+    nextUpgradeCost?: Partial<Record<MaterialId, number>>;
     origin?: { x: number; y: number };
     footprint?: { w: number; h: number };
     direction: string;
@@ -194,6 +204,7 @@ export function getFactorySummary(world: WorldState): FactorySummary {
     tutorialProgress: getTutorialProgress(world),
     activeQuests: getActiveQuests(world),
     agentCapabilities: getAgentCapabilities(world),
+    upgradeCatalog: getUpgradeCatalogSummary(),
   };
 }
 
@@ -258,10 +269,13 @@ export function inspectRegion(
           const outputCount = Object.values(building.outputBuffer).reduce((sum, v) => sum + (v || 0), 0);
           const fp = getBuildingFootprint(building.type, building.variantId);
           const utilization = getBuildingUtilization(world, building);
+          const nextUpgradeCost = getNextUpgradeCost(building);
           entry.building = {
             id: building.id,
             type: building.type,
             variantId: building.variantId ?? "standard",
+            upgradeLevel: getBuildingUpgradeLevel(building),
+            ...(nextUpgradeCost !== undefined && { nextUpgradeCost }),
             origin: { x: building.x, y: building.y },
             footprint: { w: fp.width, h: fp.height },
             direction: building.direction,

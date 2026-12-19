@@ -22,6 +22,7 @@ import type {
   ToolNodeId,
   UndergroundMode,
   UndergroundTransitItem,
+  UpgradeLevel,
   UtilizationHistoryState,
   WorldState,
 } from "./types";
@@ -48,6 +49,7 @@ import {
   isValidVariantForType,
   supportsOutputSplit,
 } from "./variants";
+import { isBuildingUpgradeable, isValidUpgradeLevel } from "./upgrades";
 
 export const SAVE_FORMAT_VERSION = 2 as const;
 const MAX_WORLD_DIMENSION = 256;
@@ -206,6 +208,9 @@ function cloneBuilding(building: BuildingState): BuildingState {
 
   if (building.variantId !== undefined) {
     cloned.variantId = building.variantId;
+  }
+  if (building.upgradeLevel !== undefined) {
+    cloned.upgradeLevel = building.upgradeLevel;
   }
   if (building.recipeId !== undefined) {
     cloned.recipeId = building.recipeId;
@@ -552,6 +557,21 @@ function validateBuilding(
     variantId = b.variantId;
   }
 
+  let upgradeLevel: UpgradeLevel | undefined;
+  if (b.upgradeLevel !== undefined) {
+    if (!isValidUpgradeLevel(b.upgradeLevel)) {
+      return err(
+        `Building "${rawKey}" has invalid upgradeLevel "${String(b.upgradeLevel)}"`
+      );
+    }
+    if (b.upgradeLevel > 1 && !isBuildingUpgradeable(buildingType)) {
+      return err(
+        `Building "${rawKey}" (${buildingType}) cannot have upgradeLevel ${b.upgradeLevel}`
+      );
+    }
+    upgradeLevel = b.upgradeLevel;
+  }
+
   const footprint = getSaveBuildingFootprint(buildingType, variantId);
 
   if (buildingType === "hub") {
@@ -793,6 +813,7 @@ function validateBuilding(
   };
 
   if (variantId !== undefined) building.variantId = variantId;
+  if (upgradeLevel !== undefined) building.upgradeLevel = upgradeLevel;
   if (recipeId !== undefined) building.recipeId = recipeId;
   if (filterMaterial !== undefined) building.filterMaterial = filterMaterial;
   if (outputSplit !== undefined) building.outputSplit = outputSplit;

@@ -16,6 +16,7 @@ import { TICKS_PER_MINUTE } from "./constants";
 import { SENSOR_MIN_POWER_RATIO } from "./power";
 import { computeAggregateUtilization } from "./utilization";
 import { getFootprintTiles, isMinerDepleted } from "./variants";
+import { getEffectiveSensorRange } from "./upgrades";
 
 export type { ToolBranchId, ToolNodeId, AgentPolicyState };
 
@@ -566,7 +567,7 @@ function getToolApCostWithZeroApCounter(
     }
 
     case "set_recipe": {
-      if (input?.repair === true) {
+      if (input?.repair === true || input?.upgrade === true || input?.upgradeLevel !== undefined) {
         return 1;
       }
       if (hasToolNode(world, "tool_auto_repair")) {
@@ -755,7 +756,7 @@ export function isTileInTelemetryRange(world: WorldState, x: number, y: number):
 
   for (const b of Object.values(world.buildings)) {
     if (b.type !== "sensor" || b.faulted) continue;
-    const range = b.variantId === "wide_radar" ? 2 : 1;
+    const range = getEffectiveSensorRange(b);
     if (Math.max(Math.abs(x - b.x), Math.abs(y - b.y)) <= range) {
       return true;
     }
@@ -852,6 +853,9 @@ export function applyPolicyToRegion(world: WorldState, entries: TileEntry[]): Ti
           beltItems: entry.building.beltItems.map((item) => ({ ...item })),
           inputBuffer: { ...entry.building.inputBuffer },
           outputBuffer: { ...entry.building.outputBuffer },
+          ...(entry.building.nextUpgradeCost
+            ? { nextUpgradeCost: { ...entry.building.nextUpgradeCost } }
+            : {}),
           ...(entry.building.origin ? { origin: { ...entry.building.origin } } : {}),
           ...(entry.building.footprint ? { footprint: { ...entry.building.footprint } } : {}),
           ...(entry.building.utilization ? { utilization: { ...entry.building.utilization } } : {}),
@@ -862,6 +866,8 @@ export function applyPolicyToRegion(world: WorldState, entries: TileEntry[]): Ti
           id: b.id,
           type: b.type,
           ...(b.variantId !== undefined ? { variantId: b.variantId } : {}),
+          ...(b.upgradeLevel !== undefined ? { upgradeLevel: b.upgradeLevel } : {}),
+          ...(b.nextUpgradeCost ? { nextUpgradeCost: { ...b.nextUpgradeCost } } : {}),
           ...(b.origin ? { origin: { ...b.origin } } : {}),
           ...(b.footprint ? { footprint: { ...b.footprint } } : {}),
           direction: b.direction,

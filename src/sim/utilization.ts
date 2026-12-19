@@ -28,9 +28,11 @@ import {
   countActiveMinerDeposits,
   getFootprintTiles,
   getVariantDef,
-  getVariantSpeedMultiplier,
-  isSteamTurbineLakeside,
 } from "./variants";
+import {
+  getEffectivePowerSupplyKw,
+  getEffectiveSpeedMultiplier,
+} from "./upgrades";
 
 export const UTILIZATION_WINDOW_TICKS = 600;
 export const UTILIZATION_SAMPLES_PER_WORD = 15;
@@ -380,7 +382,7 @@ export function recordUtilizationTick(
 export function getTheoreticalPerMin(world: WorldState, building: BuildingState): number {
   switch (building.type) {
     case "miner": {
-      const speedMult = getVariantSpeedMultiplier(building);
+      const speedMult = getEffectiveSpeedMultiplier(building);
       const depositFactor =
         building.variantId === "strip_excavator"
           ? countActiveMinerDeposits(world, building)
@@ -401,7 +403,7 @@ export function getTheoreticalPerMin(world: WorldState, building: BuildingState)
       return roundToOneDecimal(
         (TICKS_PER_MINUTE / recipe.craftTicks) *
           outputQty *
-          getVariantSpeedMultiplier(building) *
+          getEffectiveSpeedMultiplier(building) *
           getCraftingSpeedMultiplier(world)
       );
     }
@@ -409,18 +411,12 @@ export function getTheoreticalPerMin(world: WorldState, building: BuildingState)
     case "recycler":
       return roundToOneDecimal(
         (TICKS_PER_MINUTE / RECYCLER_CRAFT_TICKS) *
-          getVariantSpeedMultiplier(building) *
+          getEffectiveSpeedMultiplier(building) *
           getCraftingSpeedMultiplier(world)
       );
 
     case "coal_generator": {
-      const def = getVariantDef("coal_generator", building.variantId);
-      if (def.id === "steam_turbine") {
-        return isSteamTurbineLakeside(world, building)
-          ? (def.powerSupplyLakesideKw ?? 720)
-          : (def.powerSupplyInlandKw ?? 480);
-      }
-      return def.powerSupplyKw ?? COAL_GENERATOR_POWER_SUPPLY_KW;
+      return getEffectivePowerSupplyKw(world, building) || COAL_GENERATOR_POWER_SUPPLY_KW;
     }
 
     case "belt":

@@ -37,6 +37,7 @@ import {
   getBuildingFootprint,
   isSteamTurbineLakeside,
 } from "../sim/variants";
+import { getBuildingUpgradeLevel } from "../sim/upgrades";
 import { directionDelta, inBounds } from "../sim/world";
 import {
   tileToScreen,
@@ -911,6 +912,9 @@ export function shouldShowStatusOverlay(
   building: BuildingState,
   isUnpairedUnderground: boolean = false
 ): boolean {
+  if (getBuildingUpgradeLevel(building) > 1) {
+    return true;
+  }
   if (building.recipeId !== undefined) {
     return true;
   }
@@ -1092,7 +1096,8 @@ export function syncBuildingStatusOverlay(
     !building.faulted && building.load >= OVERLOAD_THRESHOLD * HIGH_LOAD_WARNING_RATIO;
   const loadKey = hasHighLoad ? Math.min(OVERLOAD_THRESHOLD, Math.round(building.load)) : 0;
   const hasJam = !building.faulted && building.blockedTicks >= BLOCKED_TICKS_THRESHOLD;
-  const sig = `${posX}|${posY}|${building.recipeId ?? ""}|${building.filterMaterial ?? ""}|${Math.round(building.craftProgress * 100)}|${hasJam ? 1 : 0}|${loadKey}|${building.faulted ? 1 : 0}|${isUnpairedUnderground ? 1 : 0}`;
+  const upgradeLevel = getBuildingUpgradeLevel(building);
+  const sig = `${posX}|${posY}|${building.recipeId ?? ""}|${building.filterMaterial ?? ""}|${Math.round(building.craftProgress * 100)}|${hasJam ? 1 : 0}|${loadKey}|${building.faulted ? 1 : 0}|${isUnpairedUnderground ? 1 : 0}|${upgradeLevel}`;
   if (statusOverlaySigCache.get(overlay) === sig) {
     return;
   }
@@ -1151,6 +1156,26 @@ export function syncBuildingStatusOverlay(
     overlay.fillCircle(9, -10, 3);
     overlay.lineStyle(1, outlineColor, 1);
     overlay.strokeCircle(9, -10, 3);
+  }
+
+  // Upgrade tier pips (Lv.2 = 1 amber pip, Lv.3 = 2 emerald pips)
+  // Positioned cleanly below craft progress bar (y in [-16,-12]), left of recipe dot (x in [6,12]),
+  // and above belt items / high-load bar (y in [8,11]) with zero overlap on both 1x1 and 2x2 sprites.
+  if (upgradeLevel > 1) {
+    const fp = getBuildingFootprint(building.type, building.variantId);
+    const isLarge = fp.width > 1 || fp.height > 1;
+    const pipColor = upgradeLevel === 3 ? 0x34b89a : 0xe8a838;
+    const baseX = isLarge ? -22 : -10;
+    const baseY = -8;
+    const pipStep = 6;
+    const pipCount = upgradeLevel - 1; // 1 pip for Lv.2, 2 pips for Lv.3
+    for (let i = 0; i < pipCount; i++) {
+      const px = baseX + i * pipStep;
+      overlay.fillStyle(pipColor, 1);
+      overlay.fillRect(px - 2, baseY - 2, 4, 4);
+      overlay.lineStyle(1, outlineColor, 1);
+      overlay.strokeRect(px - 2, baseY - 2, 4, 4);
+    }
   }
 
   if (!building.faulted && building.blockedTicks >= BLOCKED_TICKS_THRESHOLD) {

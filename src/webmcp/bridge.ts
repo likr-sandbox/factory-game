@@ -47,7 +47,9 @@ import {
   ORE_MATERIALS,
   OUTPUT_SPLIT_MODES,
   PLACEABLE_BUILDING_TYPES,
+  TARGET_UPGRADE_LEVELS,
   UNDERGROUND_MODES,
+  UPGRADE_LEVELS,
   buildActiveToolSchemas,
 } from "./schemas";
 import { createReadToolHandlers } from "./readTools";
@@ -154,7 +156,7 @@ function validateStage1PlaceBuilding(
   inp: Record<string, unknown>,
   prefix = ""
 ): ActionResultFailure | null {
-  const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, outputSplit, variantId, replace } = inp;
+  const { x, y, type, direction, recipeId, filterMaterial, undergroundMode, outputSplit, variantId, upgradeLevel, replace } = inp;
   if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
     return invalidInput(`${prefix}x and y must be integers`);
   }
@@ -197,6 +199,12 @@ function validateStage1PlaceBuilding(
       }
     }
   }
+  if (
+    upgradeLevel !== undefined &&
+    (typeof upgradeLevel !== "number" || !(UPGRADE_LEVELS as readonly number[]).includes(upgradeLevel))
+  ) {
+    return invalidInput(`${prefix}upgradeLevel must be 1, 2, or 3`);
+  }
   if (replace !== undefined && typeof replace !== "boolean") {
     return invalidInput(`${prefix}replace must be a boolean`);
   }
@@ -207,7 +215,7 @@ function validateStage1PlaceBeltLine(
   inp: Record<string, unknown>,
   prefix = ""
 ): ActionResultFailure | null {
-  const { startX, startY, endX, endY, cornerFirst, direction, variantId } = inp;
+  const { startX, startY, endX, endY, cornerFirst, direction, variantId, upgradeLevel } = inp;
   if (
     typeof startX !== "number" ||
     typeof startY !== "number" ||
@@ -228,6 +236,12 @@ function validateStage1PlaceBeltLine(
   }
   if (variantId !== undefined && variantId !== "standard" && variantId !== "express_belt" && variantId !== "buffer_belt") {
     return invalidInput(`${prefix}Invalid belt variantId: ${String(variantId)}`);
+  }
+  if (
+    upgradeLevel !== undefined &&
+    (typeof upgradeLevel !== "number" || !(UPGRADE_LEVELS as readonly number[]).includes(upgradeLevel))
+  ) {
+    return invalidInput(`${prefix}upgradeLevel must be 1, 2, or 3`);
   }
   return null;
 }
@@ -259,7 +273,7 @@ function validateStage1SetRecipe(
   inp: Record<string, unknown>,
   prefix = ""
 ): ActionResultFailure | null {
-  const { x, y, recipeId, filterMaterial, undergroundMode, outputSplit, repair } = inp;
+  const { x, y, recipeId, filterMaterial, undergroundMode, outputSplit, repair, upgrade, upgradeLevel } = inp;
   if (typeof x !== "number" || typeof y !== "number" || !Number.isInteger(x) || !Number.isInteger(y)) {
     return invalidInput(`${prefix}x and y must be integers`);
   }
@@ -277,6 +291,18 @@ function validateStage1SetRecipe(
   }
   if (repair !== undefined && typeof repair !== "boolean") {
     return invalidInput(`${prefix}repair must be a boolean`);
+  }
+  if (upgrade !== undefined && typeof upgrade !== "boolean") {
+    return invalidInput(`${prefix}upgrade must be a boolean`);
+  }
+  if (
+    upgradeLevel !== undefined &&
+    (typeof upgradeLevel !== "number" || !(TARGET_UPGRADE_LEVELS as readonly number[]).includes(upgradeLevel))
+  ) {
+    return invalidInput(`${prefix}upgradeLevel must be 2 or 3`);
+  }
+  if (upgrade === false && upgradeLevel !== undefined) {
+    return invalidInput(`${prefix}cannot specify upgrade: false together with upgradeLevel`);
   }
   return null;
 }
@@ -819,7 +845,10 @@ function executeScopedRepairAll(
 function isZeroApEligibleConfigOp(toolName: string, input: Record<string, unknown>): boolean {
   return (
     toolName === "rotate_building" ||
-    (toolName === "set_recipe" && input.repair !== true)
+    (toolName === "set_recipe" &&
+      input.repair !== true &&
+      input.upgrade !== true &&
+      input.upgradeLevel === undefined)
   );
 }
 

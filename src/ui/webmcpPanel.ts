@@ -26,6 +26,7 @@ const TOOL_SUCCESS_FALLBACK_JA: Record<string, string> = {
 
 const ERROR_CODE_SUMMARY_JA: ReadonlyArray<readonly [string, string]> = [
   ["INSUFFICIENT_AP", "AI 行動ポイント(AP)不足"],
+  ["MAX_UPGRADE_LEVEL", "既に最大強化段階です"],
   ["TOOL_LOCKED", "未解放のツール機能"],
   ["VARIANT_LOCKED", "未解放の施設仕様"],
   ["TECH_LOCKED", "未解放の技術が必要"],
@@ -122,6 +123,9 @@ export function formatWebMcpLogSummary(entry: ToolCallLogEntry): string {
       }
       if (typeof changes.repairedCount === "number") {
         return `故障施設 ${changes.repairedCount}棟を修理`;
+      }
+      if (changes.upgraded === true && typeof changes.toLevel === "number") {
+        return `施設を Lv.${changes.toLevel} に強化`;
       }
       if (changes.repaired === true) {
         return "施設を修理";

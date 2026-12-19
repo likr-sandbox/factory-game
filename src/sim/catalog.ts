@@ -4,13 +4,13 @@
 import type { MaterialId, BuildingType, BuildingState, RecipeId, TechId, RecipeSpecSummary } from "./types";
 import { TICKS_PER_MINUTE, TICKS_PER_SECOND } from "./constants";
 import {
-  getBuildingCost,
-  getVariantBeltCapacity,
-  getVariantBeltMoveInterval,
-  getVariantUndergroundRange,
-  getVariantUndergroundTransitCapacity,
-  getVariantUndergroundTransitStepMultiplier,
-} from "./variants";
+  getEffectiveBeltCapacity,
+  getEffectiveBeltMoveInterval,
+  getEffectiveUndergroundRange,
+  getEffectiveUndergroundTransitCapacity,
+  getEffectiveUndergroundTransitStepMultiplier,
+  getTotalBuildingCost,
+} from "./upgrades";
 
 // ============================================================================
 // Balance Constants
@@ -110,34 +110,38 @@ export interface RecipeEntry {
 export type RecipeDefinition = RecipeEntry;
 export type { RecipeSpecSummary };
 
-export function getBeltMoveInterval(building: Pick<BuildingState, "type" | "variantId">): number {
-  return getVariantBeltMoveInterval(building);
+export function getBeltMoveInterval(building: Pick<BuildingState, "type" | "variantId" | "upgradeLevel">): number {
+  return getEffectiveBeltMoveInterval(building);
 }
 
-export function getBeltCapacity(building: Pick<BuildingState, "type" | "variantId">): number {
-  return getVariantBeltCapacity(building);
+export function getBeltCapacity(building: Pick<BuildingState, "type" | "variantId" | "upgradeLevel">): number {
+  return getEffectiveBeltCapacity(building);
 }
 
-export function getUndergroundRange(building: Pick<BuildingState, "type" | "variantId">): number {
-  return getVariantUndergroundRange(building);
+export function getUndergroundRange(building: Pick<BuildingState, "type" | "variantId" | "upgradeLevel">): number {
+  return getEffectiveUndergroundRange(building);
 }
 
-export function getUndergroundTransitCapacity(building: Pick<BuildingState, "type" | "variantId">): number {
-  return getVariantUndergroundTransitCapacity(building);
+export function getUndergroundTransitCapacity(building: Pick<BuildingState, "type" | "variantId" | "upgradeLevel">): number {
+  return getEffectiveUndergroundTransitCapacity(building);
 }
 
 export function getUndergroundTransitTicks(
-  building: Pick<BuildingState, "type" | "variantId">,
+  building: Pick<BuildingState, "type" | "variantId" | "upgradeLevel">,
   step: number
 ): number {
   return Math.max(
     getBeltMoveInterval(building),
-    step * getVariantUndergroundTransitStepMultiplier(building)
+    step * getEffectiveUndergroundTransitStepMultiplier(building)
   );
 }
 
-export function getRepairCost(type: BuildingType, variantId?: string): Partial<Record<MaterialId, number>> {
-  const cost = getBuildingCost(type, variantId);
+export function getRepairCost(
+  type: BuildingType,
+  variantId?: string,
+  upgradeLevel?: number
+): Partial<Record<MaterialId, number>> {
+  const cost = getTotalBuildingCost(type, variantId, upgradeLevel);
   const repairCost: Partial<Record<MaterialId, number>> = {};
   for (const [mat, amount] of Object.entries(cost)) {
     if (amount === undefined || amount <= 0) continue;
@@ -147,7 +151,7 @@ export function getRepairCost(type: BuildingType, variantId?: string): Partial<R
 }
 
 export function getDismantleDeduction(building: BuildingState): Partial<Record<MaterialId, number>> {
-  const repairCost = getRepairCost(building.type, building.variantId);
+  const repairCost = getRepairCost(building.type, building.variantId, building.upgradeLevel);
   if (building.faulted) {
     return repairCost;
   }
@@ -157,7 +161,7 @@ export function getDismantleDeduction(building: BuildingState): Partial<Record<M
     return {};
   }
 
-  const cost = getBuildingCost(building.type, building.variantId);
+  const cost = getTotalBuildingCost(building.type, building.variantId, building.upgradeLevel);
   const deduction: Partial<Record<MaterialId, number>> = {};
   const clampedRatio = Math.min(1, loadRatio);
 

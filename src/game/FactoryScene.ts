@@ -61,7 +61,10 @@ import {
   cancelDemolishDrag,
   computeDemolishRect,
   getSelectedVariant,
+  getSelectedUpgradeLevel,
+  upgradeBuildingAt,
 } from "./input";
+import { getBuildingUpgradeLevel } from "../sim/upgrades";
 import {
   ISO_HALF_W,
   ISO_HALF_H,
@@ -431,11 +434,13 @@ export class FactoryScene extends Scene {
     if (tile.buildingId) {
       const building = this.world.buildings[tile.buildingId];
       if (building) {
+        const lvl = getBuildingUpgradeLevel(building);
         info.building = {
           type: building.type,
           ...(building.variantId && building.variantId !== "standard"
             ? { variantId: building.variantId }
             : {}),
+          ...(lvl > 1 ? { upgradeLevel: lvl } : {}),
           direction: building.direction,
           recipeId: building.recipeId ?? null,
           faulted: building.faulted,
@@ -1547,6 +1552,7 @@ export class FactoryScene extends Scene {
           world: this.world ?? undefined,
           undergroundMode: this.inputState.selectedUndergroundMode,
           variantId: getSelectedVariant(this.inputState, this.inputState.selectedBuilding),
+          upgradeLevel: getSelectedUpgradeLevel(this.inputState),
         }
       );
     } else {
@@ -2569,6 +2575,36 @@ export class FactoryScene extends Scene {
         }
         this.refreshModeOverlayDetails();
         this.emitWorldMutated();
+      });
+
+      this.input.keyboard.on("keydown-U", () => {
+        if (this.isInputFocused()) return;
+        if (!this.world || !this.inputState) return;
+        const targetCoord = this.inputState.inspectedCoord ?? this.lastHoveredTile;
+        if (!targetCoord) return;
+        const res = upgradeBuildingAt(this.world, targetCoord.x, targetCoord.y);
+        if (res.success) {
+          playSfx("unlock");
+          this.syncWorld(this.world);
+          this.refreshPlacementGhost();
+          this.refreshModeOverlayDetails();
+          if (this.lastHoveredTile) {
+            this.emitTileHover(
+              this.buildTileHoverInfo(this.lastHoveredTile.x, this.lastHoveredTile.y)
+            );
+          }
+          this.emitWorldMutated();
+          const toLevel = Number(
+            (res.changes as { toLevel?: number } | undefined)?.toLevel ?? 2
+          );
+          this.events?.emit?.("buildingUpgraded", {
+            x: targetCoord.x,
+            y: targetCoord.y,
+            toLevel,
+          });
+        } else {
+          this.events?.emit?.("actionFailed", res.error);
+        }
       });
 
       this.input.keyboard.on("keydown-ESC", () => {

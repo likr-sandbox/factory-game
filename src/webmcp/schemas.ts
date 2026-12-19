@@ -17,10 +17,15 @@ import type {
   AnyTechId,
   Direction,
   UndergroundMode,
+  UpgradeLevel,
   WorldState,
 } from "../sim/types";
 import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG, TECH_CATALOG } from "../sim/catalog";
 import { getAgentCapabilities, getExposedTools, hasToolNode } from "../sim/agentPolicy";
+import { UPGRADE_LEVELS } from "../sim/upgrades";
+
+export { UPGRADE_LEVELS };
+export const TARGET_UPGRADE_LEVELS: readonly Exclude<UpgradeLevel, 1>[] = [2, 3] as const;
 
 export const READ_TOOL_NAMES: readonly ReadToolName[] = [
   "get_factory_summary",
@@ -119,7 +124,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
   get_factory_summary: {
     name: "get_factory_summary",
     description:
-      "Get a comprehensive summary of the current factory state including buildings, resources, power, stockpile, and production metrics.",
+      "Get a comprehensive summary of the current factory state including buildings, resources, power, stockpile, production metrics, agentCapabilities, and upgradeCatalog (Lv.2/Lv.3 costs & scaling stats for all upgradeable variants).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -131,7 +136,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
   inspect_region: {
     name: "inspect_region",
     description:
-      "Inspect a rectangular region of the world, returning terrain, buildings, and resources within the bounds. Parameters x, y, width, height must be integers. Maximum region size is 24x24.",
+      "Inspect a rectangular region of the world, returning terrain, buildings (including upgradeLevel and nextUpgradeCost), and resources within the bounds. Parameters x, y, width, height must be integers. Maximum region size is 24x24.",
     inputSchema: {
       type: "object",
       properties: {
@@ -251,6 +256,11 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
           enum: [...ALL_VARIANT_IDS],
           description: "Building variant ID (defaults to 'standard'; e.g. strip_excavator, deep_bore, arc_smelter, recuperative_kiln, press_assembler, cleanroom_fab, express_belt, buffer_belt, steam_turbine, solar_array)",
         },
+        upgradeLevel: {
+          type: "integer",
+          enum: [...UPGRADE_LEVELS],
+          description: "Building performance upgrade level (1-3, defaults to 1; higher levels scale 2x2 large facilities faster than 1x1 facilities and cost additional stockpile materials)",
+        },
         replace: {
           type: "boolean",
           description:
@@ -288,6 +298,11 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
           enum: ["standard", "express_belt", "buffer_belt"],
           description: "Belt variant ID (defaults to 'standard')",
         },
+        upgradeLevel: {
+          type: "integer",
+          enum: [...UPGRADE_LEVELS],
+          description: "Belt performance upgrade level (1-3, defaults to 1)",
+        },
       },
       required: ["startX", "startY", "endX", "endY"],
       additionalProperties: false,
@@ -314,7 +329,7 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
   set_recipe: {
     name: "set_recipe",
     description:
-      "Set the recipe, filter material (or null to clear), underground mode, or repair status for a building at the specified location.",
+      "Set the recipe, filter material (or null to clear), underground mode, output split, repair status, or performance upgrade (Lv.1 -> Lv.2 -> Lv.3) for a building at the specified location.",
     inputSchema: {
       type: "object",
       properties: {
@@ -343,6 +358,15 @@ export const TOOL_SCHEMAS: Record<WebMcpToolName, ToolSchema> = {
           description: "Output port split mode ('balanced' or 'slag_right') for 2x2 crafters",
         },
         repair: { type: "boolean", description: "Repair the building if it is faulted" },
+        upgrade: {
+          type: "boolean",
+          description: "Upgrade the building by +1 level (Lv.1 -> Lv.2 -> Lv.3) using stockpile materials",
+        },
+        upgradeLevel: {
+          type: "integer",
+          enum: [...TARGET_UPGRADE_LEVELS],
+          description: "Upgrade the building directly to target level (2 or 3) using stockpile materials",
+        },
       },
       required: ["x", "y"],
       additionalProperties: false,
@@ -563,10 +587,10 @@ export function buildActiveToolSchemas(world: WorldState): ToolSchema[] {
         break;
       }
       case "set_recipe": {
-        const apText = hasAutoRepair ? "0 AP up to 10/tick (repair: 1 AP)" : "1 AP";
+        const apText = hasAutoRepair ? "0 AP up to 10/tick (repair/upgrade: 1 AP)" : "1 AP";
         description = hasOpsControl
-          ? `Set recipe, filterMaterial, undergroundMode, outputSplit, or repair (${apText}).`
-          : `Set recipeId for a smelter/assembler (${apText}; config options & repair require tool_ops_control).`;
+          ? `Set recipe, filterMaterial, undergroundMode, outputSplit, repair, or upgrade (Lv.2/3) (${apText}).`
+          : `Set recipeId or upgrade building performance (Lv.2/3) (${apText}; filter/underground/outputSplit/repair require tool_ops_control).`;
         break;
       }
       case "rotate_building": {

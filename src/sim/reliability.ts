@@ -31,9 +31,16 @@ import {
   getBuildingFrontOutputPorts,
   getFootprintTiles,
   getVariantDef,
-  getVariantSpeedMultiplier,
   normalizeVariantId,
 } from "./variants";
+import {
+  getEffectiveHeatMultiplier,
+  getEffectiveRecycleExtractInterval,
+  getEffectiveSensorClampRatio,
+  getEffectiveSensorHeatFactor,
+  getEffectiveSensorRange,
+  getEffectiveSpeedMultiplier,
+} from "./upgrades";
 
 export { OVERLOAD_THRESHOLD, MAX_UNDERGROUND_TRANSIT };
 export const HIGH_LOAD_WARNING_RATIO = 0.6;
@@ -359,7 +366,7 @@ export function processRecyclers(world: WorldState): void {
     // Only craft if input has slag and output buffer has space
     const hasSlag = (building.inputBuffer.slag || 0) >= 1;
     const outputSpace = MAX_OUTPUT_BUFFER - countBufferItems(building.outputBuffer);
-    const speedMult = getVariantSpeedMultiplier(building);
+    const speedMult = getEffectiveSpeedMultiplier(building);
 
     if (hasSlag && outputSpace > 0) {
       // Advance craft progress
@@ -378,11 +385,13 @@ export function processRecyclers(world: WorldState): void {
         world.recycledSlagTotal = (world.recycledSlagTotal ?? 0) + 1;
 
         if (building.variantId === "refining_separator") {
+          const extractInterval = getEffectiveRecycleExtractInterval(building);
           const nextCount = (building.recycleExtractCounter ?? 0) + 1;
           building.recycleExtractCounter = nextCount;
-          if (nextCount % 4 === 0) {
+          if (nextCount % extractInterval === 0) {
             world.stockpile ??= {};
-            const bonusMat: MaterialId = nextCount % 8 === 0 ? "copper_plate" : "iron_plate";
+            const bonusIdx = Math.floor(nextCount / extractInterval);
+            const bonusMat: MaterialId = bonusIdx % 2 === 0 ? "copper_plate" : "iron_plate";
             world.stockpile[bonusMat] = (world.stockpile[bonusMat] ?? 0) + 1;
           }
         }
@@ -449,7 +458,7 @@ function getActiveThermalConfig(
     if ((def.heatPerTick ?? 0) > 0 && building.idleTicks === 0 && countActiveMinerDeposits(world, building) > 0) {
       return {
         heats: true,
-        heatMultiplier: (def.heatPerTick ?? 0.25) / 0.25,
+        heatMultiplier: getEffectiveHeatMultiplier(building),
       };
     }
     return { heats: false, heatMultiplier: 0 };
@@ -469,7 +478,7 @@ function getActiveThermalConfig(
     const heats = isHighLoad || def.heatAllRecipes === true;
     return {
       heats,
-      heatMultiplier: def.heatMultiplier ?? 1.0,
+      heatMultiplier: getEffectiveHeatMultiplier(building),
       selfCoolingClampRatio: def.selfCoolingClampRatio,
     };
   }
@@ -479,12 +488,18 @@ function getActiveThermalConfig(
 
 export type SensorProtectionMode = "standard" | "wide_radar" | "none";
 
-export function getSensorProtectionMode(
+export interface SensorProtectionInfo {
+  mode: SensorProtectionMode;
+  heatFactor: number;
+  clampRatio?: number;
+}
+
+export function getSensorProtectionInfo(
   world: WorldState,
   building: BuildingState
-): SensorProtectionMode {
+): SensorProtectionInfo {
   if ((world.power?.powerRatio ?? 1) < SENSOR_MIN_POWER_RATIO) {
-    return "none";
+    return { mode: "none", heatFactor: 1 };
   }
   const footprintTiles = getFootprintTiles(
     building.x,
@@ -492,21 +507,55 @@ export function getSensorProtectionMode(
     building.type,
     building.variantId
   );
+  let hasStandard = false;
   let hasWideRadar = false;
+  let bestHeatFactor = 1;
+  let bestClampRatio: number | undefined;
+
   for (const candidate of Object.values(world.buildings)) {
     if (candidate.type !== "sensor" || candidate.faulted) continue;
     const isWide = candidate.variantId === "wide_radar";
-    const range = isWide ? 2 : 1;
+    const range = getEffectiveSensorRange(candidate);
     const covers = footprintTiles.some(
       (ft) => Math.max(Math.abs(candidate.x - ft.x), Math.abs(candidate.y - ft.y)) <= range
     );
     if (!covers) continue;
-    if (!isWide) {
-      return "standard";
+    const candHeatFactor = getEffectiveSensorHeatFactor(candidate);
+    if (candHeatFactor < bestHeatFactor) {
+      bestHeatFactor = candHeatFactor;
     }
-    hasWideRadar = true;
+    if (!isWide) {
+      hasStandard = true;
+      const candClamp = getEffectiveSensorClampRatio(candidate) ?? SENSOR_NORMAL_CLAMP_RATIO;
+      if (bestClampRatio === undefined || candClamp < bestClampRatio) {
+        bestClampRatio = candClamp;
+      }
+    } else {
+      hasWideRadar = true;
+    }
   }
-  return hasWideRadar ? "wide_radar" : "none";
+
+  if (hasStandard) {
+    return {
+      mode: "standard",
+      heatFactor: bestHeatFactor,
+      clampRatio: bestClampRatio ?? SENSOR_NORMAL_CLAMP_RATIO,
+    };
+  }
+  if (hasWideRadar) {
+    return {
+      mode: "wide_radar",
+      heatFactor: bestHeatFactor,
+    };
+  }
+  return { mode: "none", heatFactor: 1 };
+}
+
+export function getSensorProtectionMode(
+  world: WorldState,
+  building: BuildingState
+): SensorProtectionMode {
+  return getSensorProtectionInfo(world, building).mode;
 }
 
 /** Check if any occupied tile of a building is within a powered, non-faulted sensor's range. */
@@ -598,7 +647,7 @@ export function collectSensorAlerts(world: WorldState): SensorAlert[] {
   };
 
   for (const sensor of sensors) {
-    const range = sensor.variantId === "wide_radar" ? 2 : 1;
+    const range = getEffectiveSensorRange(sensor);
     for (let dy = -range; dy <= range; dy++) {
       for (let dx = -range; dx <= range; dx++) {
         if (dx === 0 && dy === 0) continue;
@@ -746,19 +795,14 @@ export function updateReliabilityAndOverload(world: WorldState): void {
         const thermal = getActiveThermalConfig(world, building);
 
         if (!isBlocked && thermal.heats) {
-          const protectionMode = getSensorProtectionMode(world, building);
+          const protection = getSensorProtectionInfo(world, building);
           const baseHeat = 0.25 * thermal.heatMultiplier;
-          const heatRate =
-            protectionMode === "standard"
-              ? baseHeat * 0.5
-              : protectionMode === "wide_radar"
-                ? baseHeat * 0.8
-                : baseHeat;
+          const heatRate = baseHeat * protection.heatFactor;
           const clampRatio =
-            protectionMode === "standard"
+            protection.clampRatio !== undefined
               ? thermal.selfCoolingClampRatio !== undefined
-                ? Math.min(SENSOR_NORMAL_CLAMP_RATIO, thermal.selfCoolingClampRatio)
-                : SENSOR_NORMAL_CLAMP_RATIO
+                ? Math.min(protection.clampRatio, thermal.selfCoolingClampRatio)
+                : protection.clampRatio
               : thermal.selfCoolingClampRatio;
 
           if (clampRatio !== undefined) {

@@ -3305,4 +3305,85 @@ describe("P4-B 5-Stage Hub Evolution, Wave 2 Scene Textures & Overlays", () => {
     ghost.destroy();
     overlay.destroy();
   });
+
+  it("handles keydown-U upgrade immediately while paused: updates status overlay pips, hover readout, and emits buildingUpgraded", () => {
+    const scene = new FactoryScene();
+    const smelter = createMockBuilding({
+      id: "sm_u",
+      type: "smelter",
+      x: 10,
+      y: 10,
+      direction: "E",
+      recipeId: "iron_plate",
+    });
+    const tiles = Array.from({ length: 20 }, (_, y) =>
+      Array.from({ length: 20 }, (_, x) => ({
+        x,
+        y,
+        terrain: "grass" as const,
+        deposit: null,
+        buildingId: x === 10 && y === 10 ? "sm_u" : null,
+      }))
+    );
+    const world = createMockWorld({
+      width: 20,
+      height: 20,
+      tick: 50,
+      tiles,
+      buildings: { sm_u: smelter },
+      stockpile: {
+        iron_plate: 500,
+        copper_plate: 500,
+        iron_gear: 500,
+        copper_wire: 500,
+        steel_plate: 500,
+        circuit_board: 500,
+      },
+    });
+    const input = createInputState();
+    input.mode = "inspect";
+    input.inspectedCoord = { x: 10, y: 10 };
+    scene.setContext(world, input);
+    scene.create();
+    (scene as any).isInputFocused = () => false;
+    (scene as any).lastHoveredTile = { x: 10, y: 10 };
+
+    const hoverEvents: Array<unknown> = [];
+    scene.setOnTileHoverCallback((info) => hoverEvents.push(info));
+    const emitSpy = vi.spyOn(scene.events, "emit");
+    const syncSpy = vi.spyOn(scene, "syncWorld");
+
+    const uCall = (scene.input.keyboard?.on as ReturnType<typeof vi.fn>).mock.calls.find(
+      (c: unknown[]) => c[0] === "keydown-U"
+    );
+    expect(uCall).toBeDefined();
+    const uKey = uCall![1] as () => void;
+    uKey();
+
+    expect(smelter.upgradeLevel).toBe(2);
+    expect(syncSpy).toHaveBeenCalledWith(world);
+    expect(emitSpy).toHaveBeenCalledWith("worldMutated");
+    expect(emitSpy).toHaveBeenCalledWith("buildingUpgraded", { x: 10, y: 10, toLevel: 2 });
+    const latestHover = hoverEvents[hoverEvents.length - 1] as {
+      building?: { upgradeLevel?: number };
+    };
+    expect(latestHover?.building?.upgradeLevel).toBe(2);
+
+    // Upgrading hovered building via U in place mode refreshes placement ghost immediately
+    input.mode = "place";
+    input.selectedBuilding = "smelter";
+    input.selectedUpgradeLevel = 2;
+    input.inspectedCoord = null;
+    const ghostSpy = vi.spyOn((scene as any).placementGhost, "update");
+    uKey();
+    expect(smelter.upgradeLevel).toBe(3);
+    expect(ghostSpy).toHaveBeenCalledWith(
+      10,
+      10,
+      "smelter",
+      expect.any(String),
+      "invalid",
+      expect.objectContaining({ upgradeLevel: 2 })
+    );
+  });
 });

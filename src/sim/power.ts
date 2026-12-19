@@ -12,11 +12,14 @@ import {
 import { countBufferItems } from "./buffers";
 import {
   countActiveMinerDeposits,
-  getVariantActivePowerKw,
   getVariantDef,
-  getVariantIdlePowerKw,
-  isSteamTurbineLakeside,
 } from "./variants";
+import {
+  getEffectiveActivePowerKw,
+  getEffectiveFuelBurnMultiplier,
+  getEffectiveIdlePowerKw,
+  getEffectivePowerSupplyKw,
+} from "./upgrades";
 
 export const SENSOR_MIN_POWER_RATIO = 0.5;
 
@@ -26,10 +29,10 @@ export const SENSOR_MIN_POWER_RATIO = 0.5;
 export function getBuildingPowerDemand(world: WorldState, building: BuildingState): number {
   switch (building.type) {
     case "belt":
-      return building.faulted ? 0 : (getVariantDef("belt", building.variantId).activePowerKw ?? 0);
+      return building.faulted ? 0 : getEffectiveActivePowerKw(building);
 
     case "underground_belt":
-      return building.faulted ? 0 : (getVariantDef("underground_belt", building.variantId).activePowerKw ?? 0);
+      return building.faulted ? 0 : getEffectiveActivePowerKw(building);
 
     case "splitter":
     case "filter_splitter":
@@ -38,20 +41,20 @@ export function getBuildingPowerDemand(world: WorldState, building: BuildingStat
       return 0;
 
     case "sensor":
-      return building.faulted ? 0 : (getVariantDef("sensor", building.variantId).activePowerKw ?? 5);
+      return building.faulted ? 0 : getEffectiveActivePowerKw(building);
 
     case "miner": {
-      const idleKw = getVariantIdlePowerKw(building);
+      const idleKw = getEffectiveIdlePowerKw(building);
       if (building.faulted) return idleKw;
       const activeDeposits = countActiveMinerDeposits(world, building);
       if (activeDeposits <= 0) return idleKw;
       if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) return idleKw;
-      return getVariantActivePowerKw(building, activeDeposits);
+      return getEffectiveActivePowerKw(building, activeDeposits);
     }
 
     case "smelter":
     case "assembler": {
-      const idleKw = getVariantIdlePowerKw(building);
+      const idleKw = getEffectiveIdlePowerKw(building);
       if (building.faulted || !building.recipeId) return idleKw;
       const recipe = Object.prototype.hasOwnProperty.call(RECIPE_CATALOG, building.recipeId)
         ? RECIPE_CATALOG[building.recipeId]
@@ -71,15 +74,15 @@ export function getBuildingPowerDemand(world: WorldState, building: BuildingStat
         }
       }
 
-      return getVariantActivePowerKw(building);
+      return getEffectiveActivePowerKw(building);
     }
 
     case "recycler": {
-      const idleKw = getVariantIdlePowerKw(building);
+      const idleKw = getEffectiveIdlePowerKw(building);
       if (building.faulted) return idleKw;
       if ((building.inputBuffer.slag ?? 0) < 1) return idleKw;
       if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) return idleKw;
-      return getVariantActivePowerKw(building);
+      return getEffectiveActivePowerKw(building);
     }
   }
 }
@@ -110,20 +113,14 @@ export function calculatePowerGridBreakdown(world: WorldState): PowerGridBreakdo
       if (variantDef.fuelFree) {
         if (!building.faulted) {
           activeGeneratorCount++;
-          fuelFreeSupplyKw += variantDef.powerSupplyKw ?? 45;
+          fuelFreeSupplyKw += getEffectivePowerSupplyKw(world, building);
         }
       } else if (
         !building.faulted &&
         ((building.fuelTicksRemaining ?? 0) > 0 || (building.inputBuffer.coal ?? 0) > 0)
       ) {
         activeGeneratorCount++;
-        if (variantDef.id === "steam_turbine") {
-          fuelSupplyKw += isSteamTurbineLakeside(world, building)
-            ? (variantDef.powerSupplyLakesideKw ?? 720)
-            : (variantDef.powerSupplyInlandKw ?? 480);
-        } else {
-          fuelSupplyKw += variantDef.powerSupplyKw ?? COAL_GENERATOR_POWER_SUPPLY_KW;
-        }
+        fuelSupplyKw += getEffectivePowerSupplyKw(world, building) || COAL_GENERATOR_POWER_SUPPLY_KW;
       }
     }
 
@@ -192,7 +189,7 @@ export function processCoalGenerators(world: WorldState): PowerGridState {
       continue;
     }
 
-    const burnMultiplier = variantDef.fuelBurnMultiplier ?? 1;
+    const burnMultiplier = getEffectiveFuelBurnMultiplier(building);
 
     if ((building.fuelTicksRemaining ?? 0) <= 0 && (building.inputBuffer.coal ?? 0) >= 1) {
       building.inputBuffer.coal = (building.inputBuffer.coal ?? 0) - 1;

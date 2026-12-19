@@ -7,9 +7,11 @@ import type {
   RecipeId,
   MaterialId,
   UndergroundMode,
+  UpgradeLevel,
 } from "../sim/types";
 import {
   getSelectedOutputSplit,
+  getSelectedUpgradeLevel,
   getSelectedVariant,
   type InputState,
 } from "../game/input";
@@ -18,7 +20,6 @@ import {
   RECIPE_CATALOG,
   MATERIAL_CATALOG,
   TECH_CATALOG,
-  formatRecipeSpec,
 } from "../sim/catalog";
 import { isBuildingUnlocked, isRecipeUnlocked } from "../sim/progression";
 import {
@@ -28,10 +29,18 @@ import {
   supportsOutputSplit,
 } from "../sim/variants";
 import {
+  UPGRADE_LEVELS,
+  formatPaletteUpgradeLevelLabelJa,
+  getEffectiveActivePowerKw,
+  getTotalBuildingCost,
+  isBuildingUpgradeable,
+} from "../sim/upgrades";
+import {
   createBuildingIconCanvas,
   createMaterialIconCanvas,
-  formatRecipeSummaryForUi,
+  formatEffectiveRecipeSummary,
   getBuildingDisplayName,
+  getVariantDisplayName,
 } from "./iconHelpers";
 
 export interface PaletteBarOptions {
@@ -44,6 +53,7 @@ export interface PaletteBarOptions {
   onSelectFilter?: (material: MaterialId | null) => void;
   onSelectUndergroundMode?: (mode: UndergroundMode | null) => void;
   onSelectVariant?: (buildingType: Exclude<BuildingType, "hub">, variantId: BuildingVariantId) => void;
+  onSelectUpgradeLevel?: (level: UpgradeLevel) => void;
   onSelectOutputSplit?: (mode: OutputSplitMode) => void;
   onFlipCorner?: () => void;
   onEyedropMode?: () => void;
@@ -206,8 +216,7 @@ const ACTION_SPECS = {
   xray: { label: "透過", hotkey: "V" },
 } as const;
 
-function formatBuildingCost(type: Exclude<BuildingType, "hub">): string {
-  const cost = BUILDING_CATALOG[type]?.cost ?? {};
+function formatCostMapJa(cost: Partial<Record<MaterialId, number>>): string {
   const entries = Object.entries(cost).filter(([, amount]) => typeof amount === "number" && amount > 0);
   if (entries.length === 0) {
     return "コスト: なし";
@@ -217,8 +226,14 @@ function formatBuildingCost(type: Exclude<BuildingType, "hub">): string {
     .join(" ");
 }
 
-function getMissingCostParts(world: WorldState, type: Exclude<BuildingType, "hub">): string[] {
-  const cost = BUILDING_CATALOG[type]?.cost ?? {};
+function formatBuildingCost(type: Exclude<BuildingType, "hub">): string {
+  return formatCostMapJa(BUILDING_CATALOG[type]?.cost ?? {});
+}
+
+function getMissingCostPartsForMap(
+  world: WorldState,
+  cost: Partial<Record<MaterialId, number>>
+): string[] {
   const stockpile = world.stockpile ?? {};
   const missing: string[] = [];
   for (const [mat, req] of Object.entries(cost)) {
@@ -230,6 +245,10 @@ function getMissingCostParts(world: WorldState, type: Exclude<BuildingType, "hub
     }
   }
   return missing;
+}
+
+function getMissingCostParts(world: WorldState, type: Exclude<BuildingType, "hub">): string[] {
+  return getMissingCostPartsForMap(world, BUILDING_CATALOG[type]?.cost ?? {});
 }
 
 export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptions): PaletteBarHandle {
@@ -253,20 +272,45 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   wrapper.appendChild?.(tooltipEl);
 
   let lastWorld: WorldState | null = null;
+  let lastInputState: InputState | null = null;
   let hoveredBuilding: Exclude<BuildingType, "hub"> | null = null;
   let hoveredButton: HTMLButtonElement | null = null;
 
-  function buildTooltipText(type: Exclude<BuildingType, "hub">, world: WorldState | null): string {
-    const name = getBuildingDisplayName(type);
+  function buildTooltipText(
+    type: Exclude<BuildingType, "hub">,
+    world: WorldState | null,
+    inputState: InputState | null = lastInputState
+  ): string {
+    const isActiveSelection =
+      inputState !== null && inputState.mode === "place" && inputState.selectedBuilding === type;
+    const rawVariant = isActiveSelection ? getSelectedVariant(inputState, type) : "standard";
+    const activeVariant: BuildingVariantId =
+      world && isVariantUnlocked(world, type, rawVariant) ? rawVariant : "standard";
+    const activeLevel: UpgradeLevel =
+      isActiveSelection && isBuildingUpgradeable(type)
+        ? getSelectedUpgradeLevel(inputState)
+        : 1;
+    const useExpandedSelection = isActiveSelection && (activeVariant !== "standard" || activeLevel > 1);
+
+    const name = useExpandedSelection
+      ? getVariantDisplayName(type, activeVariant)
+      : getBuildingDisplayName(type);
+    const levelSuffix = useExpandedSelection && activeLevel > 1 ? ` Lv.${activeLevel}` : "";
     const hotkey = BUILDING_HOTKEYS[type];
-    const costText = formatBuildingCost(type);
+    const effectiveCost = useExpandedSelection
+      ? getTotalBuildingCost(type, activeVariant, activeLevel)
+      : (BUILDING_CATALOG[type]?.cost ?? {});
+    const costText = formatCostMapJa(effectiveCost);
     const powerText = BUILDING_POWER_TEXT[type];
-    const lines = [`${name} [${hotkey}]`, `${costText} / ${powerText}`];
+    const lines = [
+      `${name}${levelSuffix} [${hotkey}]`,
+      useExpandedSelection ? `合計コスト: ${costText}` : `${costText} / ${powerText}`,
+    ];
     if (world) {
       if (!isBuildingUnlocked(world, type)) {
         lines.push("未解放（テック研究が必要）");
       } else {
-        const missing = getMissingCostParts(world, type);
+        const missing = getMissingCostPartsForMap(world, effectiveCost);
         if (missing.length > 0) {
           lines.push(`資材不足: ${missing.join(", ")}`);
         }
@@ -297,8 +341,18 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
       globalThis.window.innerWidth > 0
         ? globalThis.window.innerWidth
         : 1280;
+    const hudRect = doc.getElementById?.("hud-container")?.getBoundingClientRect?.();
+    const minTop =
+      hudRect && Number.isFinite(hudRect.bottom) && hudRect.bottom > 0
+        ? Math.max(8, Math.ceil(hudRect.bottom) + 6)
+        : 8;
+    const aboveTrayTop = Math.round(anchorTop - tooltipHeight - 8);
+    const resolvedTop =
+      aboveTrayTop >= minTop
+        ? aboveTrayTop
+        : Math.max(minTop, Math.round(btnRect.top - tooltipHeight - 8));
     tooltipEl.style.left = `${Math.max(8, Math.min(winWidth - tooltipWidth - 8, Math.round(btnRect.left)))}px`;
-    tooltipEl.style.top = `${Math.max(8, Math.round(anchorTop - tooltipHeight - 8))}px`;
+    tooltipEl.style.top = `${resolvedTop}px`;
   }
 
   function showTooltipFor(type: Exclude<BuildingType, "hub">, btn: HTMLButtonElement): void {
@@ -530,6 +584,49 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
     lastVariantBuilding = buildingType;
   }
 
+  // Upgrade level chip row (Lv.1 / Lv.2 / Lv.3 for upgradeable building categories)
+  const levelChipsEl = doc.createElement("div");
+  levelChipsEl.className = "preselect-chip-row palette-level-chips";
+  levelChipsEl.setAttribute?.("data-testid", "palette-level-chips");
+  if (levelChipsEl.style) {
+    levelChipsEl.style.display = "none";
+  }
+  preselectBar.appendChild?.(levelChipsEl);
+
+  levelChipsEl.appendChild?.(createPreselectGroupLabel(doc, "強化段階"));
+  const levelChipMap: Record<UpgradeLevel, { btn: HTMLButtonElement; specEl: HTMLElement }> = {} as Record<
+    UpgradeLevel,
+    { btn: HTMLButtonElement; specEl: HTMLElement }
+  >;
+  for (const level of UPGRADE_LEVELS) {
+    const chip = doc.createElement("button") as HTMLButtonElement;
+    chip.type = "button";
+    chip.className = "preselect-chip palette-level-chip";
+    chip.setAttribute?.("data-upgrade-level", String(level));
+    chip.setAttribute?.("aria-pressed", level === 1 ? "true" : "false");
+
+    const textWrap = doc.createElement("span");
+    textWrap.className = "preselect-chip-text";
+
+    const nameEl = doc.createElement("span");
+    nameEl.className = "preselect-chip-name";
+    nameEl.textContent = `Lv.${level}`;
+    textWrap.appendChild?.(nameEl);
+
+    const specEl = doc.createElement("span");
+    specEl.className = "preselect-chip-spec";
+    specEl.textContent = level === 1 ? "標準" : "";
+    textWrap.appendChild?.(specEl);
+
+    chip.appendChild?.(textWrap);
+    chip.addEventListener?.("click", (e?: unknown) => {
+      blurIfPointerClick(chip, e);
+      options.onSelectUpgradeLevel?.(level);
+    });
+    levelChipsEl.appendChild?.(chip);
+    levelChipMap[level] = { btn: chip, specEl };
+  }
+
   // Output split mode chips (for 2x2 crafters: arc_smelter / press_assembler)
   const outputSplitChipsEl = doc.createElement("div");
   outputSplitChipsEl.className = "preselect-chip-row palette-output-split-chips";
@@ -571,7 +668,8 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
   }
   preselectBar.appendChild?.(recipeChipsEl);
 
-  const recipeChipMap: Record<string, HTMLButtonElement> = {};
+  const recipeChipMap: Record<string, { btn: HTMLButtonElement; specEl: HTMLElement }> = {};
+  let lastRecipeSpecKey: string | null = null;
 
   function populatePreselectRecipes(buildingType: "smelter" | "assembler"): void {
     recipeChipsEl.innerHTML = "";
@@ -593,8 +691,6 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
         chip.appendChild?.(icon);
       }
 
-      const spec = formatRecipeSpec(recipe);
-
       const textWrap = doc.createElement("span");
       textWrap.className = "preselect-chip-text";
 
@@ -605,7 +701,14 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
       const specEl = doc.createElement("span");
       specEl.className = "preselect-chip-spec";
-      specEl.textContent = formatRecipeSummaryForUi(spec.summaryText);
+      const uiSummary = formatEffectiveRecipeSummary(recipe, buildingType, "standard", 1);
+      const powerKw = getEffectiveActivePowerKw({
+        type: buildingType,
+        variantId: "standard",
+        recipeId: id as RecipeId,
+        upgradeLevel: 1,
+      });
+      specEl.textContent = `${uiSummary} · ${powerKw}kW`;
       textWrap.appendChild?.(specEl);
 
       chip.appendChild?.(textWrap);
@@ -617,9 +720,10 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
       });
 
       recipeChipsEl.appendChild?.(chip);
-      recipeChipMap[id] = chip;
+      recipeChipMap[id] = { btn: chip, specEl };
     }
     lastRecipeBuilding = buildingType;
+    lastRecipeSpecKey = null;
   }
 
   // Filter chip 5x3 grid (なし + 14 materials)
@@ -785,6 +889,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
 
   function sync(world: WorldState, inputState: InputState): void {
     lastWorld = world;
+    lastInputState = inputState;
     updateClasses(inputState);
 
     directionIndicator.textContent = `向き：${inputState.direction}`;
@@ -813,7 +918,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
     }
 
     if (hoveredBuilding) {
-      tooltipEl.textContent = buildTooltipText(hoveredBuilding, world);
+      tooltipEl.textContent = buildTooltipText(hoveredBuilding, world, inputState);
     }
 
     // Sync anchored pre-selection chip tray
@@ -821,6 +926,7 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
     const selected = inputState.selectedBuilding;
     const variantsForSelected = selected ? getBuildingVariants(selected) : [];
     const showVariants = isPlace && selected !== null && variantsForSelected.length > 1;
+    const showUpgradeLevel = isPlace && selected !== null && isBuildingUpgradeable(selected);
     const rawSelectedVariant = selected ? getSelectedVariant(inputState, selected) : "standard";
     const activeVariant: BuildingVariantId =
       selected && isVariantUnlocked(world, selected, rawSelectedVariant)
@@ -831,7 +937,8 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
     const showRecipe = isPlace && (selected === "smelter" || selected === "assembler");
     const showFilter = isPlace && selected === "filter_splitter";
     const showUnderground = isPlace && selected === "underground_belt";
-    const showPreselect = showVariants || showOutputSplit || showRecipe || showFilter || showUnderground;
+    const showPreselect =
+      showVariants || showUpgradeLevel || showOutputSplit || showRecipe || showFilter || showUnderground;
 
     preselectBar.classList?.toggle?.("visible", showPreselect);
     preselectBar.setAttribute?.("data-visible", showPreselect ? "true" : "false");
@@ -865,6 +972,30 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
       variantChipsEl.style.display = "none";
     }
 
+    if (showUpgradeLevel && selected) {
+      const activeLevel = getSelectedUpgradeLevel(inputState);
+      for (const level of UPGRADE_LEVELS) {
+        const entry = levelChipMap[level];
+        if (!entry) continue;
+        const isActive = level === activeLevel;
+        entry.btn.classList?.toggle?.("active", isActive);
+        entry.btn.setAttribute?.("aria-pressed", isActive ? "true" : "false");
+        const ratioLabel = formatPaletteUpgradeLevelLabelJa(selected, activeVariant, level);
+        const totalCost = getTotalBuildingCost(selected, activeVariant, level);
+        const affordable = Object.entries(totalCost).every(
+          ([mat, amt]) => (world.stockpile?.[mat as MaterialId] ?? 0) >= (amt ?? 0)
+        );
+        entry.specEl.textContent = `${ratioLabel} · ${formatCompactCostMap(totalCost)}`;
+        entry.btn.classList?.toggle?.("insufficient-cost", !affordable);
+        entry.btn.title = `Lv.${level} (${ratioLabel}) — 合計コスト: ${formatCompactCostMap(totalCost)}`;
+      }
+      if (levelChipsEl.style) {
+        levelChipsEl.style.display = "";
+      }
+    } else if (levelChipsEl.style) {
+      levelChipsEl.style.display = "none";
+    }
+
     if (showOutputSplit) {
       const activeSplit = getSelectedOutputSplit(inputState);
       for (const [modeKey, chip] of Object.entries(outputSplitChipMap)) {
@@ -883,6 +1014,9 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
       if (lastRecipeBuilding !== selected) {
         populatePreselectRecipes(selected);
       }
+      const activeLevel = getSelectedUpgradeLevel(inputState);
+      const specKey = `${selected}:${activeVariant}:${activeLevel}`;
+      const specChanged = specKey !== lastRecipeSpecKey;
       const defaultRecipe: RecipeId = selected === "smelter" ? "iron_plate" : "iron_gear";
       const candidate = inputState.selectedRecipe;
       const validSelected =
@@ -892,7 +1026,8 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
           ? candidate
           : defaultRecipe;
 
-      for (const [id, chip] of Object.entries(recipeChipMap)) {
+      for (const [id, entry] of Object.entries(recipeChipMap)) {
+        const chip = entry.btn;
         const recipe = RECIPE_CATALOG[id as RecipeId];
         const unlocked = isRecipeUnlocked(world, id as RecipeId);
         const isActive = id === validSelected;
@@ -901,13 +1036,24 @@ export function mountPaletteBar(container: HTMLElement, options: PaletteBarOptio
         chip.classList?.toggle?.("active", isActive);
         chip.setAttribute?.("aria-pressed", isActive ? "true" : "false");
         if (recipe) {
-          const spec = formatRecipeSpec(recipe);
-          const uiSummary = formatRecipeSummaryForUi(spec.summaryText);
-          chip.title = unlocked ? `${recipe.nameJa}: ${uiSummary}` : `要研究 (${uiSummary})`;
+          const uiSummary = formatEffectiveRecipeSummary(recipe, selected, activeVariant, activeLevel);
+          const powerKw = getEffectiveActivePowerKw({
+            type: selected,
+            variantId: activeVariant,
+            recipeId: id as RecipeId,
+            upgradeLevel: activeLevel,
+          });
+          if (specChanged) {
+            entry.specEl.textContent = `${uiSummary} · ${powerKw}kW`;
+          }
+          chip.title = unlocked
+            ? `${recipe.nameJa}: ${uiSummary} / 消費 ${powerKw}kW`
+            : `要研究 (${uiSummary} / 消費 ${powerKw}kW)`;
         } else {
           chip.title = unlocked ? id : "要研究";
         }
       }
+      lastRecipeSpecKey = specKey;
       if (recipeChipsEl.style) {
         recipeChipsEl.style.display = "";
       }

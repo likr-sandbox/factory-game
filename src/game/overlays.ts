@@ -1,6 +1,6 @@
 // Isometric overlay controllers: PlacementGhost, BeltDragPreview, and ModeOverlay
 import type { Scene, GameObjects } from "phaser";
-import type { Direction, BuildingType, WorldState, UndergroundMode, BuildingState } from "../sim/types";
+import type { Direction, BuildingType, WorldState, UndergroundMode, BuildingState, UpgradeLevel } from "../sim/types";
 import type { DemolishRect, PlacementValidity } from "./input";
 import { inferUndergroundMode, resolveBuildingAt } from "../sim/actions";
 import { canAcceptFromDirection } from "../sim/buffers";
@@ -11,6 +11,7 @@ import {
   isSteamTurbineLakeside,
   normalizeVariantId,
 } from "../sim/variants";
+import { getBuildingUpgradeLevel, getEffectiveSensorRange } from "../sim/upgrades";
 import { directionDelta, getTile, inBounds, oppositeDirection } from "../sim/world";
 import { getBuildingTextureKey } from "./sprites/buildings";
 import {
@@ -304,7 +305,8 @@ export function analyzeUndergroundGhostLink(
   tileY: number,
   direction: Direction,
   undergroundMode?: UndergroundMode | null,
-  variantId?: string
+  variantId?: string,
+  upgradeLevel?: UpgradeLevel
 ): UndergroundGhostAnalysis | null {
   if (!Number.isInteger(tileX) || !Number.isInteger(tileY)) return null;
   if (!world.tiles || world.tiles.length === 0 || !inBounds(world, tileX, tileY)) return null;
@@ -323,6 +325,7 @@ export function analyzeUndergroundGhostLink(
   const range = getUndergroundRange({
     type: "underground_belt",
     variantId: effectiveVariant,
+    upgradeLevel,
   });
 
   const { dx, dy } = directionDelta(direction);
@@ -337,7 +340,12 @@ export function analyzeUndergroundGhostLink(
     guideEndTile = { x: gx, y: gy };
   }
 
-  const maxScan = range * 2;
+  const maxVariantRange = getUndergroundRange({
+    type: "underground_belt",
+    variantId: effectiveVariant,
+    upgradeLevel: 3,
+  });
+  const maxScan = (effectiveMode === "out" ? Math.max(range, maxVariantRange) : range) * 2;
   for (let step = 1; step <= maxScan; step++) {
     const nx = tileX + dx * step * stepSign;
     const ny = tileY + dy * step * stepSign;
@@ -358,9 +366,10 @@ export function analyzeUndergroundGhostLink(
 
     const targetMode: UndergroundMode = target.undergroundMode ?? "in";
     if (targetMode === partnerMode) {
+      const effectiveLinkRange = effectiveMode === "out" ? getUndergroundRange(target) : range;
       return {
         mode: effectiveMode,
-        status: step <= range ? "paired" : "out_of_range",
+        status: step <= effectiveLinkRange ? "paired" : "out_of_range",
         partner: target,
         distance: step,
         guideEndTile,
@@ -434,6 +443,7 @@ export class PlacementGhost {
       world?: WorldState;
       undergroundMode?: UndergroundMode | null;
       variantId?: string;
+      upgradeLevel?: UpgradeLevel;
     }
   ): void {
     const status: PlacementValidity =
@@ -449,7 +459,8 @@ export class PlacementGhost {
         tileY,
         direction,
         options.undergroundMode,
-        options.variantId
+        options.variantId,
+        options.upgradeLevel
       );
     }
 
@@ -540,14 +551,18 @@ export class PlacementGhost {
       for (const placed of Object.values(options.world.buildings)) {
         if (placed.type !== "sensor") continue;
         if (building === "sensor" && placed.x === tileX && placed.y === tileY) continue;
-        const range = placed.variantId === "wide_radar" ? 2 : 1;
+        const range = getEffectiveSensorRange(placed);
         drawSensorProtectionZone(this.graphics, placed.x, placed.y, placed.faulted, 0.7, range);
       }
     }
 
-    // Sensor 3x3 (standard) or 5x5 (wide_radar) Chebyshev monitoring perimeter outline on placement ghost
+    // Sensor Chebyshev monitoring perimeter outline on placement ghost
     if (building === "sensor") {
-      const range = variantId === "wide_radar" ? 2 : 1;
+      const range = getEffectiveSensorRange({
+        type: "sensor",
+        variantId,
+        upgradeLevel: options?.upgradeLevel,
+      });
       const span = range * 2 + 1;
       const sensorRange = getRectDiamondPoints(tileX - range, tileY - range, span, span);
       this.graphics.lineStyle(1.5, 0x34b89a, 0.65);
@@ -708,6 +723,7 @@ export class PlacementGhost {
       world?: WorldState;
       undergroundMode?: UndergroundMode | null;
       variantId?: string;
+      upgradeLevel?: UpgradeLevel;
     }
   ): void {
     this.show(tileX, tileY, building, direction, validOrStatus, options);
@@ -1410,7 +1426,7 @@ export class ModeOverlay {
     if (world && inspectedNeedsSensorZones) {
       for (const candidate of Object.values(world.buildings)) {
         if (candidate.type !== "sensor") continue;
-        const range = candidate.variantId === "wide_radar" ? 2 : 1;
+        const range = getEffectiveSensorRange(candidate);
         drawSensorProtectionZone(
           this.detailGraphics,
           candidate.x,
@@ -1421,7 +1437,7 @@ export class ModeOverlay {
         );
       }
     } else if (hoveredIsSensor && hoveredBuilding) {
-      const range = hoveredBuilding.variantId === "wide_radar" ? 2 : 1;
+      const range = getEffectiveSensorRange(hoveredBuilding);
       drawSensorProtectionZone(
         this.detailGraphics,
         hoveredBuilding.x,
@@ -1479,7 +1495,8 @@ export class ModeOverlay {
       building.y,
       building.direction,
       building.undergroundMode ?? "in",
-      building.variantId
+      building.variantId,
+      getBuildingUpgradeLevel(building)
     );
     if (!analysis) return;
 

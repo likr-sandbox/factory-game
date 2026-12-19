@@ -2,10 +2,10 @@
 import "./style.css";
 import * as Phaser from "phaser";
 import { createWorld, isHubTile } from "./sim/world";
-import { unlockTechAction, repairAllBuildings, setRecipe, rotateBuilding, removeArea } from "./sim/actions";
+import { unlockTechAction, repairAllBuildings, setRecipe, rotateBuilding, removeArea, upgradeBuilding } from "./sim/actions";
 import { manualUnlockToolNode } from "./sim/agentPolicy";
 import { isBuildingUnlocked } from "./sim/progression";
-import type { WorldState, AnyTechId, BuildingType, ToolNodeId, RepairAllChanges, TileHoverInfo } from "./sim/types";
+import type { WorldState, AnyTechId, BuildingType, ToolNodeId, RepairAllChanges, TileHoverInfo, UpgradeLevel } from "./sim/types";
 import { stepTick } from "./sim/engine";
 import { createPhaserConfig } from "./game/config";
 import { FactoryScene } from "./game/FactoryScene";
@@ -19,6 +19,7 @@ import {
   eyedropAt,
   setSelectedVariant,
   setSelectedOutputSplit,
+  setSelectedUpgradeLevel,
 } from "./game/input";
 import { BUILDING_CATALOG, MATERIAL_CATALOG, RECIPE_CATALOG } from "./sim/catalog";
 import { isRecipeUnlocked } from "./sim/progression";
@@ -362,6 +363,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     inputState.demolishStartX = null;
     inputState.demolishStartY = null;
     inputState.selectedVariant = {};
+    inputState.selectedUpgradeLevel = 1;
     inputState.selectedOutputSplit = "balanced";
     inputState.selectedRecipe = "iron_plate";
     inputState.selectedFilter = null;
@@ -675,6 +677,11 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         paletteBar?.setFeedback(null);
       }
     },
+    onSelectUpgradeLevel: (level: UpgradeLevel) => {
+      setSelectedUpgradeLevel(inputState, level);
+      paletteBar?.sync(activeWorld, inputState);
+      syncLayoutCssVars();
+    },
     onSelectOutputSplit: (mode) => {
       setSelectedOutputSplit(inputState, mode);
       paletteBar?.sync(activeWorld, inputState);
@@ -704,6 +711,7 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         paletteBar?.setFeedback("コピーする施設をクリック/タップしてください", "info");
       }
       paletteBar?.sync(activeWorld, inputState);
+      syncLayoutCssVars();
     },
     onToggleXRay: () => {
       const enabled = scene?.toggleXRay?.();
@@ -775,6 +783,19 @@ export function initGame(doc: Document = globalThis.document as Document): void 
         paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
       } else {
         paletteBar?.setFeedback(null);
+      }
+      syncUi({ syncScene: true });
+    },
+    onUpgrade: (x, y) => {
+      const result = upgradeBuilding(activeWorld, { x, y });
+      if (!result.success) {
+        paletteBar?.setFeedback(formatActionErrorJa(result.error.code));
+      } else {
+        playSfx("unlock");
+        const toLevel = Number(
+          (result.changes as { toLevel?: number } | undefined)?.toLevel ?? 2
+        );
+        paletteBar?.setFeedback(`施設を Lv.${toLevel} に強化しました`, "success");
       }
       syncUi({ syncScene: true });
     },
@@ -877,12 +898,16 @@ export function initGame(doc: Document = globalThis.document as Document): void 
     }
     if (info.building) {
       const bldJa = getVariantDisplayName(info.building.type, info.building.variantId);
+      const lvlTag =
+        info.building.upgradeLevel && info.building.upgradeLevel > 1
+          ? ` Lv.${info.building.upgradeLevel}`
+          : "";
       const statusJa = info.building.faulted
         ? "故障"
         : info.building.blockedTicks >= 10
           ? "詰まり"
           : "稼働";
-      parts.push(`${bldJa} [${statusJa}]`);
+      parts.push(`${bldJa}${lvlTag} [${statusJa}]`);
     }
     hoverReadoutEl.textContent = parts.join(" | ");
     if (hoverReadoutEl.style) {
@@ -1099,6 +1124,12 @@ export function initGame(doc: Document = globalThis.document as Document): void 
       paletteBar?.setFeedback(null); // Clear feedback on successful mutation
     });
 
+    // Subscribe to buildingUpgraded events (U hotkey) to show success feedback symmetrically with Inspector button
+    scene.events.on("buildingUpgraded", (payload: unknown) => {
+      const toLevel = Number((payload as { toLevel?: number } | undefined)?.toLevel ?? 2);
+      paletteBar?.setFeedback(`施設を Lv.${toLevel} に強化しました`, "success");
+    });
+
     // Subscribe to X-Ray changes (V key or UI toggle) to keep HUD and PaletteBar synced
     scene.events.on("xRayChanged", (enabled: unknown) => {
       const active = Boolean(enabled);
@@ -1262,6 +1293,8 @@ export function formatActionErrorJa(code?: string): string {
       return "この施設仕様は未解放です";
     case "INSUFFICIENT_AP":
       return "AIの行動ポイント(AP)が不足しています";
+    case "MAX_UPGRADE_LEVEL":
+      return "既に最大強化段階です";
     case "INVALID_SAVE":
       return "セーブデータの形式が不正です";
     default:

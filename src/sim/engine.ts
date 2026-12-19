@@ -33,10 +33,13 @@ import { syncAgentAp } from "./agentPolicy";
 import {
   getActiveMinerDepositTiles,
   getBuildingFrontOutputPorts,
-  getVariantDef,
-  getVariantSlagChance,
-  getVariantSpeedMultiplier,
 } from "./variants";
+import {
+  getEffectiveDepositConsumeMultiplier,
+  getEffectiveInputRebateRate,
+  getEffectiveSlagChance,
+  getEffectiveSpeedMultiplier,
+} from "./upgrades";
 
 const MAX_DELIVERY_HISTORY_TICKS = TICKS_PER_MINUTE * 10;
 
@@ -173,9 +176,8 @@ function processMiners(world: WorldState): void {
     // do not advance craftProgress, consume the deposit, or add to the buffer
     if (countBufferItems(building.outputBuffer) >= MAX_OUTPUT_BUFFER) continue;
 
-    const variantDef = getVariantDef("miner", building.variantId);
-    const variantSpeed = variantDef.speedMultiplier ?? 1.0;
-    const consumeMult = variantDef.depositConsumeMultiplier ?? 1.0;
+    const variantSpeed = getEffectiveSpeedMultiplier(building);
+    const consumeMult = getEffectiveDepositConsumeMultiplier(building);
 
     // Mine at power-, endless-research-, and variant-scaled rate with fractional overflow
     building.idleTicks = 0;
@@ -255,8 +257,8 @@ function processCraftingBuildings(world: WorldState): void {
       continue;
     }
 
-    const variantDef = getVariantDef(building.type, building.variantId);
-    const variantSpeed = getVariantSpeedMultiplier(building);
+    const variantSpeed = getEffectiveSpeedMultiplier(building);
+    const inputRebateRate = getEffectiveInputRebateRate(building);
 
     // Advance craft progress
     building.idleTicks = 0;
@@ -292,14 +294,14 @@ function processCraftingBuildings(world: WorldState): void {
         building.inputBuffer[matKey] = Math.max(0, (building.inputBuffer[matKey] || 0) - amount!);
       }
 
-      // Apply deterministic input rebate (e.g., cleanroom_fab 15% rebate to world.stockpile)
-      if (variantDef.inputRebateRate && variantDef.inputRebateRate > 0) {
+      // Apply deterministic input rebate (e.g., cleanroom_fab 15%/20%/25% rebate to world.stockpile)
+      if (inputRebateRate > 0) {
         building.rebateAcc ??= {};
         world.stockpile ??= {};
         for (const [mat, amount] of Object.entries(inputs)) {
           if (amount === undefined || amount <= 0) continue;
           const matKey = mat as MaterialId;
-          const nextAcc = (building.rebateAcc[matKey] ?? 0) + amount * variantDef.inputRebateRate;
+          const nextAcc = (building.rebateAcc[matKey] ?? 0) + amount * inputRebateRate;
           const refund = Math.floor(nextAcc + 1e-12);
           building.rebateAcc[matKey] = Math.max(0, nextAcc - refund);
           if (refund > 0) {
@@ -315,7 +317,7 @@ function processCraftingBuildings(world: WorldState): void {
       }
 
       // Emit slag probabilistically if effective slagChance > 0 (never exceed MAX_OUTPUT_BUFFER)
-      const effectiveSlagChance = getVariantSlagChance(building, recipe.slagChance);
+      const effectiveSlagChance = getEffectiveSlagChance(building, recipe.slagChance);
       if (effectiveSlagChance > 0) {
         const { value, nextState } = nextRandom(world.rngState);
         world.rngState = nextState;

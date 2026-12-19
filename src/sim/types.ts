@@ -104,6 +104,8 @@ export interface BuildingUtilization {
 
 export type OutputSplitMode = "balanced" | "slag_right";
 
+export type UpgradeLevel = 1 | 2 | 3;
+
 export type BuildingVariantId =
   | "standard"
   | "strip_excavator"
@@ -177,6 +179,7 @@ export interface BuildingState {
   id: string;
   type: BuildingType;
   variantId?: string;
+  upgradeLevel?: UpgradeLevel;
   x: number;
   y: number;
   direction: Direction;
@@ -288,6 +291,7 @@ export interface TileHoverInfo {
   building?: {
     type: BuildingType;
     variantId?: string;
+    upgradeLevel?: UpgradeLevel;
     direction: Direction;
     recipeId: RecipeId | null;
     faulted: boolean;
@@ -342,6 +346,7 @@ export interface PlaceBuildingInput {
   type: BuildingType;
   direction: Direction;
   variantId?: string;
+  upgradeLevel?: UpgradeLevel;
   recipeId?: RecipeId;
   filterMaterial?: MaterialId;
   undergroundMode?: UndergroundMode;
@@ -357,6 +362,7 @@ export interface PlaceBeltLineInput {
   cornerFirst?: "x" | "y";
   direction?: Direction;
   variantId?: string;
+  upgradeLevel?: UpgradeLevel;
 }
 
 export interface RemoveAreaInput {
@@ -372,8 +378,16 @@ export interface SetRecipeInput {
   recipeId?: RecipeId;
   filterMaterial?: MaterialId | null;
   repair?: boolean;
+  upgrade?: boolean;
+  upgradeLevel?: UpgradeLevel;
   undergroundMode?: UndergroundMode;
   outputSplit?: OutputSplitMode;
+}
+
+export interface UpgradeBuildingInput {
+  x: number;
+  y: number;
+  targetLevel?: UpgradeLevel;
 }
 
 export interface RotateBuildingInput {

@@ -11,6 +11,7 @@ import type {
   BuildingVariantId,
   OutputSplitMode,
   UndergroundMode,
+  UpgradeLevel,
 } from "../sim/types";
 import {
   placeBuilding,
@@ -18,16 +19,16 @@ import {
   removeArea,
   setRecipe,
   rotateBuilding,
+  upgradeBuilding,
   inferUndergroundMode,
   resolveBuildingAt,
   resolveTerminalBeltDirection,
 } from "../sim/actions";
 import { isHubTile, getTile, inBounds } from "../sim/world";
-import { RECIPE_CATALOG, MATERIAL_CATALOG, getDismantleDeduction } from "../sim/catalog";
+import { RECIPE_CATALOG, MATERIAL_CATALOG, getBeltCapacity, getDismantleDeduction } from "../sim/catalog";
 import { isRecipeUnlocked, isBuildingUnlocked } from "../sim/progression";
 import {
   DEFAULT_VARIANT_ID,
-  getBuildingCost,
   getBuildingFootprint,
   getFootprintTiles,
   getRequiredTechForVariant,
@@ -36,6 +37,13 @@ import {
   normalizeVariantId,
   supportsOutputSplit,
 } from "../sim/variants";
+import {
+  getBuildingUpgradeLevel,
+  getTotalBuildingCost,
+  getUpgradeCostBetween,
+  isBuildingUpgradeable,
+  normalizeUpgradeLevel,
+} from "../sim/upgrades";
 
 export type InputMode = "place" | "pan" | "demolish" | "inspect";
 export type PlacementValidity = "valid" | "replace" | "invalid";
@@ -44,6 +52,7 @@ export interface InputState {
   mode: InputMode;
   selectedBuilding: Exclude<BuildingType, "hub"> | null;
   selectedVariant?: Partial<Record<Exclude<BuildingType, "hub">, BuildingVariantId>>;
+  selectedUpgradeLevel?: UpgradeLevel;
   selectedOutputSplit?: OutputSplitMode;
   direction: Direction;
   selectedRecipe: RecipeId | null;
@@ -72,6 +81,7 @@ const initialState: InputState = {
   mode: "place",
   selectedBuilding: "belt",
   selectedVariant: {},
+  selectedUpgradeLevel: 1,
   selectedOutputSplit: "balanced",
   direction: "E",
   selectedRecipe: "iron_plate",
@@ -119,6 +129,23 @@ export function getSelectedOutputSplit(state: InputState): OutputSplitMode {
 
 export function setSelectedOutputSplit(state: InputState, mode: OutputSplitMode): void {
   state.selectedOutputSplit = mode;
+}
+
+export function getSelectedUpgradeLevel(state: InputState): UpgradeLevel {
+  return normalizeUpgradeLevel(state.selectedUpgradeLevel);
+}
+
+export function setSelectedUpgradeLevel(state: InputState, level: UpgradeLevel): void {
+  state.selectedUpgradeLevel = normalizeUpgradeLevel(level);
+}
+
+export function upgradeBuildingAt(
+  world: WorldState,
+  x: number,
+  y: number,
+  targetLevel?: UpgradeLevel
+): ActionResult {
+  return upgradeBuilding(world, { x, y, ...(targetLevel !== undefined ? { targetLevel } : {}) });
 }
 
 export function rotateDirection(dir: Direction): Direction {
@@ -199,14 +226,18 @@ export function handleTileClick(
         if (existingBuilding?.type === "underground_belt") {
           undergroundMode = undefined;
         } else {
-          undergroundMode = inferUndergroundMode(world, x, y, state.direction);
+          undergroundMode = inferUndergroundMode(world, x, y, state.direction, variantId);
         }
       }
     }
+    const upgradeLevel = isBuildingUpgradeable(state.selectedBuilding)
+      ? getSelectedUpgradeLevel(state)
+      : 1;
     return placeBuilding(world, {
       x, y,
       type: state.selectedBuilding,
       variantId,
+      ...(upgradeLevel > 1 ? { upgradeLevel } : {}),
       direction: state.direction,
       recipeId: recipe,
       filterMaterial: filter,
@@ -240,6 +271,7 @@ export function endBeltDrag(world: WorldState, state: InputState, endX: number, 
   if (!state.isDraggingBelt || state.dragStartX === null || state.dragStartY === null) {
     return { success: false, error: { code: "NO_DRAG", message: "No active drag" } };
   }
+  const upgradeLevel = getSelectedUpgradeLevel(state);
   const result = placeBeltLine(world, {
     startX: state.dragStartX,
     startY: state.dragStartY,
@@ -248,6 +280,7 @@ export function endBeltDrag(world: WorldState, state: InputState, endX: number, 
     cornerFirst: state.cornerFirst,
     direction: state.direction,
     variantId: getSelectedVariant(state, "belt"),
+    ...(upgradeLevel > 1 ? { upgradeLevel } : {}),
   });
   state.isDraggingBelt = false;
   state.dragStartX = null;
@@ -344,6 +377,10 @@ export function eyedropAt(
   state.mode = "place";
   state.selectedBuilding = building.type;
   setSelectedVariant(state, building.type, variantId);
+  setSelectedUpgradeLevel(
+    state,
+    isBuildingUpgradeable(building.type) ? getBuildingUpgradeLevel(building) : 1
+  );
   if (supportsOutputSplit(building) || building.outputSplit !== undefined) {
     setSelectedOutputSplit(state, building.outputSplit ?? "balanced");
   }
@@ -561,6 +598,9 @@ export function getPlacementStatus(
     }
 
     const existingVariant = normalizeVariantId(existing.variantId);
+    const targetUpgradeLevel = isBuildingUpgradeable(buildingType)
+      ? getSelectedUpgradeLevel(state)
+      : 1;
     if (isSameType && existingVariant === variantId) {
       if (
         buildingType === "underground_belt" &&
@@ -576,6 +616,49 @@ export function getPlacementStatus(
             details: { x, y, transitCount: existing.undergroundTransit!.length },
           },
         };
+      }
+      const existingLevel = getBuildingUpgradeLevel(existing);
+      if (targetUpgradeLevel > 1 && targetUpgradeLevel < existingLevel) {
+        return {
+          status: "invalid",
+          error: {
+            code: "INVALID_STATE",
+            message: `Cannot downgrade ${buildingType} from Lv.${existingLevel} to Lv.${targetUpgradeLevel}`,
+            details: { x, y, currentLevel: existingLevel, targetLevel: targetUpgradeLevel },
+          },
+        };
+      }
+      if (targetUpgradeLevel > existingLevel) {
+        if (existing.faulted) {
+          return {
+            status: "invalid",
+            error: {
+              code: "INVALID_STATE",
+              message: `Cannot upgrade faulted ${buildingType}; repair first`,
+              details: { x, y, type: buildingType },
+            },
+          };
+        }
+        const incCost = getUpgradeCostBetween(buildingType, variantId, existingLevel, targetUpgradeLevel);
+        const missingUpg: Partial<Record<MaterialId, number>> = {};
+        for (const [mat, amount] of Object.entries(incCost)) {
+          if (amount === undefined || amount <= 0) continue;
+          const matId = mat as MaterialId;
+          const available = world.stockpile?.[matId] ?? 0;
+          if (available < amount) {
+            missingUpg[matId] = amount - available;
+          }
+        }
+        if (Object.keys(missingUpg).length > 0) {
+          return {
+            status: "invalid",
+            error: {
+              code: "INSUFFICIENT_RESOURCES",
+              message: `Insufficient resources to upgrade ${buildingType} to Lv.${targetUpgradeLevel}`,
+              details: { type: buildingType, missing: missingUpg },
+            },
+          };
+        }
       }
       return { status: "replace" };
     }
@@ -597,9 +680,9 @@ export function getPlacementStatus(
     }
 
     // Rules 1 & 2: net cost validation against stockpile (deduct repair/thermal cost if faulted/high-heat)
-    const refund = getBuildingCost(existing.type, existing.variantId);
+    const refund = getTotalBuildingCost(existing.type, existing.variantId, existing.upgradeLevel);
     const repairDeduction = getDismantleDeduction(existing);
-    const newCost = getBuildingCost(buildingType, variantId);
+    const newCost = getTotalBuildingCost(buildingType, variantId, targetUpgradeLevel);
     const missing: Partial<Record<MaterialId, number>> = {};
     const mats = new Set([...Object.keys(refund), ...Object.keys(newCost)]);
     for (const mat of mats) {
@@ -628,7 +711,10 @@ export function getPlacementStatus(
   }
 
   // Empty tile(s): check stockpile cost
-  const cost = getBuildingCost(buildingType, variantId);
+  const targetUpgradeLevel = isBuildingUpgradeable(buildingType)
+    ? getSelectedUpgradeLevel(state)
+    : 1;
+  const cost = getTotalBuildingCost(buildingType, variantId, targetUpgradeLevel);
   const missing: Partial<Record<MaterialId, number>> = {};
   for (const [mat, amount] of Object.entries(cost)) {
     if (amount === undefined || amount <= 0) continue;
@@ -786,10 +872,48 @@ export function computeBeltPreviewPath(
       return { x, y, valid: false, direction, error: { code: "INVALID_TERRAIN", message: `Cannot place on ${tile.terrain}` } };
     }
 
-    // Check if occupied by existing building (existing belts allow in-place direction update)
+    // Check if occupied by existing building (existing belts allow in-place direction/variant/upgrade update)
     if (tile.buildingId !== null) {
       const existing = world.buildings[tile.buildingId];
       if (existing?.type === "belt") {
+        if (typeof cornerFirstOrState !== "string") {
+          const selectedVar = getSelectedVariant(cornerFirstOrState, "belt");
+          const selectedLvl = getSelectedUpgradeLevel(cornerFirstOrState);
+          const existingVar = normalizeVariantId(existing.variantId);
+          const existingLvl = getBuildingUpgradeLevel(existing);
+          const variantChanging = existingVar !== selectedVar;
+          if (!variantChanging && selectedLvl > 1 && selectedLvl < existingLvl) {
+            return {
+              x,
+              y,
+              valid: false,
+              direction,
+              error: {
+                code: "INVALID_STATE",
+                message: `Cannot downgrade belt at (${x},${y}) from Lv.${existingLvl} to Lv.${selectedLvl}`,
+              },
+            };
+          }
+          if (variantChanging) {
+            const targetCap = getBeltCapacity({
+              type: "belt",
+              variantId: selectedVar,
+              upgradeLevel: selectedLvl,
+            });
+            if (existing.beltItems.length > targetCap) {
+              return {
+                x,
+                y,
+                valid: false,
+                direction,
+                error: {
+                  code: "INVALID_STATE",
+                  message: `Cannot switch belt variant at (${x},${y}) while ${existing.beltItems.length} items exceed target capacity ${targetCap}`,
+                },
+              };
+            }
+          }
+        }
         return { x, y, valid: true, direction };
       }
       return { x, y, valid: false, direction, error: { code: "OCCUPIED", message: `Tile (${x},${y}) is occupied by building ${tile.buildingId}` } };
